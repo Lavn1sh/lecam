@@ -18,7 +18,7 @@ use lecam_core::{
 };
 use lecam_engine::Command;
 use lecam_output::{
-    load_v4l2loopback_via_pkexec, v4l2loopback_modprobe_command,
+    load_v4l2loopback_via_pkexec, rnnoise_available, v4l2loopback_modprobe_command,
     v4l2loopback_persistent_config_snippet,
 };
 
@@ -1651,101 +1651,168 @@ impl LeCamApp {
             .map(|a| format!("Default ({})", a.name))
             .unwrap_or_else(|| "System default".to_owned());
 
-        let rec_format_modified = self.record_spec.container != ContainerFormat::Mkv
-            || self.record_spec.bitrate_kbps != 6000
-            || self.record_spec.codec != VideoCodecPref::Auto;
+        let cont_modified = self.record_spec.container != ContainerFormat::Mkv;
+        let br_modified = self.record_spec.bitrate_kbps != 6000;
+        let codec_modified = self.record_spec.codec != VideoCodecPref::Auto;
         let thresh_modified = threshold_db != -38;
         let strength_modified = self.record_spec.noise_reduction_ratio != 6;
         let hp_modified = self.record_spec.noise_highpass_hz < 20;
+        let has_rnnoise = rnnoise_available();
 
         let rec_card = section_card(cx, "Recording & microphone")
+            // Container (independent setting + reset)
             .child(
                 div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
+                    .v_flex()
+                    .gap_1()
                     .child(
                         div()
                             .h_flex()
                             .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(muted)
-                            .when(rec_format_modified, |d| d.child(modified_dot()))
-                            .child("Format & bitrate"),
+                            .justify_between()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .when(cont_modified, |d| d.child(modified_dot()))
+                                    .child("Container"),
+                            )
+                            .child(
+                                Button::new("reset-rec-cont")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(is_rec || !cont_modified)
+                                    .icon(IconName::RotateCcw)
+                                    .tooltip("Reset container to MKV")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.record_spec.container = ContainerFormat::Mkv;
+                                        this.push_record_spec(cx);
+                                    })),
+                            ),
                     )
-                    .child(
-                        Button::new("reset-rec-fmt")
-                            .xsmall()
-                            .ghost()
-                            .disabled(is_rec || !rec_format_modified)
-                            .icon(IconName::RotateCcw)
-                            .tooltip("Reset format, codec, and bitrate to defaults")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.record_spec.container = ContainerFormat::Mkv;
-                                this.record_spec.bitrate_kbps = 6000;
-                                this.record_spec.codec = VideoCodecPref::Auto;
+                    .child(div().h_flex().flex_wrap().gap_1().children(
+                        containers.into_iter().enumerate().map(|(i, c)| {
+                            let sel = self.record_spec.container == c;
+                            let b = Button::new(("rec-cont", i))
+                                .xsmall()
+                                .disabled(is_rec)
+                                .selected(sel)
+                                .label(c.extension().to_ascii_uppercase());
+                            let b = if sel { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.record_spec.container = c;
                                 this.push_record_spec(cx);
-                            })),
-                    ),
+                            }))
+                        }),
+                    )),
             )
+            // Bitrate (independent setting + reset)
             .child(
                 div()
-                    .h_flex()
-                    .flex_wrap()
+                    .v_flex()
                     .gap_1()
-                    .children(containers.into_iter().enumerate().map(|(i, c)| {
-                        let sel = self.record_spec.container == c;
-                        let b = Button::new(("rec-cont", i))
-                            .xsmall()
-                            .disabled(is_rec)
-                            .selected(sel)
-                            .label(c.extension().to_ascii_uppercase());
-                        let b = if sel { b.primary() } else { b.outline() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.record_spec.container = c;
-                            this.push_record_spec(cx);
-                        }))
-                    }))
-                    .children(bitrates.into_iter().enumerate().map(|(i, (kbps, lbl))| {
-                        let sel = self.record_spec.bitrate_kbps == kbps;
-                        let b = Button::new(("rec-br", i))
-                            .xsmall()
-                            .disabled(is_rec)
-                            .selected(sel)
-                            .label(lbl);
-                        let b = if sel { b.primary() } else { b.outline() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.record_spec.bitrate_kbps = kbps;
-                            this.push_record_spec(cx);
-                        }))
-                    })),
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .when(br_modified, |d| d.child(modified_dot()))
+                                    .child("Bitrate"),
+                            )
+                            .child(
+                                Button::new("reset-rec-br")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(is_rec || !br_modified)
+                                    .icon(IconName::RotateCcw)
+                                    .tooltip("Reset bitrate to 6 Mbps")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.record_spec.bitrate_kbps = 6000;
+                                        this.push_record_spec(cx);
+                                    })),
+                            ),
+                    )
+                    .child(div().h_flex().flex_wrap().gap_1().children(
+                        bitrates.into_iter().enumerate().map(|(i, (kbps, lbl))| {
+                            let sel = self.record_spec.bitrate_kbps == kbps;
+                            let b = Button::new(("rec-br", i))
+                                .xsmall()
+                                .disabled(is_rec)
+                                .selected(sel)
+                                .label(lbl);
+                            let b = if sel { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.record_spec.bitrate_kbps = kbps;
+                                this.push_record_spec(cx);
+                            }))
+                        }),
+                    )),
             )
+            // Video codec (independent setting + reset)
             .child(
                 div()
-                    .h_flex()
-                    .flex_wrap()
+                    .v_flex()
                     .gap_1()
-                    .children(codecs.into_iter().enumerate().map(|(i, c)| {
-                        let sel = self.record_spec.codec == c;
-                        let short = match c {
-                            VideoCodecPref::Auto => "Auto HW",
-                            VideoCodecPref::H264 => "H.264",
-                            VideoCodecPref::Hevc => "HEVC",
-                            VideoCodecPref::Av1 => "AV1",
-                            VideoCodecPref::Vp9 => "VP9",
-                        };
-                        let b = Button::new(("rec-codec", i))
-                            .xsmall()
-                            .disabled(is_rec)
-                            .selected(sel)
-                            .label(short);
-                        let b = if sel { b.primary() } else { b.outline() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.record_spec.codec = c;
-                            this.push_record_spec(cx);
-                        }))
-                    })),
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .when(codec_modified, |d| d.child(modified_dot()))
+                                    .child("Video codec"),
+                            )
+                            .child(
+                                Button::new("reset-rec-codec")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(is_rec || !codec_modified)
+                                    .icon(IconName::RotateCcw)
+                                    .tooltip("Reset codec to Auto HW")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.record_spec.codec = VideoCodecPref::Auto;
+                                        this.push_record_spec(cx);
+                                    })),
+                            ),
+                    )
+                    .child(div().h_flex().flex_wrap().gap_1().children(
+                        codecs.into_iter().enumerate().map(|(i, c)| {
+                            let sel = self.record_spec.codec == c;
+                            let short = match c {
+                                VideoCodecPref::Auto => "Auto HW",
+                                VideoCodecPref::H264 => "H.264",
+                                VideoCodecPref::Hevc => "HEVC",
+                                VideoCodecPref::Av1 => "AV1",
+                                VideoCodecPref::Vp9 => "VP9",
+                            };
+                            let b = Button::new(("rec-codec", i))
+                                .xsmall()
+                                .disabled(is_rec)
+                                .selected(sel)
+                                .label(short);
+                            let b = if sel { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.record_spec.codec = c;
+                                this.push_record_spec(cx);
+                            }))
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -1811,7 +1878,19 @@ impl LeCamApp {
                                             .text_xs()
                                             .font_medium()
                                             .child(Icon::new(IconName::AudioLines).xsmall())
-                                            .child("Noise filter (denoise / gate)"),
+                                            .child("Noise suppression")
+                                            .when(has_rnnoise, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(primary.opacity(0.18))
+                                                        .text_color(primary)
+                                                        .text_xs()
+                                                        .child("RNNoise"),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         Switch::new("rec-denoise-sw")
@@ -2056,128 +2135,261 @@ impl LeCamApp {
                     .display()
             )));
 
-        // 3. Snapshots card
+        // 3. Snapshots card — each setting separated with independent modified marker + reset
         let snap_formats = [
             SnapshotFormat::Png,
             SnapshotFormat::Jpeg,
             SnapshotFormat::Webp,
         ];
         let timers = [(0u32, "0s"), (3, "3s"), (5, "5s"), (10, "10s")];
-        let bursts = [(1u32, "1×"), (3, "3×"), (5, "5×")];
+        let bursts = [
+            (1u32, "1×"),
+            (3, "3×"),
+            (5, "5×"),
+            (10, "10×"),
+            (15, "15×"),
+            (20, "20×"),
+        ];
 
-        let snap_modified = self.snapshot_spec.format != SnapshotFormat::Png
-            || self.snapshot_spec.delay_secs != 0
-            || self.snapshot_spec.burst_count != 1
-            || !self.snapshot_spec.apply_effects
-            || self.snapshot_spec.copy_to_clipboard;
+        let snap_fmt_mod = self.snapshot_spec.format != SnapshotFormat::Png;
+        let snap_timer_mod = self.snapshot_spec.delay_secs != 0;
+        let snap_burst_mod = self.snapshot_spec.burst_count != 1;
+        let snap_fx_mod = !self.snapshot_spec.apply_effects;
+        let snap_cb_mod = self.snapshot_spec.copy_to_clipboard;
 
-        let snap_card = section_card(cx, "Snapshots")
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(muted)
-                            .when(snap_modified, |d| d.child(modified_dot()))
-                            .child("Format, timer & burst"),
-                    )
-                    .child(
-                        Button::new("reset-snap-spec")
-                            .xsmall()
-                            .ghost()
-                            .disabled(!snap_modified)
-                            .icon(IconName::RotateCcw)
-                            .tooltip("Reset snapshot settings to defaults")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let dir = this.snapshot_spec.output_dir.clone();
-                                this.snapshot_spec = lecam_core::SnapshotSpec {
-                                    output_dir: dir,
-                                    ..Default::default()
-                                };
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(snap_formats.into_iter().enumerate().map(|(i, sf)| {
-                        let sel = self.snapshot_spec.format == sf;
-                        let b = Button::new(("snap-fmt", i))
-                            .xsmall()
-                            .selected(sel)
-                            .label(sf.label());
-                        let b = if sel { b.primary() } else { b.outline() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.snapshot_spec.format = sf;
-                            cx.notify();
-                        }))
-                    }))
-                    .children(timers.into_iter().map(|(s, lbl)| {
-                        let sel = self.snapshot_spec.delay_secs == s;
-                        let b = Button::new(("snap-timer", s as usize))
-                            .xsmall()
-                            .selected(sel)
-                            .label(lbl);
-                        let b = if sel { b.primary() } else { b.outline() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.snapshot_spec.delay_secs = s;
-                            cx.notify();
-                        }))
-                    }))
-                    .children(bursts.into_iter().map(|(n, lbl)| {
-                        let sel = self.snapshot_spec.burst_count == n;
-                        let b = Button::new(("snap-burst", n as usize))
-                            .xsmall()
-                            .selected(sel)
-                            .label(lbl);
-                        let b = if sel { b.primary() } else { b.outline() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.snapshot_spec.burst_count = n;
-                            cx.notify();
-                        }))
-                    })),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_xs().child("Apply shader effects"))
-                    .child(
-                        Switch::new("snap-fx-sw")
-                            .checked(self.snapshot_spec.apply_effects)
-                            .accessibility_label("Apply shader effects to snapshot")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.snapshot_spec.apply_effects = *checked;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_xs().child("Copy to clipboard"))
-                    .child(
-                        Switch::new("snap-cb-sw")
-                            .checked(self.snapshot_spec.copy_to_clipboard)
-                            .accessibility_label("Copy snapshot to clipboard")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.snapshot_spec.copy_to_clipboard = *checked;
-                                cx.notify();
-                            })),
-                    ),
-            );
+        let snap_card =
+            section_card(cx, "Snapshots")
+                // Image format
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .when(snap_fmt_mod, |d| d.child(modified_dot()))
+                                        .child("Image format"),
+                                )
+                                .child(
+                                    Button::new("reset-snap-fmt")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(!snap_fmt_mod)
+                                        .icon(IconName::RotateCcw)
+                                        .tooltip("Reset image format to PNG")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.snapshot_spec.format = SnapshotFormat::Png;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(div().h_flex().flex_wrap().gap_1().children(
+                            snap_formats.into_iter().enumerate().map(|(i, sf)| {
+                                let sel = self.snapshot_spec.format == sf;
+                                let b = Button::new(("snap-fmt", i))
+                                    .xsmall()
+                                    .selected(sel)
+                                    .label(sf.label());
+                                let b = if sel { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.snapshot_spec.format = sf;
+                                    cx.notify();
+                                }))
+                            }),
+                        )),
+                )
+                // Self-timer
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .when(snap_timer_mod, |d| d.child(modified_dot()))
+                                        .child("Self-timer"),
+                                )
+                                .child(
+                                    Button::new("reset-snap-timer")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(!snap_timer_mod)
+                                        .icon(IconName::RotateCcw)
+                                        .tooltip("Reset timer to 0s")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.snapshot_spec.delay_secs = 0;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(div().h_flex().flex_wrap().gap_1().children(
+                            timers.into_iter().map(|(s, lbl)| {
+                                let sel = self.snapshot_spec.delay_secs == s;
+                                let b = Button::new(("snap-timer", s as usize))
+                                    .xsmall()
+                                    .selected(sel)
+                                    .label(lbl);
+                                let b = if sel { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.snapshot_spec.delay_secs = s;
+                                    cx.notify();
+                                }))
+                            }),
+                        )),
+                )
+                // Burst count (extended up to 20×)
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .when(snap_burst_mod, |d| d.child(modified_dot()))
+                                        .child("Burst count"),
+                                )
+                                .child(
+                                    Button::new("reset-snap-burst")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(!snap_burst_mod)
+                                        .icon(IconName::RotateCcw)
+                                        .tooltip("Reset burst count to 1×")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.snapshot_spec.burst_count = 1;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(div().h_flex().flex_wrap().gap_1().children(
+                            bursts.into_iter().map(|(n, lbl)| {
+                                let sel = self.snapshot_spec.burst_count == n;
+                                let b = Button::new(("snap-burst", n as usize))
+                                    .xsmall()
+                                    .selected(sel)
+                                    .label(lbl);
+                                let b = if sel { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.snapshot_spec.burst_count = n;
+                                    cx.notify();
+                                }))
+                            }),
+                        )),
+                )
+                // Apply shader effects
+                .child(
+                    div()
+                        .pt_0p5()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .when(snap_fx_mod, |d| d.child(modified_dot()))
+                                .child("Apply shader effects"),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("reset-snap-fx")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(!snap_fx_mod)
+                                        .icon(IconName::RotateCcw)
+                                        .tooltip("Reset to On")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.snapshot_spec.apply_effects = true;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Switch::new("snap-fx-sw")
+                                        .checked(self.snapshot_spec.apply_effects)
+                                        .accessibility_label("Apply shader effects to snapshot")
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.snapshot_spec.apply_effects = *checked;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                // Copy to clipboard
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .when(snap_cb_mod, |d| d.child(modified_dot()))
+                                .child("Copy to clipboard"),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("reset-snap-cb")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(!snap_cb_mod)
+                                        .icon(IconName::RotateCcw)
+                                        .tooltip("Reset to Off")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.snapshot_spec.copy_to_clipboard = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Switch::new("snap-cb-sw")
+                                        .checked(self.snapshot_spec.copy_to_clipboard)
+                                        .accessibility_label("Copy snapshot to clipboard")
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.snapshot_spec.copy_to_clipboard = *checked;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                );
 
         div()
             .v_flex()

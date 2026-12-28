@@ -6,7 +6,7 @@ pub mod snapshot;
 pub mod vcam_loopback;
 pub mod vcam_pipewire;
 
-pub use dsp::{AudioNoiseGate, SharedNoiseFilterParams};
+pub use dsp::{AudioNoiseGate, SharedNoiseFilterParams, rnnoise_available};
 pub use recorder::{
     GstRecorder, MicLevelMonitor, MicNoiseFilter, ProbedAudioEncoder, ProbedEncoder,
     VideoRecordFrame, enumerate_audio_sources, probe_audio_encoder, probe_video_encoder,

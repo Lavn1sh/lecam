@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context, Result};
 use directories::{ProjectDirs, UserDirs};
 use lecam_core::{
-    DeviceId, EffectChainSpec, FrameFormat, RecordSpec, SnapshotSpec, VcamSpec,
-    slugify_control_name,
+    DeviceId, EffectChainSpec, EffectNodeSpec, FrameFormat, ParamValue, RecordSpec, SnapshotSpec,
+    VcamSpec, slugify_control_name,
 };
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +100,182 @@ pub struct DeviceConfig {
     pub presets: BTreeMap<String, DevicePreset>,
 }
 
+/// Builds LeCam's 5 distinct built-in camera presets so every camera has immediately useful
+/// looks out of the box (`Natural`, `Studio Crisp`, `Warm Cinema`, `Low Light Boost`, `Classic B&W`).
+pub fn default_device_presets() -> BTreeMap<String, DevicePreset> {
+    let make_node = |instance_id: u64, effect_id: &str, params: &[(&str, ParamValue)]| {
+        let mut map = BTreeMap::new();
+        for (k, v) in params {
+            map.insert((*k).to_owned(), v.clone());
+        }
+        EffectNodeSpec {
+            instance_id,
+            effect_id: effect_id.to_owned(),
+            enabled: true,
+            params: map,
+        }
+    };
+
+    let mut presets = BTreeMap::new();
+
+    // 1. Natural (clean baseline)
+    let natural = DevicePreset::new("Natural");
+    presets.insert(natural.id.clone(), natural);
+
+    // 2. Studio Crisp (clean bright look for calls & presentations)
+    let mut studio = DevicePreset::new("Studio Crisp");
+    studio.effects = EffectChainSpec {
+        nodes: vec![
+            make_node(
+                10,
+                "color_grade",
+                &[
+                    ("exposure", ParamValue::Float(0.10)),
+                    ("contrast", ParamValue::Float(1.12)),
+                    ("saturation", ParamValue::Float(1.08)),
+                    ("temperature", ParamValue::Float(0.05)),
+                ],
+            ),
+            make_node(
+                11,
+                "sharpen",
+                &[
+                    ("amount", ParamValue::Float(0.45)),
+                    ("radius", ParamValue::Float(1.0)),
+                ],
+            ),
+            make_node(
+                12,
+                "vignette",
+                &[
+                    ("intensity", ParamValue::Float(0.20)),
+                    ("softness", ParamValue::Float(0.65)),
+                ],
+            ),
+        ],
+        ..Default::default()
+    };
+    presets.insert(studio.id.clone(), studio);
+
+    // 3. Warm Cinema (golden-hour filmic look for streaming)
+    let mut cinema = DevicePreset::new("Warm Cinema");
+    cinema.effects = EffectChainSpec {
+        nodes: vec![
+            make_node(
+                20,
+                "lut_3d",
+                &[
+                    ("preset", ParamValue::Choice(1)), // Warm Film
+                    ("strength", ParamValue::Float(0.55)),
+                ],
+            ),
+            make_node(
+                21,
+                "tone_curves",
+                &[
+                    ("shadows", ParamValue::Float(0.08)),
+                    ("s_contrast", ParamValue::Float(0.35)),
+                ],
+            ),
+            make_node(
+                22,
+                "vignette",
+                &[
+                    ("intensity", ParamValue::Float(0.38)),
+                    ("softness", ParamValue::Float(0.55)),
+                ],
+            ),
+            make_node(23, "film_grain", &[("amount", ParamValue::Float(0.08))]),
+        ],
+        ..Default::default()
+    };
+    presets.insert(cinema.id.clone(), cinema);
+
+    // 4. Low Light Boost (lifted exposure + shadows + bilateral denoise)
+    let mut low_light = DevicePreset::new("Low Light Boost");
+    low_light.effects = EffectChainSpec {
+        nodes: vec![
+            make_node(
+                30,
+                "color_grade",
+                &[
+                    ("exposure", ParamValue::Float(0.42)),
+                    ("brightness", ParamValue::Float(0.04)),
+                    ("contrast", ParamValue::Float(1.05)),
+                    ("saturation", ParamValue::Float(1.06)),
+                    ("gamma", ParamValue::Float(1.12)),
+                ],
+            ),
+            make_node(
+                31,
+                "tone_curves",
+                &[
+                    ("shadows", ParamValue::Float(0.28)),
+                    ("midtones", ParamValue::Float(0.12)),
+                    ("s_contrast", ParamValue::Float(0.15)),
+                ],
+            ),
+            make_node(
+                32,
+                "denoise",
+                &[
+                    ("strength", ParamValue::Float(0.60)),
+                    ("edge_threshold", ParamValue::Float(0.12)),
+                ],
+            ),
+        ],
+        ..Default::default()
+    };
+    presets.insert(low_light.id.clone(), low_light);
+
+    // 5. Classic B&W (editorial high-contrast monochrome)
+    let mut bw = DevicePreset::new("Classic B&W");
+    bw.effects = EffectChainSpec {
+        nodes: vec![
+            make_node(
+                40,
+                "monochrome",
+                &[
+                    ("style", ParamValue::Choice(0)), // Grayscale
+                    ("strength", ParamValue::Float(1.0)),
+                ],
+            ),
+            make_node(
+                41,
+                "color_grade",
+                &[
+                    ("exposure", ParamValue::Float(0.06)),
+                    ("contrast", ParamValue::Float(1.28)),
+                ],
+            ),
+            make_node(
+                42,
+                "vignette",
+                &[
+                    ("intensity", ParamValue::Float(0.35)),
+                    ("softness", ParamValue::Float(0.55)),
+                ],
+            ),
+            make_node(43, "film_grain", &[("amount", ParamValue::Float(0.12))]),
+        ],
+        ..Default::default()
+    };
+    presets.insert(bw.id.clone(), bw);
+
+    presets
+}
+
+/// Default preset ID associated with each built-in global scene profile when the user hasn't
+/// explicitly bound a custom preset for a camera yet.
+pub fn default_preset_id_for_profile(profile_id: &str) -> Option<&'static str> {
+    match profile_id {
+        "meeting" => Some("studio_crisp"),
+        "streaming" => Some("warm_cinema"),
+        "low_light" => Some("low_light_boost"),
+        _ => None,
+    }
+}
+
 impl DeviceConfig {
     pub fn new(device_id: DeviceId, device_name: impl Into<String>) -> Self {
         Self {
@@ -109,7 +285,7 @@ impl DeviceConfig {
             last_controls: BTreeMap::new(),
             last_effects: EffectChainSpec::default(),
             active_preset: None,
-            presets: BTreeMap::new(),
+            presets: default_device_presets(),
         }
     }
 }
@@ -231,7 +407,12 @@ impl ConfigStore {
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed reading {}", path.display()))?;
-        toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))
+        let mut cfg: DeviceConfig =
+            toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))?;
+        if cfg.presets.is_empty() {
+            cfg.presets = default_device_presets();
+        }
+        Ok(cfg)
     }
 
     pub fn save_device(&self, cfg: &DeviceConfig) -> Result<()> {

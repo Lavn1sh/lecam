@@ -64,9 +64,9 @@ pub struct ParamDesc {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ParamValue {
-    Float(f32),
     Bool(bool),
     Choice(usize),
+    Float(f32),
     Path(String),
 }
 

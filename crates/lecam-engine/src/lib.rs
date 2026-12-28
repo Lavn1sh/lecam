@@ -16,7 +16,9 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use lecam_capture::{
     CaptureBackend, CaptureDevice, CaptureEvent, CompositeCaptureBackend, StreamHandle,
 };
-use lecam_config::{AppSettings, ConfigStore, DeviceConfig, DevicePreset, Profile};
+use lecam_config::{
+    AppSettings, ConfigStore, DeviceConfig, DevicePreset, Profile, default_preset_id_for_profile,
+};
 use lecam_core::{
     AudioSourceInfo, ControlDesc, ControlFlags, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta,
     FormatCaps, Frame, FrameFormat, PipelineStats, RecordSpec, RecordingState, SW_CTRL_BRIGHTNESS,
@@ -575,13 +577,17 @@ impl EngineWorker {
                 });
                 if let (Some(pid), Some(sess)) = (profile_id, self.session.as_ref()) {
                     let dev_key = sess.device.info().id.as_str().to_owned();
-                    if let Some(preset_id) = self
+                    let preset_id = self
                         .profiles
                         .iter()
                         .find(|p| p.id == pid)
-                        .and_then(|p| p.device_presets.get(&dev_key))
-                        .cloned()
-                    {
+                        .and_then(|p| p.device_presets.get(&dev_key).cloned())
+                        .or_else(|| {
+                            default_preset_id_for_profile(&pid)
+                                .filter(|id| sess.config.presets.contains_key(*id))
+                                .map(str::to_owned)
+                        });
+                    if let Some(preset_id) = preset_id {
                         self.apply_preset(&preset_id);
                     }
                 }
@@ -769,7 +775,12 @@ impl EngineWorker {
             .as_ref()
             .and_then(|pid| self.profiles.iter().find(|p| &p.id == pid))
             .filter(|p| p.auto_apply_on_connect)
-            .and_then(|p| p.device_presets.get(info.id.as_str()))
+            .and_then(|p| {
+                p.device_presets
+                    .get(info.id.as_str())
+                    .map(String::as_str)
+                    .or_else(|| default_preset_id_for_profile(&p.id))
+            })
             .and_then(|preset_id| cfg.presets.get(preset_id))
             .cloned();
 
