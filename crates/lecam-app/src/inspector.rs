@@ -485,8 +485,14 @@ impl LeCamApp {
                     (Some(v), Some(p)) => format!("{v:04x}:{p:04x}"),
                     _ => "N/A".to_owned(),
                 };
+                let transport = match dev.backend {
+                    lecam_core::BackendKind::PipeWire => "PipeWire (multi-app shared)",
+                    lecam_core::BackendKind::V4l2 => "Direct V4L2",
+                    lecam_core::BackendKind::Synthetic => "Synthetic test pattern",
+                };
                 let kv = [
                     ("Device", clean_device_display_name(&dev.name)),
+                    ("Transport", transport.to_owned()),
                     ("Node", dev.path),
                     ("Driver", format!("{} ({})", dev.driver, dev.driver_version)),
                     ("USB ID", usb_id),

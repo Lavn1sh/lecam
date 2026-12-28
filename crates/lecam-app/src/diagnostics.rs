@@ -131,8 +131,8 @@ pub fn build_diagnostic_report(
 
     let cam_line = match active_device {
         Some(dev) => format!(
-            "{} ({}, driver {} {})",
-            dev.name, dev.path, dev.driver, dev.driver_version
+            "{} ({}, transport {}, driver {} {})",
+            dev.name, dev.path, dev.backend, dev.driver, dev.driver_version
         ),
         None => "None".to_owned(),
     };

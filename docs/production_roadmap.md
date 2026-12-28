@@ -20,12 +20,11 @@ LeCam already has strong cross-platform bones:
 - `lecam-output/src/dsp.rs` embeds **`nnnoiseless`** (pure-Rust port of Xiph RNNoise with built-in model weights, zero external C libraries, zero `unsafe` code) behind the default Cargo feature `bundled-rnnoise`, combined with a 2nd-order Butterworth 85 Hz HPF, neural VAD grace period (`200 ms`), and smooth hysteresis gate.
 - **Result:** Every Linux, macOS, and Windows user gets RNNoise speech denoising automatically with **zero external library installs**.
 
-### 1.2 Multi-App Camera Sharing & PipeWire Capture Backend
-Currently LeCam opens `/dev/video0` directly via V4L2, which locks `/dev/video0` exclusively until the user clicks **Release camera**.
-- **Add a `PipeWireCaptureBackend` in `lecam-capture`** (alongside V4L2):
-  - When PipeWire + WirePlumber manages the webcam (modern Fedora, Arch, Ubuntu 24.04+, SteamOS), PipeWire natively multiplexes one physical webcam to multiple apps simultaneously (LeCam + OBS + browser at the same time!).
-  - Keep direct V4L2 as an automatic fallback (and for advanced UVC extended controls via `VIDIOC_S_EXT_CTRLS` on `/dev/video*` while streaming via PipeWire).
-  - Keep the **Release camera** button for users on non-PipeWire setups.
+### 1.2 Multi-App Camera Sharing & PipeWire Capture Backend — ✅ Completed in Sprint 2
+- Implemented hybrid PipeWire capture in `lecam-capture/src/pipewire.rs` + `v4l2.rs`:
+  - Automatically discovers WirePlumber's PipeWire `Video/Source` nodes (`Node::info` `api.v4l2.path` / `object.path`) and streams MJPEG/Raw frames via PipeWire with recycled `FramePool` buffering so **LeCam, OBS, Firefox, and Chromium share the physical webcam simultaneously** with zero `EBUSY` conflicts.
+  - Keeps direct V4L2 `VIDIOC_G_CTRL`/`VIDIOC_S_CTRL` hardware controls (Exposure, Focus, Gain, White Balance, Zoom) active live while streaming over PipeWire, and automatically falls back to direct V4L2 `mmap` on non-PipeWire systems.
+  - Retains the 1-click **Release camera** button in the top bar.
 
 ### 1.3 GStreamer / Recording Resilience & Codec Guarantees
 - **Bundle/document codec expectations & auto-fallback:**
@@ -79,7 +78,7 @@ Ship 3 prioritized Linux distribution channels automatically via GitHub Actions 
    - ✅ Rolling file logs (`~/.local/state/lecam/lecam.log`) + crash panic hook + **"Copy diagnostics"** + window geometry persistence.
    - ✅ Live virtual-camera minimize-on-close guard + active-recording close confirmation overlay.
 2. **Sprint 2 (Linux Multi-App & Packaging):**
-   - Implement `PipeWireCaptureBackend` for seamless simultaneous LeCam + OBS + browser webcam sharing.
+   - ✅ Implemented hybrid `PipeWire` capture backend (`lecam-capture/src/pipewire.rs`) for simultaneous LeCam + OBS + browser webcam sharing while preserving live hardware UVC controls.
    - Build & validate **Flatpak (Flathub)** and **AUR (`lecam` / `lecam-bin`)** first, followed by **`.deb` + `.rpm`** via GitHub Actions CI.
    - Ship **LeCam v1.0.0 for Linux** (Flathub + AUR + GitHub Releases `.deb`/`.rpm`).
 3. **Sprint 3 (macOS v1.1):** `AVFoundation` capture + `AVAssetWriter`/VideoToolbox + `CMIOExtension` virtual camera + notarized `.dmg`.

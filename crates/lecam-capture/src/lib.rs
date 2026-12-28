@@ -1,5 +1,6 @@
 //! Camera capture backends and hotplug monitoring for LeCam.
 
+pub mod pipewire;
 pub mod synthetic;
 pub mod v4l2;
 pub mod v4l2_sys;
@@ -10,6 +11,7 @@ use anyhow::Result;
 use crossbeam_channel::Receiver;
 use lecam_core::{ControlDesc, ControlFlags, DeviceId, DeviceInfo, FormatCaps, Frame, FrameFormat};
 
+pub use pipewire::{PipeWireNodeMatch, discover_pipewire_v4l2_nodes, find_pipewire_node_for_v4l2};
 pub use synthetic::{SYNTHETIC_DEVICE_ID, SyntheticBackend, SyntheticDevice};
 pub use v4l2::{V4l2Backend, V4l2Device};
 

@@ -4261,6 +4261,7 @@ dependencies = [
  "lecam-core",
  "libc",
  "parking_lot",
+ "pipewire",
  "tracing",
  "udev",
 ]

@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["udev"]
+default = ["udev", "pipewire"]
+pipewire = ["dep:pipewire"]
 udev = ["dep:udev"]
 
 [dependencies]
@@ -14,6 +15,7 @@ crossbeam-channel.workspace = true
 lecam-core.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
+pipewire = { workspace = true, optional = true }
 tracing.workspace = true
 udev = { workspace = true, optional = true }
 

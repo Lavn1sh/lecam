@@ -57,9 +57,14 @@ impl CaptureBackend for V4l2Backend {
         #[cfg(not(feature = "udev"))]
         let udev_map: HashMap<String, UdevProps> = HashMap::new();
 
+        let pw_nodes = crate::pipewire::discover_pipewire_v4l2_nodes();
+
         let mut devices = Vec::new();
         for (_, path) in nodes {
-            if let Some(info) = probe_v4l2_node(&path, udev_map.get(&path)) {
+            if let Some(mut info) = probe_v4l2_node(&path, udev_map.get(&path)) {
+                if !info.is_loopback && pw_nodes.contains_key(&info.path) {
+                    info.backend = BackendKind::PipeWire;
+                }
                 devices.push(info);
             }
         }
@@ -456,6 +461,44 @@ impl CaptureDevice for V4l2Device {
     }
 
     fn start(&mut self, requested: &FrameFormat, sink: FrameSink) -> Result<StreamHandle> {
+        // Prefer multi-app PipeWire streaming whenever WirePlumber exposes this physical camera,
+        // keeping `/dev/videoN` unlocked so OBS/browsers can share the camera simultaneously while
+        // direct V4L2 `VIDIOC_G_CTRL`/`VIDIOC_S_CTRL` hardware controls keep working live.
+        #[cfg(feature = "pipewire")]
+        let sink: FrameSink = if !self.info.is_loopback
+            && let Some(pw_node) = crate::pipewire::find_pipewire_node_for_v4l2(&self.info.path)
+        {
+            let shared_sink = Arc::new(parking_lot::Mutex::new(sink));
+            match crate::pipewire::start_pipewire_stream(
+                &pw_node,
+                requested,
+                Arc::clone(&shared_sink),
+            ) {
+                Ok(handle) => {
+                    tracing::info!(
+                        device = %self.info.name,
+                        path = %self.info.path,
+                        node_id = pw_node.node_id,
+                        format = %handle.negotiated_format(),
+                        "Streaming camera via PipeWire (multi-app shared)"
+                    );
+                    self.info.backend = BackendKind::PipeWire;
+                    return Ok(handle);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        device = %self.info.name,
+                        path = %self.info.path,
+                        "PipeWire capture unavailable ({err}); falling back to direct V4L2"
+                    );
+                    self.info.backend = BackendKind::V4l2;
+                    Box::new(move |ev| (shared_sink.lock())(ev))
+                }
+            }
+        } else {
+            sink
+        };
+
         let fd = self.raw_fd();
 
         // 1. Negotiate pixel format & resolution
