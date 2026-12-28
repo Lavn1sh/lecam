@@ -129,6 +129,7 @@ pub enum Command {
     SetVirtualCam(VcamSpec),
     RefreshLoopbackDevices,
     UpdateRecordSpec(RecordSpec),
+    SetMicMonitorActive(bool),
     GpuReset(GpuInit),
     Shutdown,
 }
@@ -334,9 +335,11 @@ struct EngineWorker {
     fps_measure: Option<FpsMeasurement>,
     recorder: Option<GstRecorder>,
     mic_monitor: Option<MicLevelMonitor>,
+    mic_monitor_requested: bool,
     vcam_spec: VcamSpec,
     loopback_sink: Option<V4l2LoopbackSink>,
     pw_vcam: Option<PipeWireVirtualCam>,
+    last_vcam_frame_at: Instant,
 
     // Per-second rolling stats
     stats_window_start: Instant,
@@ -377,10 +380,6 @@ impl EngineWorker {
             g.sync_user_shaders(shader_gen, &list);
         }
 
-        let mic_monitor = MicLevelMonitor::start(
-            settings.record.audio_device.clone(),
-            MicNoiseFilter::from(&settings.record),
-        );
         let vcam_spec = settings.vcam.clone();
 
         let mut worker = Self {
@@ -409,10 +408,12 @@ impl EngineWorker {
             pending_snap: None,
             fps_measure: None,
             recorder: None,
-            mic_monitor,
+            mic_monitor: None,
+            mic_monitor_requested: false,
             vcam_spec,
             loopback_sink: None,
             pw_vcam: None,
+            last_vcam_frame_at: Instant::now(),
             stats_window_start: Instant::now(),
             captured_in_window: 0,
             output_in_window: 0,
@@ -448,6 +449,12 @@ impl EngineWorker {
                         .clone()
                 });
             worker.open_device(preferred_id);
+        }
+
+        // Restore previously enabled virtual cameras on startup so browsers/OBS see them immediately.
+        if worker.vcam_spec.enable_v4l2loopback || worker.vcam_spec.enable_pipewire {
+            let saved_vcam = worker.vcam_spec.clone();
+            worker.configure_virtual_cam(saved_vcam);
         }
 
         worker
@@ -645,10 +652,7 @@ impl EngineWorker {
             Command::StopRecording => {
                 if let Some(rec) = self.recorder.take() {
                     let path = rec.stop();
-                    self.mic_monitor = MicLevelMonitor::start(
-                        self.settings.record.audio_device.clone(),
-                        MicNoiseFilter::from(&self.settings.record),
-                    );
+                    self.sync_mic_monitor(false);
                     self.emit(Event::RecordingStateChanged(RecordingState::Idle));
                     self.emit(Event::RecordingFinished(path));
                 }
@@ -657,17 +661,13 @@ impl EngineWorker {
             Command::RefreshLoopbackDevices => self.emit_vcam_state(None),
             Command::UpdateRecordSpec(spec) => {
                 let prev_dev = self.settings.record.audio_device.clone();
-                let next_filter = MicNoiseFilter::from(&spec);
-                self.settings.record = spec.clone();
+                self.settings.record = spec;
                 self.save_settings_if_enabled();
-                if self.recorder.is_none() {
-                    if prev_dev != spec.audio_device {
-                        self.mic_monitor =
-                            MicLevelMonitor::start(spec.audio_device.clone(), next_filter);
-                    } else if let Some(mon) = &self.mic_monitor {
-                        mon.update_filter(next_filter);
-                    }
-                }
+                self.sync_mic_monitor(prev_dev != self.settings.record.audio_device);
+            }
+            Command::SetMicMonitorActive(active) => {
+                self.mic_monitor_requested = active;
+                self.sync_mic_monitor(false);
             }
             Command::GpuReset(init) => match GpuProcessor::new(init) {
                 Ok(mut proc) => {
@@ -697,6 +697,25 @@ impl EngineWorker {
     fn save_settings_if_enabled(&self) {
         if self.persist_settings {
             let _ = self.store.save_settings(&self.settings);
+        }
+    }
+
+    /// Starts or stops the live microphone level monitor strictly on demand so LeCam never
+    /// holds the microphone open while idle or during calls in browsers/OBS.
+    fn sync_mic_monitor(&mut self, device_changed: bool) {
+        let should_run = self.recorder.is_none()
+            && self.mic_monitor_requested
+            && self.settings.record.include_audio;
+        if !should_run {
+            self.mic_monitor = None;
+            return;
+        }
+        let filter = MicNoiseFilter::from(&self.settings.record);
+        if device_changed || self.mic_monitor.is_none() {
+            self.mic_monitor =
+                MicLevelMonitor::start(self.settings.record.audio_device.clone(), filter);
+        } else if let Some(mon) = &self.mic_monitor {
+            mon.update_filter(filter);
         }
     }
 
@@ -1156,8 +1175,7 @@ impl EngineWorker {
                 self.recorder = Some(rec);
             }
             Err(err) => {
-                self.mic_monitor =
-                    MicLevelMonitor::start(spec.audio_device.clone(), MicNoiseFilter::from(&spec));
+                self.sync_mic_monitor(false);
                 let msg = format!("Recorder failed to start: {err}");
                 self.emit(Event::RecordingStateChanged(RecordingState::Error(
                     msg.clone(),
@@ -1199,8 +1217,11 @@ impl EngineWorker {
                     .as_ref()
                     .is_none_or(|s| s.device_path() != path);
                 if needs_reopen {
-                    match V4l2LoopbackSink::open(&path, out_w, out_h) {
-                        Ok(sink) => self.loopback_sink = Some(sink),
+                    match V4l2LoopbackSink::open(&path, out_w, out_h, out_fps) {
+                        Ok(sink) => {
+                            self.last_vcam_frame_at = Instant::now();
+                            self.loopback_sink = Some(sink);
+                        }
                         Err(err) => {
                             last_err = Some(err.to_string());
                             self.loopback_sink = None;
@@ -1511,14 +1532,19 @@ impl EngineWorker {
             .is_some_and(PipeWireVirtualCam::is_alive);
         if has_loopback || has_pw {
             bgra_to_yuyv(bgra, width, height, &mut self.yuyv_scratch);
+            if has_pw && self.recorder.is_none() {
+                bgra_to_nv12(bgra, width, height, &mut self.nv12_scratch);
+            }
             let paused = self.vcam_spec.paused;
-            if let Some(lb) = self.loopback_sink.as_mut()
-                && let Err(err) = lb.write_yuyv(&self.yuyv_scratch, width, height, paused)
-            {
-                tracing::warn!("v4l2loopback write error: {err}");
+            if let Some(lb) = self.loopback_sink.as_mut() {
+                if let Err(err) = lb.write_yuyv(&self.yuyv_scratch, width, height, paused) {
+                    tracing::warn!("v4l2loopback write error: {err}");
+                } else {
+                    self.last_vcam_frame_at = Instant::now();
+                }
             }
             if let Some(pw) = &self.pw_vcam {
-                pw.push_frame(bgra, &self.yuyv_scratch, paused);
+                pw.push_frame(bgra, &self.yuyv_scratch, &self.nv12_scratch, paused);
             }
         }
     }
@@ -1575,13 +1601,14 @@ impl EngineWorker {
             self.emit(Event::SnapshotCountdown(s));
         }
 
-        // 4. Keep writing paused placeholder to v4l2loopback even if camera is closed
-        if self.session.is_none()
-            && let Some(lb) = self.loopback_sink.as_mut()
+        // 4. Keep feeding v4l2loopback with keep-alive frames whenever the camera is closed,
+        // paused, or switching modes so Google Meet / Chrome / Firefox never time out on /dev/video10.
+        if let Some(lb) = self.loopback_sink.as_mut()
+            && (self.session.is_none()
+                || self.last_vcam_frame_at.elapsed() >= Duration::from_millis(200))
         {
-            let w = self.vcam_spec.output_width.unwrap_or(1280);
-            let h = self.vcam_spec.output_height.unwrap_or(720);
-            let _ = lb.write_yuyv(&[], w, h, true);
+            let _ = lb.write_keepalive(self.session.is_none() || self.vcam_spec.paused);
+            self.last_vcam_frame_at = Instant::now();
         }
 
         // 5. Emit recorder state & 1 Hz pipeline stats

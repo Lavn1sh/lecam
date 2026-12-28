@@ -13,10 +13,43 @@ const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
 const V4L2_BUF_TYPE_VIDEO_OUTPUT: u32 = 2;
 const V4L2_FIELD_NONE: u32 = 1;
 const V4L2_PIX_FMT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
-const V4L2_COLORSPACE_SRGB: u32 = 8;
+const V4L2_COLORSPACE_REC709: u32 = 3;
 
 const VIDIOC_QUERYCAP: libc::c_ulong = 0x8068_5600;
 const VIDIOC_S_FMT: libc::c_ulong = 0xc0d0_5605;
+const VIDIOC_S_PARM: libc::c_ulong = 0xc0cc_5616;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2Fract {
+    numerator: u32,
+    denominator: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2OutputParm {
+    capability: u32,
+    outputmode: u32,
+    timeperframe: V4l2Fract,
+    extendedmode: u32,
+    writebuffers: u32,
+    reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union V4l2StreamParmU {
+    output: V4l2OutputParm,
+    raw_data: [u8; 200],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2StreamParm {
+    type_: u32,
+    parm: V4l2StreamParmU,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -238,13 +271,16 @@ pub struct V4l2LoopbackSink {
     fd: OwnedFd,
     width: u32,
     height: u32,
+    fps: u32,
     paused_frame: Vec<u8>,
+    last_frame: Vec<u8>,
 }
 
 impl V4l2LoopbackSink {
-    pub fn open(path: &str, width: u32, height: u32) -> Result<Self> {
+    pub fn open(path: &str, width: u32, height: u32, fps: u32) -> Result<Self> {
         let width = (width & !1).max(16);
         let height = (height & !1).max(16);
+        let fps = fps.clamp(5, 120);
         let c_path = CString::new(path).context("invalid loopback device path")?;
         let raw = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if raw < 0 {
@@ -260,9 +296,15 @@ impl V4l2LoopbackSink {
             fd,
             width: 0,
             height: 0,
+            fps,
             paused_frame: Vec::new(),
+            last_frame: Vec::new(),
         };
         sink.configure_format(width, height)?;
+        // Immediately seed 2 frames on open so `exclusive_caps=1` exposes `VIDEO_CAPTURE` with
+        // valid buffers instantaneously for Chrome / Google Meet / Firefox / OBS readers.
+        let _ = sink.write_keepalive(true);
+        let _ = sink.write_keepalive(true);
         Ok(sink)
     }
 
@@ -285,7 +327,7 @@ impl V4l2LoopbackSink {
             field: V4L2_FIELD_NONE,
             bytesperline: width * 2,
             sizeimage: width * height * 2,
-            colorspace: V4L2_COLORSPACE_SRGB,
+            colorspace: V4L2_COLORSPACE_REC709,
             priv_: 0,
             flags: 0,
             ycbcr_enc: 0,
@@ -299,9 +341,20 @@ impl V4l2LoopbackSink {
                 io::Error::last_os_error()
             );
         }
+
+        // Set nominal output frame rate so WebRTC / Chrome / Firefox see a valid 30 fps interval.
+        let mut parm: V4l2StreamParm = unsafe { std::mem::zeroed() };
+        parm.type_ = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+        parm.parm.output.timeperframe = V4l2Fract {
+            numerator: 1,
+            denominator: self.fps.clamp(5, 120),
+        };
+        let _ = unsafe { libc::ioctl(self.fd.as_raw_fd(), VIDIOC_S_PARM, &mut parm) };
+
         self.width = width;
         self.height = height;
         self.paused_frame = generate_paused_yuyv_frame(width, height);
+        self.last_frame.clear();
         Ok(())
     }
 
@@ -311,8 +364,29 @@ impl V4l2LoopbackSink {
         let payload = if paused || yuyv.len() < expected {
             &self.paused_frame[..expected]
         } else {
-            &yuyv[..expected]
+            self.last_frame.clear();
+            self.last_frame.extend_from_slice(&yuyv[..expected]);
+            &self.last_frame[..expected]
         };
+        self.write_raw_payload(payload)
+    }
+
+    /// Writes a keep-alive frame (repeating the last good frame or the paused slate) so browsers
+    /// reading `/dev/video10` never time out during camera pauses or resolution switches.
+    pub fn write_keepalive(&mut self, paused: bool) -> Result<()> {
+        let expected = (self.width * self.height * 2) as usize;
+        if expected == 0 || self.paused_frame.len() < expected {
+            return Ok(());
+        }
+        let payload = if paused || self.last_frame.len() < expected {
+            &self.paused_frame[..expected]
+        } else {
+            &self.last_frame[..expected]
+        };
+        self.write_raw_payload(payload)
+    }
+
+    fn write_raw_payload(&self, payload: &[u8]) -> Result<()> {
         let rc = unsafe {
             libc::write(
                 self.fd.as_raw_fd(),

@@ -558,7 +558,17 @@ impl LeCamApp {
     pub(crate) fn push_record_spec(&self, cx: &mut Context<Self>) {
         self.engine
             .send(Command::UpdateRecordSpec(self.record_spec.clone()));
+        self.sync_mic_monitor();
         cx.notify();
+    }
+
+    pub(crate) fn sync_mic_monitor(&self) {
+        let should_monitor = self.active_tab == InspectorTab::Output
+            && self.panel_open
+            && !self.compact_mode
+            && self.record_spec.include_audio;
+        self.engine
+            .send(Command::SetMicMonitorActive(should_monitor));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1148,6 +1158,7 @@ impl LeCamApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.panel_open = !this.panel_open;
                                 this.persist_ui_prefs();
+                                this.sync_mic_monitor();
                                 cx.notify();
                             })),
                     ),
@@ -1916,6 +1927,7 @@ impl Render for LeCamApp {
             .on_action(cx.listener(|this, _: &ToggleCompactAction, _, cx| {
                 this.compact_mode = !this.compact_mode;
                 this.persist_ui_prefs();
+                this.sync_mic_monitor();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleHudAction, _, cx| {

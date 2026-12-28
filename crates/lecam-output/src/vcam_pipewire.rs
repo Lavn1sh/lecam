@@ -17,8 +17,10 @@ struct SharedPwFrame {
     height: u32,
     bgra: Vec<u8>,
     yuyv: Vec<u8>,
+    nv12: Vec<u8>,
     paused_bgra: Vec<u8>,
     paused_yuyv: Vec<u8>,
+    paused_nv12: Vec<u8>,
     paused: bool,
 }
 
@@ -38,14 +40,17 @@ impl PipeWireVirtualCam {
         let fps = fps.clamp(5, 120);
         let paused_bgra = generate_paused_bgra_frame(width, height);
         let paused_yuyv = generate_paused_yuyv_frame(width, height);
+        let paused_nv12 = yuyv_to_nv12(&paused_yuyv, width, height);
 
         let shared = Arc::new(Mutex::new(SharedPwFrame {
             width,
             height,
             bgra: paused_bgra.clone(),
             yuyv: paused_yuyv.clone(),
+            nv12: paused_nv12.clone(),
             paused_bgra,
             paused_yuyv,
+            paused_nv12,
             paused: false,
         }));
         let shared_bg = Arc::clone(&shared);
@@ -103,7 +108,7 @@ impl PipeWireVirtualCam {
         (g.width, g.height)
     }
 
-    pub fn push_frame(&self, bgra: &[u8], yuyv: &[u8], paused: bool) {
+    pub fn push_frame(&self, bgra: &[u8], yuyv: &[u8], nv12: &[u8], paused: bool) {
         let mut g = self.shared.lock();
         g.paused = paused;
         if paused {
@@ -118,6 +123,11 @@ impl PipeWireVirtualCam {
         if yuyv.len() >= expected_yuyv {
             g.yuyv.clear();
             g.yuyv.extend_from_slice(&yuyv[..expected_yuyv]);
+        }
+        let expected_nv12 = ((g.width * g.height) as usize * 3) / 2;
+        if nv12.len() >= expected_nv12 {
+            g.nv12.clear();
+            g.nv12.extend_from_slice(&nv12[..expected_nv12]);
         }
     }
 
@@ -170,13 +180,15 @@ fn run_pw_vircam_loop(
             "node.nick" => "LeCam Virtual Camera",
             *pw::keys::NODE_DESCRIPTION => "LeCam Virtual Camera",
             "node.pause-on-idle" => "false",
-            "priority.session" => "1000",
+            // Keep lower than physical webcam's `1000` so WirePlumber never accidentally routes
+            // default browser capture streams away from the hardware camera.
+            "priority.session" => "500",
         },
     )
     .map_err(|e| e.to_string())?;
 
     let initial_state = NegotiatedVideoState {
-        format: spa::param::video::VideoFormat::BGRx,
+        format: spa::param::video::VideoFormat::YUY2,
         width,
         height,
     };
@@ -211,13 +223,17 @@ fn run_pw_vircam_loop(
             state.width = neg_w;
             state.height = neg_h;
 
-            let bpp: u32 = if fmt == spa::param::video::VideoFormat::YUY2 {
-                2
+            let (stride, frame_size) = if fmt == spa::param::video::VideoFormat::NV12 {
+                (neg_w as i32, ((neg_w * neg_h) * 3 / 2) as i32)
             } else {
-                4
+                let bpp: u32 = if fmt == spa::param::video::VideoFormat::YUY2 {
+                    2
+                } else {
+                    4
+                };
+                let s = (neg_w * bpp) as i32;
+                (s, s * (neg_h as i32))
             };
-            let stride = (neg_w * bpp) as i32;
-            let frame_size = stride * (neg_h as i32);
 
             let data_types: i32 = (1 << spa::buffer::DataType::MemFd.as_raw())
                 | (1 << spa::buffer::DataType::MemPtr.as_raw());
@@ -301,15 +317,32 @@ fn run_pw_vircam_loop(
             let guard = shared.lock();
 
             let is_yuy2 = state.format == spa::param::video::VideoFormat::YUY2;
+            let is_nv12 = state.format == spa::param::video::VideoFormat::NV12;
             let is_rgba = state.format == spa::param::video::VideoFormat::RGBA
                 || state.format == spa::param::video::VideoFormat::RGBx;
-            let bpp = if is_yuy2 { 2usize } else { 4usize };
-            let stride = (guard.width as usize) * bpp;
-            let frame_bytes = stride * (guard.height as usize);
+            let (stride, frame_bytes) = if is_nv12 {
+                (
+                    guard.width as usize,
+                    ((guard.width * guard.height) as usize * 3) / 2,
+                )
+            } else {
+                let bpp = if is_yuy2 { 2usize } else { 4usize };
+                let s = (guard.width as usize) * bpp;
+                (s, s * (guard.height as usize))
+            };
 
             let written = if let Some(dst) = data.data() {
                 let copy_len = dst.len().min(frame_bytes);
-                if is_yuy2 {
+                if is_nv12 {
+                    let src = if guard.paused || guard.nv12.len() < copy_len {
+                        &guard.paused_nv12
+                    } else {
+                        &guard.nv12
+                    };
+                    let n = copy_len.min(src.len());
+                    dst[..n].copy_from_slice(&src[..n]);
+                    n
+                } else if is_yuy2 {
                     let src = if guard.paused || guard.yuyv.len() < copy_len {
                         &guard.paused_yuyv
                     } else {
@@ -354,10 +387,11 @@ fn run_pw_vircam_loop(
     // Emit one SPA_PARAM_EnumFormat pod per raw video format with a plain `Id` for VideoFormat,
     // plain `Rectangle` for VideoSize, and plain `Fraction` for VideoFramerate. OBS Studio's
     // `linux-pipewire` camera-portal parser strictly expects `SPA_POD_Id` (not `Choice::Enum`)
-    // on `SPA_FORMAT_VIDEO_format`, matching real `api.v4l2.source` nodes.
+    // on `SPA_FORMAT_VIDEO_format`, and WebRTC browsers (Firefox/Zen/Chrome) prefer `YUY2`/`NV12`.
     let offered_formats = [
-        spa::param::video::VideoFormat::BGRx,
         spa::param::video::VideoFormat::YUY2,
+        spa::param::video::VideoFormat::NV12,
+        spa::param::video::VideoFormat::BGRx,
         spa::param::video::VideoFormat::BGRA,
         spa::param::video::VideoFormat::RGBA,
     ];
@@ -437,4 +471,31 @@ impl Drop for PipeWireVirtualCam {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+#[cfg(feature = "pipewire")]
+fn yuyv_to_nv12(yuyv: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = (width & !1) as usize;
+    let h = (height & !1) as usize;
+    let y_len = w * h;
+    let mut out = vec![128u8; y_len + y_len / 2];
+    let (y_plane, uv_plane) = out.split_at_mut(y_len);
+    for row in 0..h {
+        let src_row = row * w * 2;
+        let y_row = row * w;
+        let uv_row = (row / 2) * w;
+        for col in (0..w).step_by(2) {
+            let si = src_row + col * 2;
+            if si + 3 >= yuyv.len() {
+                break;
+            }
+            y_plane[y_row + col] = yuyv[si];
+            y_plane[y_row + col + 1] = yuyv[si + 2];
+            if row % 2 == 0 {
+                uv_plane[uv_row + col] = yuyv[si + 1];
+                uv_plane[uv_row + col + 1] = yuyv[si + 3];
+            }
+        }
+    }
+    out
 }

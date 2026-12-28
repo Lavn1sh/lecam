@@ -69,6 +69,7 @@ impl LeCamApp {
                         let btn = if selected { btn.primary() } else { btn.ghost() };
                         btn.on_click(cx.listener(move |this, _, _, cx| {
                             this.active_tab = tab;
+                            this.sync_mic_monitor();
                             cx.notify();
                         }))
                     })),
@@ -1455,7 +1456,7 @@ impl LeCamApp {
                                 div()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("For Chrome/Meet/Discord/OBS V4L2"),
+                                    .child("Recommended for Google Meet, Chrome, Zen & Discord"),
                             ),
                     )
                     .child(
