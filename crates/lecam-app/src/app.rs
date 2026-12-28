@@ -1,6 +1,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -26,6 +27,10 @@ use lecam_core::{
 use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
 
 use crate::{
+    gallery::{
+        CapturedMedia, MediaKind, open_path_externally, reveal_in_file_manager,
+        scan_recent_captures,
+    },
     preview_sink::{AdaptivePreviewSink, aspect_fit_bounds},
     theme::apply_studio_theme,
 };
@@ -40,9 +45,20 @@ gpui_kit::actions!(
         ToggleSplitCompareAction,
         ToggleCompactAction,
         ToggleHudAction,
+        ToggleGalleryAction,
+        CloseOverlayAction,
+        GalleryPrevAction,
+        GalleryNextAction,
         QuitAction,
     ]
 );
+
+#[derive(Clone, Debug)]
+pub(crate) struct ToastBanner {
+    pub message: String,
+    pub is_error: bool,
+    pub media: Option<(PathBuf, MediaKind)>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -93,10 +109,13 @@ pub struct LeCamApp {
     pub(crate) show_camera_details: bool,
     pub(crate) show_effect_library: bool,
     pub(crate) expanded_effects: HashSet<u64>,
+    pub(crate) gallery_open: bool,
+    pub(crate) gallery_index: usize,
+    pub(crate) recent_captures: Vec<CapturedMedia>,
     pub(crate) dragging_split: bool,
     pub(crate) snapshot_countdown: Option<u32>,
     pub(crate) last_measured_fps: Option<(f32, f32)>,
-    pub(crate) toast_message: Option<(String, bool)>,
+    pub(crate) toast: Option<ToastBanner>,
     toast_seq: u64,
 
     pub(crate) preset_name_input: Entity<InputState>,
@@ -206,6 +225,18 @@ impl LeCamApp {
         })
         .detach();
 
+        let pic_dir = settings
+            .snapshot
+            .output_dir
+            .clone()
+            .unwrap_or_else(ConfigStore::default_pictures_dir);
+        let vid_dir = settings
+            .record
+            .output_dir
+            .clone()
+            .unwrap_or_else(ConfigStore::default_videos_dir);
+        let recent_captures = scan_recent_captures(&pic_dir, &vid_dir, 40);
+
         Ok(Self {
             focus_handle: cx.focus_handle(),
             engine,
@@ -241,10 +272,13 @@ impl LeCamApp {
             show_camera_details: false,
             show_effect_library: true,
             expanded_effects: HashSet::new(),
+            gallery_open: false,
+            gallery_index: 0,
+            recent_captures,
             dragging_split: false,
             snapshot_countdown: None,
             last_measured_fps: None,
-            toast_message: None,
+            toast: None,
             toast_seq: 0,
             preset_name_input,
             lut_path_input,
@@ -255,21 +289,93 @@ impl LeCamApp {
     }
 
     pub(crate) fn show_toast(&mut self, msg: String, is_err: bool, cx: &mut Context<Self>) {
+        self.show_toast_inner(
+            ToastBanner {
+                message: msg,
+                is_error: is_err,
+                media: None,
+            },
+            if is_err { 6 } else { 4 },
+            cx,
+        );
+    }
+
+    pub(crate) fn show_capture_toast(
+        &mut self,
+        msg: String,
+        path: PathBuf,
+        kind: MediaKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast_inner(
+            ToastBanner {
+                message: msg,
+                is_error: false,
+                media: Some((path, kind)),
+            },
+            5,
+            cx,
+        );
+    }
+
+    fn show_toast_inner(&mut self, banner: ToastBanner, secs: u64, cx: &mut Context<Self>) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
-        self.toast_message = Some((msg, is_err));
-        let secs = if is_err { 6 } else { 4 };
+        self.toast = Some(banner);
         cx.spawn(async move |this, cx| {
             smol::Timer::after(Duration::from_secs(secs)).await;
             let _ = this.update(cx, |app, cx| {
                 if app.toast_seq == seq {
-                    app.toast_message = None;
+                    app.toast = None;
                     cx.notify();
                 }
             });
         })
         .detach();
         cx.notify();
+    }
+
+    pub(crate) fn refresh_recent_captures(&mut self) {
+        let pic_dir = self
+            .snapshot_spec
+            .output_dir
+            .clone()
+            .unwrap_or_else(ConfigStore::default_pictures_dir);
+        let vid_dir = self
+            .record_spec
+            .output_dir
+            .clone()
+            .unwrap_or_else(ConfigStore::default_videos_dir);
+        self.recent_captures = scan_recent_captures(&pic_dir, &vid_dir, 40);
+        if self.gallery_index >= self.recent_captures.len() {
+            self.gallery_index = 0;
+        }
+    }
+
+    pub(crate) fn open_capture_in_gallery(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+        if let Some(pos) = self.recent_captures.iter().position(|c| &c.path == path) {
+            self.gallery_index = pos;
+        } else {
+            self.refresh_recent_captures();
+            if let Some(pos) = self.recent_captures.iter().position(|c| &c.path == path) {
+                self.gallery_index = pos;
+            }
+        }
+        self.gallery_open = true;
+        self.toast = None;
+        cx.notify();
+    }
+
+    pub(crate) fn gallery_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.gallery_open || self.recent_captures.is_empty() {
+            return;
+        }
+        let max_idx = self.recent_captures.len().saturating_sub(1) as isize;
+        let next = (self.gallery_index as isize + delta).clamp(0, max_idx) as usize;
+        if next != self.gallery_index {
+            self.gallery_index = next;
+            cx.notify();
+        }
     }
 
     fn apply_engine_event(&mut self, ev: Event, cx: &mut Context<Self>) {
@@ -359,14 +465,44 @@ impl LeCamApp {
             }
             Event::SnapshotSaved(path) => {
                 self.snapshot_countdown = None;
-                self.show_toast(format!("Saved snapshot to {}", path.display()), false, cx);
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("snapshot")
+                    .to_owned();
+                if let Some(item) = CapturedMedia::from_path(path.clone(), MediaKind::Photo) {
+                    self.recent_captures.retain(|c| c.path != item.path);
+                    self.recent_captures.insert(0, item);
+                    self.recent_captures.truncate(40);
+                }
+                self.show_capture_toast(
+                    format!("Saved snapshot: {file_name}"),
+                    path,
+                    MediaKind::Photo,
+                    cx,
+                );
             }
             Event::RecordingStateChanged(st) => {
                 self.recording_state = st;
             }
             Event::RecordingFinished(path) => {
                 self.recording_state = RecordingState::Idle;
-                self.show_toast(format!("Saved recording to {}", path.display()), false, cx);
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("recording")
+                    .to_owned();
+                if let Some(item) = CapturedMedia::from_path(path.clone(), MediaKind::Video) {
+                    self.recent_captures.retain(|c| c.path != item.path);
+                    self.recent_captures.insert(0, item);
+                    self.recent_captures.truncate(40);
+                }
+                self.show_capture_toast(
+                    format!("Saved recording: {file_name}"),
+                    path,
+                    MediaKind::Video,
+                    cx,
+                );
             }
             Event::VcamStateChanged(st) => {
                 self.vcam_state = st;
@@ -773,6 +909,30 @@ impl LeCamApp {
                                 }),
                         )
                     })
+                    .child({
+                        let open = self.gallery_open;
+                        let b = Button::new("hdr-gallery-toggle")
+                            .small()
+                            .icon(IconName::Images)
+                            .selected(open)
+                            .tooltip_with_action(
+                                if open {
+                                    "Close captures gallery"
+                                } else {
+                                    "Recent snapshots & recordings"
+                                },
+                                &ToggleGalleryAction,
+                                Some("LeCamRoot"),
+                            );
+                        let b = if open { b.primary() } else { b.ghost() };
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.gallery_open = !this.gallery_open;
+                            if this.gallery_open {
+                                this.refresh_recent_captures();
+                            }
+                            cx.notify();
+                        }))
+                    })
                     .child(
                         Button::new("hdr-refresh-devs")
                             .small()
@@ -1097,9 +1257,9 @@ impl LeCamApp {
                         ),
                 )
             })
-            // Toast notification banner
-            .when_some(self.toast_message.clone(), |el, (msg, is_err)| {
-                let toast_border = if is_err { danger } else { border };
+            // Actionable toast notification banner (View / Play / Folder + auto-dismiss)
+            .when_some(self.toast.clone(), |el, banner| {
+                let toast_border = if banner.is_error { danger } else { border };
                 el.child(
                     div()
                         .absolute()
@@ -1123,25 +1283,90 @@ impl LeCamApp {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    Icon::new(if is_err {
+                                    Icon::new(if banner.is_error {
                                         IconName::TriangleAlert
                                     } else {
                                         IconName::Info
                                     })
                                     .small(),
                                 )
-                                .child(msg),
+                                .child(banner.message),
                         )
                         .child(
-                            Button::new("dismiss-toast")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .tooltip("Dismiss")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toast_message = None;
-                                    cx.notify();
-                                })),
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .when_some(banner.media, |d, (path, kind)| {
+                                    let p_primary = path.clone();
+                                    let p_folder = path;
+                                    d.child(
+                                        Button::new("toast-open-media")
+                                            .xsmall()
+                                            .primary()
+                                            .icon(match kind {
+                                                MediaKind::Photo => IconName::Eye,
+                                                MediaKind::Video => IconName::Play,
+                                            })
+                                            .label(match kind {
+                                                MediaKind::Photo => "View",
+                                                MediaKind::Video => "Play",
+                                            })
+                                            .on_click(cx.listener(
+                                                move |this, _, _, cx| match kind {
+                                                    MediaKind::Photo => {
+                                                        this.open_capture_in_gallery(
+                                                            &p_primary, cx,
+                                                        );
+                                                    }
+                                                    MediaKind::Video => {
+                                                        this.toast = None;
+                                                        if let Err(err) =
+                                                            open_path_externally(&p_primary)
+                                                        {
+                                                            this.show_toast(
+                                                                format!(
+                                                                    "Failed opening video: {err}"
+                                                                ),
+                                                                true,
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("toast-open-folder")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Folder")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(err) = reveal_in_file_manager(&p_folder)
+                                                {
+                                                    this.show_toast(
+                                                        format!("Failed opening folder: {err}"),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("dismiss-toast")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Close)
+                                        .tooltip("Dismiss")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toast = None;
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
             })
@@ -1326,7 +1551,11 @@ impl LeCamApp {
                                     })),
                             ),
                     ),
-            );
+            )
+            // Hybrid in-app Photo Lightbox & Recent Captures overlay
+            .when(self.gallery_open, |el| {
+                el.child(self.render_gallery_overlay(cx))
+            });
 
         if self.compact_mode {
             div().flex_1().h_full().child(inner_stage)
@@ -1525,6 +1754,25 @@ impl Render for LeCamApp {
                 this.show_hud = !this.show_hud;
                 this.persist_ui_prefs();
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleGalleryAction, _, cx| {
+                this.gallery_open = !this.gallery_open;
+                if this.gallery_open {
+                    this.refresh_recent_captures();
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlayAction, _, cx| {
+                if this.gallery_open {
+                    this.gallery_open = false;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GalleryPrevAction, _, cx| {
+                this.gallery_step(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GalleryNextAction, _, cx| {
+                this.gallery_step(1, cx);
             }))
             .on_action(cx.listener(|_, _: &QuitAction, _, cx| {
                 cx.quit();

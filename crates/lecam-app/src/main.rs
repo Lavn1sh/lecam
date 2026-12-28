@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod gallery;
 mod inspector;
 mod preview_sink;
 mod theme;
@@ -11,7 +12,8 @@ use clap::Parser;
 use gpui_kit::*;
 
 use crate::app::{
-    LeCamApp, QuitAction, TakeSnapshotAction, ToggleCompactAction, ToggleHudAction,
+    CloseOverlayAction, GalleryNextAction, GalleryPrevAction, LeCamApp, QuitAction,
+    TakeSnapshotAction, ToggleCompactAction, ToggleGalleryAction, ToggleHudAction,
     ToggleMirrorAction, ToggleRecordAction, ToggleSplitCompareAction, ToggleVcamAction,
 };
 
@@ -56,6 +58,10 @@ fn main() {
                 KeyBinding::new("b", ToggleSplitCompareAction, Some("LeCamRoot")),
                 KeyBinding::new("f", ToggleCompactAction, Some("LeCamRoot")),
                 KeyBinding::new("h", ToggleHudAction, Some("LeCamRoot")),
+                KeyBinding::new("g", ToggleGalleryAction, Some("LeCamRoot")),
+                KeyBinding::new("escape", CloseOverlayAction, Some("LeCamRoot")),
+                KeyBinding::new("left", GalleryPrevAction, Some("LeCamRoot")),
+                KeyBinding::new("right", GalleryNextAction, Some("LeCamRoot")),
                 KeyBinding::new("ctrl-q", QuitAction, None),
             ]);
 

@@ -1,0 +1,88 @@
+# LeCam Production & Cross-Platform Shipping Roadmap
+
+> **Goal:** Ship **LeCam v1.0** as a rock-solid, zero-friction native webcam studio for **Linux** first (Wayland + X11), keeping GPU zero-copy performance and sub-30 ms preview latency as hard invariants—then expand cleanly to **macOS** and **Windows** using the existing `lecam-core` / `lecam-gpu` / `lecam-engine` architecture.
+
+---
+
+## Architecture Readiness Assessment
+
+LeCam already has strong cross-platform bones:
+- **Platform-agnostic today:** `lecam-core`, `lecam-config`, `lecam-gpu` (`wgpu` + WGSL + `turbojpeg`), `lecam-engine` (headless command/event coordinator), and `lecam-app` (`gpui-fast` native UI — already supports Linux, macOS, and Windows).
+- **Linux-specific today (behind clean crate boundaries):**
+  - `lecam-capture`: V4L2 + `udev` hotplug
+  - `lecam-output`: GStreamer recorder, PipeWire virtual camera, `v4l2loopback`, `librnnoise.so.0` dynamic loader, `xdg-open` / `FileManager1`
+
+---
+
+## Phase 1 — Linux v1.0 Production Hardening (Ship First)
+
+### 1.1 Zero-Dependency Bundled RNNoise (Works for 100% of Users)
+Right now `lecam-output/src/dsp.rs` dynamically loads `librnnoise.so.0` if present on the user's machine (works out of the box when OBS or `rnnoise` is installed, falls back to HPF + gate otherwise).
+- **Production upgrade:** Vendor or depend on **`nnnoiseless`** (pure-Rust MIT/BSD port of Xiph RNNoise, identical neural weights, ~200 KB binary size, zero C library dependency) behind a default Cargo feature `bundled-rnnoise`.
+- **Result:** Every Linux, macOS, and Windows user gets OBS-grade RNNoise speech denoising automatically with **zero external library installs**.
+
+### 1.2 Multi-App Camera Sharing & PipeWire Capture Backend
+Currently LeCam opens `/dev/video0` directly via V4L2, which locks `/dev/video0` exclusively until the user clicks **Release camera**.
+- **Add a `PipeWireCaptureBackend` in `lecam-capture`** (alongside V4L2):
+  - When PipeWire + WirePlumber manages the webcam (modern Fedora, Arch, Ubuntu 24.04+, SteamOS), PipeWire natively multiplexes one physical webcam to multiple apps simultaneously (LeCam + OBS + browser at the same time!).
+  - Keep direct V4L2 as an automatic fallback (and for advanced UVC extended controls via `VIDIOC_S_EXT_CTRLS` on `/dev/video*` while streaming via PipeWire).
+  - Keep the **Release camera** button for users on non-PipeWire setups.
+
+### 1.3 GStreamer / Recording Resilience & Codec Guarantees
+- **Bundle/document codec expectations & auto-fallback:**
+  - In Flatpak and AppImage builds, bundle `gstreamer`, `gst-plugins-base` (`opusenc`!), `gst-plugins-good`, `gst-plugins-bad` (VA-API / NVENC), and `gst-plugin-pipewire` inside the package runtime so **MKV (H.264/AV1 + Opus)**, **MP4 (H.264 + AAC/MP3)**, and **WebM (VP9/AV1 + Opus)** work identically on every distro.
+  - Add **hardware encoder health fallback**: if `nvh264enc` or `vah264enc` fails `PAUSED → PLAYING` on a broken driver (e.g., hybrid laptop with powered-down dGPU), automatically retry once with `x264enc` / `openh264enc` and notify the user cleanly instead of failing the recording!
+  - Persist audio/video sync test in CI using headless `audiotestsrc` + synthetic camera (`ffprobe` asserts exact A/V duration delta `< 150 ms`).
+
+### 1.4 Packaging & Distribution for Linux Users
+Ship 4 official Linux distribution formats automatically via GitHub Actions on every `vX.Y.Z` tag:
+
+| Format | Target Audience | Key Details |
+|---|---|---|
+| **Flatpak (Flathub)** | Universal Linux (SteamOS, Fedora, Ubuntu, Mint, Arch) | `org.lecam.LeCam` on `org.freedesktop.Platform` (already includes GStreamer + Opus + VA-API + PipeWire!). Permissions: `--device=all` (V4L2), `--socket=wayland`, `--socket=fallback-x11`, `--talk-name=org.freedesktop.portal.Camera`, `--filesystem=xdg-videos/LeCam:create`, `--filesystem=xdg-pictures/LeCam:create`. |
+| **AUR (`lecam` / `lecam-bin`)** | Arch, EndeavourOS, CachyOS, Manjaro | Already scaffolded in [PKGBUILD](file:///home/lavn1sh/coding/projects/lecam/packaging/aur/PKGBUILD); add `rnnoise`, `gst-plugins-base`, `v4l2loopback-dkms` (`optdepends`). |
+| **AppImage** | Portable zero-install `.AppImage` | Single executable bundling `lecam`, icons, and `nnnoiseless` statically; ideal for GitHub Releases direct downloads. |
+| **`.deb` & `.rpm`** | Ubuntu/Debian & Fedora/openSUSE | Generated via `cargo-deb` and `cargo-generate-rpm` in CI with exact `Depends:` on GStreamer & PipeWire runtime libs. |
+
+### 1.5 Production Polish, Observability & First-Run UX
+- **First-run onboarding card (dismissible):** Detects missing `v4l2loopback` or hardware encoders once, offers a clean 1-click setup summary without nagging.
+- **Crash-safe panic hook + log file:** Write rolling logs to `~/.local/state/lecam/lecam.log` (with a **"Copy diagnostic log"** button in **Camera → Formats & hardware details**) so users can attach actionable bug reports.
+- **Zero-copy performance CI gate:** Automated `lecam-cli --synthetic bench --seconds 5` check in CI ensuring `output_fps >= 29.5` and `dropped_frames == 0` in release mode.
+- **AppStream & Desktop Integration:** Validate `assets/org.lecam.LeCam.metainfo.xml` with `appstreamcli validate` and `desktop-file-validate` in CI; install `256×256` PNG + SVG icon into `/usr/share/icons/hicolor/`.
+- **Window & HiDPI polish:** Remember window size/position across restarts, add tray-icon / minimize-to-tray option for users running LeCam purely as a virtual camera in the background during meetings.
+
+---
+
+## Phase 2 — Native macOS Port (`v1.1`)
+
+`gpui-fast` and `wgpu` (Metal) already run natively on macOS with zero UI rewrites! Only 3 platform adapters are needed:
+1. **Capture (`lecam-capture/src/macos.rs`)**: `AVFoundation` (`AVCaptureSession` + `AVCaptureVideoDataOutput` delivering `CVPixelBuffer` NV12/BGRA) + UVC control bridge (`IOKit` USB control requests for external USB webcams).
+2. **Recording (`lecam-output/src/recorder_macos.rs`)**: `AVAssetWriter` + **VideoToolbox** hardware H.264/HEVC encoding + `AVAudioEngine` / `CoreAudio` mic capture routed through our exact same pure-Rust **`nnnoiseless` + Butterworth HPF + hysteresis gate** DSP!
+3. **Virtual Camera (`lecam-output/src/vcam_macos.rs`)**: Modern **CoreMediaIO Camera Extension (`CMIOExtension`)** (macOS 12.3+, works natively in OBS, Zoom, Chrome, Safari, FaceTime—replaces deprecated DAL plugins).
+4. **Packaging**: Universal2 `.app` bundle (Apple Silicon + Intel) + `.dmg`, signed with Apple Developer ID and notarized via `notarytool` in GitHub Actions.
+
+---
+
+## Phase 3 — Native Windows Port (`v1.2`)
+
+`gpui-fast` and `wgpu` (DX12 / Vulkan) already run natively on Windows! Platform adapters needed:
+1. **Capture (`lecam-capture/src/windows.rs`)**: **Windows Media Foundation** (`IMFSourceReader`) with hardware UVC control mapping (`IAMCameraControl` + `IAMVideoProcAmp` — maps 1:1 to `lecam-core::ControlDesc`!).
+2. **Recording (`lecam-output/src/recorder_windows.rs`)**: **Media Foundation Sink Writer** (`IMFSinkWriter`) with hardware NVENC / Intel QSV / AMD AMF H.264/HEVC + **WASAPI** mic capture through the exact same pure-Rust `nnnoiseless` DSP!
+3. **Virtual Camera (`lecam-output/src/vcam_windows.rs`)**: **Media Foundation Virtual Camera** (`MFCreateVirtualCamera`, built into Windows 11 22H2+ — zero third-party kernel drivers needed; falls back to DirectShow filter on Windows 10).
+4. **Packaging**: `.msi` / `.exe` installer via `WiX` or `cargo-packager` + WinGet manifest, Authenticode code-signed in CI.
+
+---
+
+## Recommended Execution Order (Next Sprints)
+
+1. **Sprint 1 (Core Production Readiness — Linux):**
+   - Add pure-Rust `nnnoiseless` so RNNoise works everywhere with zero system dependencies.
+   - Add hardware-to-software video encoder auto-fallback in `GstRecorder`.
+   - Add rolling file logs + **"Copy diagnostic bundle"** + window geometry persistence.
+   - Add system tray / background virtual camera mode (close to tray when VCam is active).
+2. **Sprint 2 (Linux Multi-App & Packaging):**
+   - Implement `PipeWireCaptureBackend` for seamless simultaneous LeCam + OBS + browser webcam sharing.
+   - Build & test **Flatpak**, **AppImage**, **AUR**, and **`.deb`/`.rpm`** CI release workflow on GitHub Actions.
+   - Ship **LeCam v1.0.0 for Linux** (GitHub Releases + Flathub + AUR).
+3. **Sprint 3 (macOS v1.1):** `AVFoundation` capture + `AVAssetWriter`/VideoToolbox + `CMIOExtension` virtual camera + notarized `.dmg`.
+4. **Sprint 4 (Windows v1.2):** Media Foundation capture + WASAPI + `IMFSinkWriter` + `MFCreateVirtualCamera` + WinGet installer.
