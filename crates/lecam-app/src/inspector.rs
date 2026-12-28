@@ -269,7 +269,8 @@ impl LeCamApp {
                         div()
                             .h_flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
+                            .when(!is_default, |d| d.child(modified_dot()))
                             .child(div().text_xs().font_medium().child(ctrl.name.clone()))
                             .when(!writable, |d| {
                                 d.child(div().text_xs().text_color(muted).child("(auto)"))
@@ -550,11 +551,11 @@ impl LeCamApp {
                                         });
                                         if let Ok(json) = serde_json::to_string_pretty(&report) {
                                             cx.write_to_clipboard(ClipboardItem::new_string(json));
-                                            this.toast_message = Some((
+                                            this.show_toast(
                                                 "Copied camera JSON report to clipboard".to_owned(),
                                                 false,
-                                            ));
-                                            cx.notify();
+                                                cx,
+                                            );
                                         }
                                     })),
                             ),
@@ -655,15 +656,33 @@ impl LeCamApp {
                 .as_ref()
                 .map_or_else(|| node.effect_id.clone(), |m| m.name.clone());
 
+            let is_expanded = self.expanded_effects.contains(&inst_id);
+            let has_params = meta_opt
+                .as_ref()
+                .is_some_and(|m| !m.params.is_empty() || m.compile_error.is_some());
+            let any_param_modified = meta_opt.as_ref().is_some_and(|m| {
+                m.params.iter().any(|p| {
+                    let cur = node
+                        .params
+                        .get(&p.key)
+                        .cloned()
+                        .unwrap_or_else(|| p.kind.default_value());
+                    !param_is_default(&cur, &p.kind.default_value())
+                })
+            });
+
+            let meta_for_reset = meta_opt.clone();
             let node_header = div()
                 .h_flex()
                 .items_center()
                 .justify_between()
+                .gap_1()
                 .child(
                     div()
                         .h_flex()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
+                        .flex_1()
                         .child(
                             Switch::new(("fx-enable", inst_id as usize))
                                 .checked(node.enabled)
@@ -680,12 +699,63 @@ impl LeCamApp {
                                     }
                                 })),
                         )
-                        .child(div().text_xs().font_semibold().child(title)),
+                        .when(has_params, |d| {
+                            d.child(
+                                Button::new(("fx-toggle", inst_id as usize))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(if is_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .label(title.clone())
+                                    .tooltip(if is_expanded {
+                                        "Collapse effect settings"
+                                    } else {
+                                        "Expand effect settings"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.expanded_effects.remove(&inst_id) {
+                                            this.expanded_effects.insert(inst_id);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(!has_params, |d| {
+                            d.child(div().text_xs().font_semibold().child(title))
+                        })
+                        .when(any_param_modified, |d| d.child(modified_dot())),
                 )
                 .child(
                     div()
                         .h_flex()
                         .gap_0p5()
+                        .when(any_param_modified, |d| {
+                            d.child(
+                                Button::new(("fx-reset-node", inst_id as usize))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::RotateCcw)
+                                    .tooltip("Reset effect parameters to defaults")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let (Some(n), Some(meta)) = (
+                                            this.effects_chain
+                                                .nodes
+                                                .iter_mut()
+                                                .find(|n| n.instance_id == inst_id),
+                                            &meta_for_reset,
+                                        ) {
+                                            for p in &meta.params {
+                                                n.params
+                                                    .insert(p.key.clone(), p.kind.default_value());
+                                            }
+                                            this.push_effects_chain(cx);
+                                        }
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new(("fx-up", inst_id as usize))
                                 .xsmall()
@@ -721,6 +791,7 @@ impl LeCamApp {
                                 .icon(IconName::Trash)
                                 .tooltip("Remove effect")
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.expanded_effects.remove(&inst_id);
                                     this.effects_chain
                                         .nodes
                                         .retain(|n| n.instance_id != inst_id);
@@ -730,7 +801,7 @@ impl LeCamApp {
                 );
 
             let mut param_rows: Vec<AnyElement> = Vec::new();
-            if let Some(meta) = &meta_opt {
+            if is_expanded && let Some(meta) = &meta_opt {
                 if let Some(err) = &meta.compile_error {
                     param_rows.push(
                         div()
@@ -743,13 +814,36 @@ impl LeCamApp {
                             .into_any_element(),
                     );
                 }
-                for p in &meta.params {
+                for (p_idx, p) in meta.params.iter().enumerate() {
                     let key = p.key.clone();
+                    let default_val = p.kind.default_value();
                     let cur_val = node
                         .params
                         .get(&key)
                         .cloned()
-                        .unwrap_or_else(|| p.kind.default_value());
+                        .unwrap_or_else(|| default_val.clone());
+                    let is_default = param_is_default(&cur_val, &default_val);
+                    let key_reset = key.clone();
+                    let def_reset = default_val.clone();
+
+                    let reset_btn =
+                        Button::new(("fx-p-reset", (inst_id as usize).wrapping_mul(53) + p_idx))
+                            .xsmall()
+                            .ghost()
+                            .disabled(!node.enabled || is_default)
+                            .icon(IconName::RotateCcw)
+                            .tooltip("Reset setting to default")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(n) = this
+                                    .effects_chain
+                                    .nodes
+                                    .iter_mut()
+                                    .find(|n| n.instance_id == inst_id)
+                                {
+                                    n.params.insert(key_reset.clone(), def_reset.clone());
+                                    this.push_effects_chain(cx);
+                                }
+                            }));
 
                     match &p.kind {
                         ParamKind::Float {
@@ -769,11 +863,28 @@ impl LeCamApp {
                                     .child(
                                         div()
                                             .h_flex()
+                                            .items_center()
                                             .justify_between()
                                             .text_xs()
-                                            .child(p.label.clone())
                                             .child(
-                                                div().text_color(muted).child(format!("{fv:.2}")),
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(!is_default, |d| d.child(modified_dot()))
+                                                    .child(p.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_color(muted)
+                                                            .child(format!("{fv:.2}")),
+                                                    )
+                                                    .child(reset_btn),
                                             ),
                                     )
                                     .child(Slider::new(&sl).disabled(!node.enabled))
@@ -788,31 +899,46 @@ impl LeCamApp {
                                     .h_flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_xs().child(p.label.clone()))
                                     .child(
-                                        Switch::new((
-                                            "fx-bool",
-                                            (inst_id as usize).wrapping_mul(17) + key.len(),
-                                        ))
-                                        .checked(bv)
-                                        .disabled(!node.enabled)
-                                        .accessibility_label(p.label.clone())
-                                        .on_click(
-                                            cx.listener(move |this, checked: &bool, _, cx| {
-                                                if let Some(n) = this
-                                                    .effects_chain
-                                                    .nodes
-                                                    .iter_mut()
-                                                    .find(|n| n.instance_id == inst_id)
-                                                {
-                                                    n.params.insert(
-                                                        key_cb.clone(),
-                                                        ParamValue::Bool(*checked),
-                                                    );
-                                                    this.push_effects_chain(cx);
-                                                }
-                                            }),
-                                        ),
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .when(!is_default, |d| d.child(modified_dot()))
+                                            .child(p.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(reset_btn)
+                                            .child(
+                                                Switch::new((
+                                                    "fx-bool",
+                                                    (inst_id as usize).wrapping_mul(17) + key.len(),
+                                                ))
+                                                .checked(bv)
+                                                .disabled(!node.enabled)
+                                                .accessibility_label(p.label.clone())
+                                                .on_click(cx.listener(
+                                                    move |this, checked: &bool, _, cx| {
+                                                        if let Some(n) = this
+                                                            .effects_chain
+                                                            .nodes
+                                                            .iter_mut()
+                                                            .find(|n| n.instance_id == inst_id)
+                                                        {
+                                                            n.params.insert(
+                                                                key_cb.clone(),
+                                                                ParamValue::Bool(*checked),
+                                                            );
+                                                            this.push_effects_chain(cx);
+                                                        }
+                                                    },
+                                                )),
+                                            ),
                                     )
                                     .into_any_element(),
                             );
@@ -852,7 +978,22 @@ impl LeCamApp {
                                 div()
                                     .v_flex()
                                     .gap_1()
-                                    .child(div().text_xs().child(p.label.clone()))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .text_xs()
+                                                    .when(!is_default, |d| d.child(modified_dot()))
+                                                    .child(p.label.clone()),
+                                            )
+                                            .child(reset_btn),
+                                    )
                                     .child(div().h_flex().flex_wrap().gap_1().children(btns))
                                     .into_any_element(),
                             );
@@ -864,7 +1005,22 @@ impl LeCamApp {
                                 div()
                                     .v_flex()
                                     .gap_1()
-                                    .child(div().text_xs().child(p.label.clone()))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .text_xs()
+                                                    .when(!is_default, |d| d.child(modified_dot()))
+                                                    .child(p.label.clone()),
+                                            )
+                                            .child(reset_btn),
+                                    )
                                     .child(
                                         div()
                                             .h_flex()
@@ -913,14 +1069,24 @@ impl LeCamApp {
             node_cards.push(
                 div()
                     .v_flex()
-                    .gap_2p5()
-                    .p_3()
+                    .gap_2()
+                    .p_2p5()
                     .rounded_xl()
                     .bg(card_bg)
                     .border_1()
                     .border_color(border)
                     .child(node_header)
-                    .children(param_rows)
+                    .when(!param_rows.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .pt_1p5()
+                                .border_t_1()
+                                .border_color(border.opacity(0.55))
+                                .v_flex()
+                                .gap_2()
+                                .children(param_rows),
+                        )
+                    })
                     .into_any_element(),
             );
         }
@@ -966,6 +1132,7 @@ impl LeCamApp {
                                 this.effects_chain
                                     .nodes
                                     .push(EffectNodeSpec::new(id, &meta));
+                                this.expanded_effects.insert(id);
                                 this.show_effect_library = false;
                                 this.push_effects_chain(cx);
                             }))
@@ -1024,6 +1191,7 @@ impl LeCamApp {
                                         .label("Clear")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.effects_chain.nodes.clear();
+                                            this.expanded_effects.clear();
                                             this.show_effect_library = true;
                                             this.push_effects_chain(cx);
                                         })),
@@ -1309,11 +1477,11 @@ impl LeCamApp {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 cmd_for_copy.clone(),
                                             ));
-                                            this.toast_message = Some((
+                                            this.show_toast(
                                                 format!("Copied: {cmd_for_copy}"),
                                                 false,
-                                            ));
-                                            cx.notify();
+                                                cx,
+                                            );
                                         })),
                                 ),
                             )
@@ -1334,14 +1502,15 @@ impl LeCamApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     match load_v4l2loopback_via_pkexec(10, "LeCam Virtual Camera") {
                                         Ok(()) => {
-                                            this.toast_message = Some((
+                                            this.show_toast(
                                                 "Loaded v4l2loopback (/dev/video10)".to_owned(),
                                                 false,
-                                            ));
+                                                cx,
+                                            );
                                             this.engine.send(Command::RefreshLoopbackDevices);
                                         }
                                         Err(err) => {
-                                            this.toast_message = Some((err.to_string(), true));
+                                            this.show_toast(err.to_string(), true, cx);
                                         }
                                     }
                                     cx.notify();
@@ -1357,9 +1526,7 @@ impl LeCamApp {
                                     let cmd =
                                         v4l2loopback_modprobe_command(10, "LeCam Virtual Camera");
                                     cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                                    this.toast_message =
-                                        Some(("Copied modprobe command".to_owned(), false));
-                                    cx.notify();
+                                    this.show_toast("Copied modprobe command".to_owned(), false, cx);
                                 })),
                         )
                         .child(
@@ -1374,9 +1541,11 @@ impl LeCamApp {
                                         "LeCam Virtual Camera",
                                     );
                                     cx.write_to_clipboard(ClipboardItem::new_string(conf));
-                                    this.toast_message =
-                                        Some(("Copied /etc/modprobe.d snippet".to_owned(), false));
-                                    cx.notify();
+                                    this.show_toast(
+                                        "Copied /etc/modprobe.d snippet".to_owned(),
+                                        false,
+                                        cx,
+                                    );
                                 })),
                         ),
                 )
@@ -1403,7 +1572,37 @@ impl LeCamApp {
                 div()
                     .v_flex()
                     .gap_1()
-                    .child(div().text_xs().text_color(muted).child("Output size"))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .when(cur_out_res.is_some(), |d| d.child(modified_dot()))
+                                    .child("Output size"),
+                            )
+                            .child(
+                                Button::new("reset-vcam-res")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(cur_out_res.is_none())
+                                    .icon(IconName::RotateCcw)
+                                    .tooltip("Reset output size to match camera")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.vcam_spec.output_width = None;
+                                        this.vcam_spec.output_height = None;
+                                        this.engine
+                                            .send(Command::SetVirtualCam(this.vcam_spec.clone()));
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
                     .child(div().h_flex().flex_wrap().gap_1().children(vcam_res_pills)),
             )
             .when_some(self.vcam_state.last_error.clone(), |el, err| {
@@ -1452,7 +1651,44 @@ impl LeCamApp {
             .map(|a| format!("Default ({})", a.name))
             .unwrap_or_else(|| "System default".to_owned());
 
+        let rec_format_modified = self.record_spec.container != ContainerFormat::Mkv
+            || self.record_spec.bitrate_kbps != 6000
+            || self.record_spec.codec != VideoCodecPref::Auto;
+        let thresh_modified = threshold_db != -38;
+        let strength_modified = self.record_spec.noise_reduction_ratio != 6;
+        let hp_modified = self.record_spec.noise_highpass_hz < 20;
+
         let rec_card = section_card(cx, "Recording & microphone")
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(muted)
+                            .when(rec_format_modified, |d| d.child(modified_dot()))
+                            .child("Format & bitrate"),
+                    )
+                    .child(
+                        Button::new("reset-rec-fmt")
+                            .xsmall()
+                            .ghost()
+                            .disabled(is_rec || !rec_format_modified)
+                            .icon(IconName::RotateCcw)
+                            .tooltip("Reset format, codec, and bitrate to defaults")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.record_spec.container = ContainerFormat::Mkv;
+                                this.record_spec.bitrate_kbps = 6000;
+                                this.record_spec.codec = VideoCodecPref::Auto;
+                                this.push_record_spec(cx);
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .h_flex()
@@ -1599,11 +1835,47 @@ impl LeCamApp {
                                         .child(
                                             div()
                                                 .h_flex()
+                                                .items_center()
                                                 .justify_between()
                                                 .text_xs()
                                                 .text_color(muted)
-                                                .child("Gate threshold")
-                                                .child(format!("{threshold_db} dB")),
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .when(thresh_modified, |el| {
+                                                            el.child(modified_dot())
+                                                        })
+                                                        .child("Gate threshold"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(format!("{threshold_db} dB"))
+                                                        .child(
+                                                            Button::new("reset-gate-thresh")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .disabled(
+                                                                    is_rec || !thresh_modified,
+                                                                )
+                                                                .icon(IconName::RotateCcw)
+                                                                .tooltip(
+                                                                    "Reset threshold to -38 dB",
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.record_spec
+                                                                            .noise_threshold_db =
+                                                                            -38;
+                                                                        this.push_record_spec(cx);
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
                                         )
                                         .child(Slider::new(&noise_slider).disabled(is_rec)),
                                 )
@@ -1613,30 +1885,65 @@ impl LeCamApp {
                                         .items_center()
                                         .justify_between()
                                         .gap_1()
-                                        .child(div().text_xs().text_color(muted).child("Strength"))
-                                        .child(div().h_flex().gap_1().children(
-                                            gate_strengths.into_iter().enumerate().map(
-                                                |(i, (ratio, lbl))| {
-                                                    let sel =
-                                                        self.record_spec.noise_reduction_ratio
-                                                            == ratio;
-                                                    let b = Button::new(("gate-ratio", i))
-                                                        .xsmall()
-                                                        .disabled(is_rec)
-                                                        .selected(sel)
-                                                        .label(lbl);
-                                                    let b =
-                                                        if sel { b.primary() } else { b.outline() };
-                                                    b.on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.record_spec
-                                                                .noise_reduction_ratio = ratio;
-                                                            this.push_record_spec(cx);
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .when(strength_modified, |el| {
+                                                    el.child(modified_dot())
+                                                })
+                                                .child("Strength"),
+                                        )
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .children(
+                                                    gate_strengths.into_iter().enumerate().map(
+                                                        |(i, (ratio, lbl))| {
+                                                            let sel = self
+                                                                .record_spec
+                                                                .noise_reduction_ratio
+                                                                == ratio;
+                                                            let b = Button::new(("gate-ratio", i))
+                                                                .xsmall()
+                                                                .disabled(is_rec)
+                                                                .selected(sel)
+                                                                .label(lbl);
+                                                            let b = if sel {
+                                                                b.primary()
+                                                            } else {
+                                                                b.outline()
+                                                            };
+                                                            b.on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.record_spec
+                                                                        .noise_reduction_ratio =
+                                                                        ratio;
+                                                                    this.push_record_spec(cx);
+                                                                },
+                                                            ))
                                                         },
-                                                    ))
-                                                },
-                                            ),
-                                        )),
+                                                    ),
+                                                )
+                                                .child(
+                                                    Button::new("reset-gate-strength")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(is_rec || !strength_modified)
+                                                        .icon(IconName::RotateCcw)
+                                                        .tooltip("Reset strength to Balanced")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.record_spec
+                                                                .noise_reduction_ratio = 6;
+                                                            this.push_record_spec(cx);
+                                                        })),
+                                                ),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -1645,22 +1952,50 @@ impl LeCamApp {
                                         .justify_between()
                                         .child(
                                             div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1p5()
                                                 .text_xs()
                                                 .text_color(muted)
+                                                .when(hp_modified, |el| el.child(modified_dot()))
                                                 .child("Rumble filter (85 Hz high-pass)"),
                                         )
                                         .child(
-                                            Switch::new("rec-hp-sw")
-                                                .checked(self.record_spec.noise_highpass_hz >= 20)
-                                                .disabled(is_rec)
-                                                .accessibility_label("High-pass rumble filter")
-                                                .on_click(cx.listener(
-                                                    |this, checked: &bool, _, cx| {
-                                                        this.record_spec.noise_highpass_hz =
-                                                            if *checked { 85 } else { 0 };
-                                                        this.push_record_spec(cx);
-                                                    },
-                                                )),
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new("reset-hp-filter")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(is_rec || !hp_modified)
+                                                        .icon(IconName::RotateCcw)
+                                                        .tooltip("Reset rumble filter to On")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.record_spec.noise_highpass_hz = 85;
+                                                            this.push_record_spec(cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Switch::new("rec-hp-sw")
+                                                        .checked(
+                                                            self.record_spec.noise_highpass_hz
+                                                                >= 20,
+                                                        )
+                                                        .disabled(is_rec)
+                                                        .accessibility_label(
+                                                            "High-pass rumble filter",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, checked: &bool, _, cx| {
+                                                                this.record_spec
+                                                                    .noise_highpass_hz =
+                                                                    if *checked { 85 } else { 0 };
+                                                                this.push_record_spec(cx);
+                                                            },
+                                                        )),
+                                                ),
                                         ),
                                 )
                             }),
@@ -1730,7 +2065,45 @@ impl LeCamApp {
         let timers = [(0u32, "0s"), (3, "3s"), (5, "5s"), (10, "10s")];
         let bursts = [(1u32, "1×"), (3, "3×"), (5, "5×")];
 
+        let snap_modified = self.snapshot_spec.format != SnapshotFormat::Png
+            || self.snapshot_spec.delay_secs != 0
+            || self.snapshot_spec.burst_count != 1
+            || !self.snapshot_spec.apply_effects
+            || self.snapshot_spec.copy_to_clipboard;
+
         let snap_card = section_card(cx, "Snapshots")
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(muted)
+                            .when(snap_modified, |d| d.child(modified_dot()))
+                            .child("Format, timer & burst"),
+                    )
+                    .child(
+                        Button::new("reset-snap-spec")
+                            .xsmall()
+                            .ghost()
+                            .disabled(!snap_modified)
+                            .icon(IconName::RotateCcw)
+                            .tooltip("Reset snapshot settings to defaults")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let dir = this.snapshot_spec.output_dir.clone();
+                                this.snapshot_spec = lecam_core::SnapshotSpec {
+                                    output_dir: dir,
+                                    ..Default::default()
+                                };
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .h_flex()
@@ -1998,20 +2371,35 @@ impl LeCamApp {
                                                     .device_presets
                                                     .insert(dev.id.to_string(), preset_id.clone());
                                                 this.engine.send(Command::SaveProfile(updated));
-                                                this.toast_message = Some((
+                                                this.show_toast(
                                                     format!(
                                                         "Linked preset '{preset_id}' to '{}'",
                                                         prof_bind.name
                                                     ),
                                                     false,
-                                                ));
-                                                cx.notify();
+                                                    cx,
+                                                );
                                             }
                                         })),
                                 ),
                         )
                     }),
             )
+    }
+}
+
+/// Subtle warm gold indicator dot showing that a setting has been modified from its default.
+pub(crate) fn modified_dot() -> Div {
+    div().size(px(6.0)).rounded_full().bg(rgb(0xe9c16c))
+}
+
+fn param_is_default(cur: &ParamValue, def: &ParamValue) -> bool {
+    match (cur, def) {
+        (ParamValue::Float(a), ParamValue::Float(b)) => (a - b).abs() < 1e-4,
+        (ParamValue::Bool(a), ParamValue::Bool(b)) => a == b,
+        (ParamValue::Choice(a), ParamValue::Choice(b)) => a == b,
+        (ParamValue::Path(a), ParamValue::Path(b)) => a == b,
+        _ => cur == def,
     }
 }
 

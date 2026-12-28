@@ -13,7 +13,10 @@ use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Sender, bounded};
 use lecam_core::{AudioSourceInfo, ContainerFormat, RecordSpec, RecordingState, VideoCodecPref};
 
-use crate::snapshot::local_timestamp_slug;
+use crate::{
+    dsp::{AudioNoiseGate, SharedNoiseFilterParams},
+    snapshot::local_timestamp_slug,
+};
 
 pub struct VideoRecordFrame {
     pub nv12: Vec<u8>,
@@ -297,61 +300,62 @@ impl From<&RecordSpec> for MicNoiseFilter {
     }
 }
 
-/// Builds the GStreamer audio denoising / noise-gate filter fragment (`audiocheblimit` high-pass
-/// rumble filter + `audiodynamic` soft-knee expander gate, plus `webrtcdsp` when available).
+/// Attaches our smooth envelope-following Butterworth HPF + hysteresis noise gate (`AudioNoiseGate`)
+/// to an `identity` element operating on `audio/x-raw,format=F32LE,rate=48000,channels=2`.
 #[cfg(feature = "gstreamer")]
-pub fn build_noise_filter_fragment(filter: MicNoiseFilter) -> String {
+fn attach_noise_gate_probe(
+    pipeline: &gstreamer::Pipeline,
+    element_name: &str,
+    params: Arc<SharedNoiseFilterParams>,
+) {
     use gstreamer as gst;
+    use gstreamer::prelude::*;
 
-    if !filter.enabled {
-        return String::new();
-    }
+    let Some(elem) = pipeline.by_name(element_name) else {
+        return;
+    };
+    let Some(pad) = elem.static_pad("src") else {
+        return;
+    };
 
-    let mut stages = Vec::new();
-    let has = |name: &str| gst::ElementFactory::find(name).is_some();
-
-    // 1. High-pass filter removes low-frequency AC hum, laptop fan rumble, and desk bumps
-    if filter.highpass_hz >= 20 && has("audiocheblimit") {
-        let cutoff = filter.highpass_hz.clamp(20, 300);
-        stages.push(format!(
-            "audiocheblimit mode=high-pass cutoff={cutoff} poles=4"
-        ));
-    }
-
-    // 2. Optional WebRTC spectral noise suppression if gst-plugins-bad webrtc is installed
-    if has("webrtcdsp") {
-        stages.push("webrtcdsp noise-suppression=true noise-suppression-level=moderate".to_owned());
-    }
-
-    // 3. Soft-knee dynamic expander / noise gate controlled by the user's dBFS threshold
-    if has("audiodynamic") {
-        let db = filter.threshold_db.clamp(-60, -6) as f32;
-        let linear = 10.0_f32.powf(db / 20.0).clamp(0.0005, 0.9);
-        let ratio = (filter.ratio.clamp(2, 20)) as f32;
-        stages.push(format!(
-            "audiodynamic mode=expander characteristics=soft-knee threshold={linear:.5} ratio={ratio:.1}"
-        ));
-    }
-
-    if stages.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " ! audioconvert ! audio/x-raw,format=F32LE ! {} ! audioconvert",
-            stages.join(" ! ")
-        )
-    }
-}
-
-#[cfg(not(feature = "gstreamer"))]
-pub fn build_noise_filter_fragment(_filter: MicNoiseFilter) -> String {
-    String::new()
+    let state = parking_lot::Mutex::new((AudioNoiseGate::new(48_000), Vec::<f32>::new()));
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let cfg = params.snapshot();
+        if !cfg.enabled {
+            let mut guard = state.lock();
+            guard.0.process_interleaved(&mut [], 2, cfg);
+            return gst::PadProbeReturn::Ok;
+        }
+        if let Some(gst::PadProbeData::Buffer(ref mut buf)) = info.data {
+            let buf_mut = buf.make_mut();
+            if let Ok(mut map) = buf_mut.map_writable() {
+                let bytes = map.as_mut_slice();
+                let sample_count = bytes.len() / 4;
+                if sample_count >= 2 {
+                    let mut guard = state.lock();
+                    let (gate, scratch) = &mut *guard;
+                    scratch.clear();
+                    scratch.reserve(sample_count);
+                    for &chunk in bytes.as_chunks::<4>().0 {
+                        scratch.push(f32::from_le_bytes(chunk));
+                    }
+                    gate.process_interleaved(scratch, 2, cfg);
+                    for (chunk, &val) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(scratch.iter())
+                    {
+                        *chunk = val.to_le_bytes();
+                    }
+                }
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 /// Standalone PipeWire microphone level monitor (`-60.0 .. 0.0` dBFS) so the UI meter stays live
 /// even while not actively recording to disk.
 pub struct MicLevelMonitor {
     level_centi_db: Arc<AtomicI32>,
+    filter_params: Arc<SharedNoiseFilterParams>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -367,14 +371,17 @@ impl MicLevelMonitor {
                 return None;
             }
             let src_frag = build_audio_src_fragment(audio_device.as_deref())?;
-            let filter_frag = build_noise_filter_fragment(noise_filter);
             let desc = format!(
-                "{src_frag} ! audio/x-raw ! audioconvert{filter_frag} ! level name=lvl interval=80000000 post-messages=true ! fakesink sync=false"
+                "{src_frag} ! audio/x-raw ! audioconvert ! audioresample ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! identity name=mon_gate ! level name=lvl interval=80000000 post-messages=true ! fakesink sync=false"
             );
             let pipeline = gst::parse::launch(&desc)
                 .ok()?
                 .downcast::<gst::Pipeline>()
                 .ok()?;
+
+            let filter_params = SharedNoiseFilterParams::new(noise_filter);
+            attach_noise_gate_probe(&pipeline, "mon_gate", Arc::clone(&filter_params));
+
             if pipeline.set_state(gst::State::Playing).is_err() {
                 return None;
             }
@@ -402,6 +409,7 @@ impl MicLevelMonitor {
 
             Some(Self {
                 level_centi_db,
+                filter_params,
                 stop,
                 join: Some(join),
             })
@@ -411,6 +419,10 @@ impl MicLevelMonitor {
             let _ = (audio_device, noise_filter);
             None
         }
+    }
+
+    pub fn update_filter(&self, filter: MicNoiseFilter) {
+        self.filter_params.update(filter);
     }
 
     pub fn level_db(&self) -> f32 {
@@ -577,6 +589,7 @@ impl GstRecorder {
             _ => "",
         };
 
+        let noise_filter = MicNoiseFilter::from(spec);
         let (audio_branch, encoder_summary) = if let Some(aud) = &probed_audio {
             let audio_src = build_audio_src_fragment(spec.audio_device.as_deref())
                 .context("No PipeWire or PulseAudio microphone source plugin found")?;
@@ -585,13 +598,11 @@ impl GstRecorder {
             } else {
                 ""
             };
-            let noise_filter = MicNoiseFilter::from(spec);
-            let noise_stage = build_noise_filter_fragment(noise_filter);
             let branch = format!(
-                " {audio_src} ! audio/x-raw ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! audioconvert ! audioresample{rate_stage} ! audio/x-raw,rate=48000,channels=2{noise_stage} ! level name=reclvl interval=80000000 post-messages=true ! {} ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! mux.",
+                " {audio_src} ! audio/x-raw ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! audioconvert ! audioresample{rate_stage} ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! identity name=rec_gate ! level name=reclvl interval=80000000 post-messages=true ! audioconvert ! {} ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! mux.",
                 aud.pipeline_fragment
             );
-            let filter_tag = if noise_filter.enabled && !noise_stage.is_empty() {
+            let filter_tag = if noise_filter.enabled {
                 " (Denoise)"
             } else {
                 ""
@@ -613,8 +624,7 @@ impl GstRecorder {
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
 
-        // Both appsrc (`do-timestamp=true`) and pipewiresrc (`do-timestamp=true`) stamp buffers
-        // from the same live GstPipeline running_time clock so audio and video stay locked in sync.
+        // Both appsrc (`do-timestamp=true`) and audio source share the live GstPipeline running_time.
         let pipeline_str = format!(
             "appsrc name=vidsrc is-live=true format=time do-timestamp=true ! videoconvert ! {} {parse_tag} ! queue ! {mux_frag} ! filesink location=\"{escaped_path}\"{audio_branch}",
             probed_video.pipeline_fragment
@@ -624,6 +634,14 @@ impl GstRecorder {
             .with_context(|| format!("failed building GStreamer pipeline: {pipeline_str}"))?
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow::anyhow!("parsed GStreamer graph was not a Pipeline"))?;
+
+        if probed_audio.is_some() {
+            attach_noise_gate_probe(
+                &pipeline,
+                "rec_gate",
+                SharedNoiseFilterParams::new(noise_filter),
+            );
+        }
 
         let appsrc = pipeline
             .by_name("vidsrc")

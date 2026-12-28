@@ -1,4 +1,10 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use gpui_kit::{
     assets::IconName,
@@ -86,10 +92,12 @@ pub struct LeCamApp {
     pub(crate) dark_mode: bool,
     pub(crate) show_camera_details: bool,
     pub(crate) show_effect_library: bool,
+    pub(crate) expanded_effects: HashSet<u64>,
     pub(crate) dragging_split: bool,
     pub(crate) snapshot_countdown: Option<u32>,
     pub(crate) last_measured_fps: Option<(f32, f32)>,
     pub(crate) toast_message: Option<(String, bool)>,
+    toast_seq: u64,
 
     pub(crate) preset_name_input: Entity<InputState>,
     pub(crate) lut_path_input: Entity<InputState>,
@@ -168,7 +176,7 @@ impl LeCamApp {
                 let alive = this
                     .update(cx, |app, cx| {
                         for ev in batch {
-                            app.apply_engine_event(ev);
+                            app.apply_engine_event(ev, cx);
                         }
                         cx.notify();
                     })
@@ -232,10 +240,12 @@ impl LeCamApp {
             dark_mode,
             show_camera_details: false,
             show_effect_library: true,
+            expanded_effects: HashSet::new(),
             dragging_split: false,
             snapshot_countdown: None,
             last_measured_fps: None,
             toast_message: None,
+            toast_seq: 0,
             preset_name_input,
             lut_path_input,
             control_sliders: HashMap::new(),
@@ -244,7 +254,25 @@ impl LeCamApp {
         })
     }
 
-    fn apply_engine_event(&mut self, ev: Event) {
+    pub(crate) fn show_toast(&mut self, msg: String, is_err: bool, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast_message = Some((msg, is_err));
+        let secs = if is_err { 6 } else { 4 };
+        cx.spawn(async move |this, cx| {
+            smol::Timer::after(Duration::from_secs(secs)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast_seq == seq {
+                    app.toast_message = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_engine_event(&mut self, ev: Event, cx: &mut Context<Self>) {
         match ev {
             Event::DevicesChanged(list) => self.devices = list,
             Event::Opened(opened) => {
@@ -294,10 +322,11 @@ impl LeCamApp {
                 ..
             } => {
                 self.last_measured_fps = Some((measured_fps, duration_secs));
-                self.toast_message = Some((
+                self.show_toast(
                     format!("Measured sensor rate: {measured_fps:.2} fps"),
                     false,
-                ));
+                    cx,
+                );
             }
             Event::ControlChanged { id, value, flags } => {
                 if let Some(c) = self.controls.iter_mut().find(|c| c.id == id) {
@@ -330,15 +359,14 @@ impl LeCamApp {
             }
             Event::SnapshotSaved(path) => {
                 self.snapshot_countdown = None;
-                self.toast_message = Some((format!("Saved snapshot to {}", path.display()), false));
+                self.show_toast(format!("Saved snapshot to {}", path.display()), false, cx);
             }
             Event::RecordingStateChanged(st) => {
                 self.recording_state = st;
             }
             Event::RecordingFinished(path) => {
                 self.recording_state = RecordingState::Idle;
-                self.toast_message =
-                    Some((format!("Saved recording to {}", path.display()), false));
+                self.show_toast(format!("Saved recording to {}", path.display()), false, cx);
             }
             Event::VcamStateChanged(st) => {
                 self.vcam_state = st;
@@ -350,11 +378,11 @@ impl LeCamApp {
                 self.stats = st;
             }
             Event::InfoMessage(msg) => {
-                self.toast_message = Some((msg, false));
+                self.show_toast(msg, false, cx);
             }
             Event::Error(err) => {
                 self.snapshot_countdown = None;
-                self.toast_message = Some((err, true));
+                self.show_toast(err, true, cx);
             }
         }
     }
@@ -513,10 +541,11 @@ impl LeCamApp {
     pub(crate) fn toggle_camera_connection(&mut self, cx: &mut Context<Self>) {
         if self.active_device.is_some() {
             self.engine.send(Command::CloseDevice);
-            self.toast_message = Some((
+            self.show_toast(
                 "Camera released — OBS or your browser can now open it directly.".to_owned(),
                 false,
-            ));
+                cx,
+            );
         } else if let Some(target_id) = self.last_device_id.clone().or_else(|| {
             self.devices
                 .iter()
@@ -654,23 +683,16 @@ impl LeCamApp {
             .text_color(fg)
             .border_b_1()
             .border_color(border)
-            // Left: Logo + Camera selector
+            // Left: Logo mark only (no redundant text) + Camera selector
             .child(
                 div()
                     .h_flex()
                     .items_center()
                     .gap_2p5()
                     .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                img(ImageSource::Image(self.logo_image.clone()))
-                                    .size(px(28.0))
-                                    .rounded_md(),
-                            )
-                            .child(div().text_sm().font_semibold().child("LeCam")),
+                        img(ImageSource::Image(self.logo_image.clone()))
+                            .size(px(30.0))
+                            .rounded_md(),
                     )
                     .child(div().w(px(1.0)).h(px(18.0)).bg(border))
                     .when(camera_pills.is_empty(), |d| {
@@ -866,11 +888,16 @@ impl LeCamApp {
             None
         };
 
-        div()
+        // Outer studio framing adds clean margin around the camera stage (never touches left edge)
+        let stage_outer_bg = cx.theme().background;
+        let stage_border = cx.theme().border;
+        let inner_stage = div()
             .id("lecam-viewport")
-            .flex_1()
-            .h_full()
+            .size_full()
             .relative()
+            .rounded_xl()
+            .border_1()
+            .border_color(stage_border.opacity(0.65))
             .bg(viewport_surround)
             .overflow_hidden()
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -1299,7 +1326,18 @@ impl LeCamApp {
                                     })),
                             ),
                     ),
-            )
+            );
+
+        if self.compact_mode {
+            div().flex_1().h_full().child(inner_stage)
+        } else {
+            div()
+                .flex_1()
+                .h_full()
+                .p_3()
+                .bg(stage_outer_bg)
+                .child(inner_stage)
+        }
     }
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {

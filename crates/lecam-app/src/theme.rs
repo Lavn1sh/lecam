@@ -4,10 +4,10 @@ use gpui_kit::{
 };
 
 /// Applies LeCam's studio themes:
-/// - **Dark mode**: Restores GPUI Kit's original neutral black dark theme untouched.
-/// - **Light mode**: Soft warm off-white surfaces (`#F6F3EC` / `#EEE9DF`) with `#E9C16C` warm
-///   gold accents and high-contrast deep charcoal ink (`#1A1610`) — zero harsh pure-white glare
-///   and zero blue or violet shades.
+/// - **Dark mode**: Pure neutral black/charcoal base from GPUI Kit with warm `#E9C16C` champagne
+///   gold accents adjusted for dark surfaces (zero blue/violet tint).
+/// - **Light mode**: Soft warm off-white surfaces (`#F6F3EC` / `#EEE9DF`) with `#E9C16C` gold
+///   accents and high-contrast `#1A1610` ink.
 pub fn apply_studio_theme(dark_mode: bool, window: Option<&mut Window>, cx: &mut App) {
     Theme::change(
         if dark_mode {
@@ -20,6 +20,36 @@ pub fn apply_studio_theme(dark_mode: bool, window: Option<&mut Window>, cx: &mut
     );
 
     if dark_mode {
+        Theme::update(cx, |theme| {
+            let c = &mut theme.colors;
+
+            // Keep GPUI Kit's pure neutral black/charcoal surfaces; accent with #E9C16C gold
+            let gold: Hsla = rgb(0xe9c16c).into();
+            let gold_hover: Hsla = rgb(0xf1cf85).into();
+            let gold_active: Hsla = rgb(0xd4aa52).into();
+            let on_gold: Hsla = rgb(0x14110c).into();
+
+            c.primary = gold;
+            c.primary_hover = gold_hover;
+            c.primary_active = gold_active;
+            c.primary_foreground = on_gold;
+
+            c.button_primary = gold;
+            c.button_primary_hover = gold_hover;
+            c.button_primary_active = gold_active;
+            c.button_primary_foreground = on_gold;
+
+            c.sidebar_primary = gold;
+            c.sidebar_primary_foreground = on_gold;
+
+            c.slider_bar = gold;
+            c.ring = gold;
+            c.link = gold;
+            c.link_hover = gold_hover;
+            c.link_active = gold_active;
+            c.info = gold;
+            c.selection = gold.opacity(0.26);
+        });
         return;
     }
 
@@ -37,7 +67,7 @@ pub fn apply_studio_theme(dark_mode: bool, window: Option<&mut Window>, cx: &mut
         let ink: Hsla = rgb(0x1b1712).into();
         let ink_muted: Hsla = rgb(0x625849).into();
 
-        // Requested #E9C16C champagne-gold accent with crisp #1A1610 ink (10.1:1 contrast)
+        // Warm #E9C16C champagne-gold accent with crisp #1A1610 ink (10.1:1 contrast)
         let primary: Hsla = rgb(0xe9c16c).into();
         let primary_hover: Hsla = rgb(0xdfb355).into();
         let primary_active: Hsla = rgb(0xcfa03e).into();

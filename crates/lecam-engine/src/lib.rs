@@ -651,15 +651,16 @@ impl EngineWorker {
             Command::RefreshLoopbackDevices => self.emit_vcam_state(None),
             Command::UpdateRecordSpec(spec) => {
                 let prev_dev = self.settings.record.audio_device.clone();
-                let prev_filter = MicNoiseFilter::from(&self.settings.record);
                 let next_filter = MicNoiseFilter::from(&spec);
                 self.settings.record = spec.clone();
                 self.save_settings_if_enabled();
-                if self.recorder.is_none()
-                    && (prev_dev != spec.audio_device || prev_filter != next_filter)
-                {
-                    self.mic_monitor =
-                        MicLevelMonitor::start(spec.audio_device.clone(), next_filter);
+                if self.recorder.is_none() {
+                    if prev_dev != spec.audio_device {
+                        self.mic_monitor =
+                            MicLevelMonitor::start(spec.audio_device.clone(), next_filter);
+                    } else if let Some(mon) = &self.mic_monitor {
+                        mon.update_filter(next_filter);
+                    }
                 }
             }
             Command::GpuReset(init) => match GpuProcessor::new(init) {

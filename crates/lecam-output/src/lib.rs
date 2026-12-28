@@ -1,14 +1,15 @@
 //! Snapshots, GStreamer recording, and virtual camera outputs for LeCam.
 
+pub mod dsp;
 pub mod recorder;
 pub mod snapshot;
 pub mod vcam_loopback;
 pub mod vcam_pipewire;
 
+pub use dsp::{AudioNoiseGate, SharedNoiseFilterParams};
 pub use recorder::{
     GstRecorder, MicLevelMonitor, MicNoiseFilter, ProbedAudioEncoder, ProbedEncoder,
-    VideoRecordFrame, build_noise_filter_fragment, enumerate_audio_sources, probe_audio_encoder,
-    probe_video_encoder,
+    VideoRecordFrame, enumerate_audio_sources, probe_audio_encoder, probe_video_encoder,
 };
 pub use snapshot::save_snapshot_bgra;
 pub use vcam_loopback::{
@@ -77,19 +78,8 @@ mod tests {
             .expect("should find at least one GStreamer MKV audio encoder on host");
         assert!(!aud.factory_name.is_empty());
 
-        assert!(build_noise_filter_fragment(MicNoiseFilter::default()).is_empty());
-        let denoise_frag = build_noise_filter_fragment(MicNoiseFilter {
-            enabled: true,
-            threshold_db: -38,
-            highpass_hz: 85,
-            ratio: 6,
-        });
-        assert!(denoise_frag.contains("audiodynamic"));
-        assert!(denoise_frag.contains("audiocheblimit"));
-        let test_graph = format!(
-            "audiotestsrc num-buffers=2 ! audio/x-raw,rate=48000,channels=2{denoise_frag} ! fakesink"
-        );
-        gstreamer::parse::launch(&test_graph)
-            .expect("noise filter pipeline fragment should parse cleanly in GStreamer");
+        let test_graph = "audiotestsrc num-buffers=2 ! audioconvert ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! identity name=noisegate ! audioconvert ! fakesink";
+        gstreamer::parse::launch(test_graph)
+            .expect("identity noisegate pipeline should parse cleanly in GStreamer");
     }
 }
