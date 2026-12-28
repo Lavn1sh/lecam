@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod diagnostics;
 mod gallery;
 mod inspector;
 mod preview_sink;
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use gpui_kit::*;
+use lecam_config::ConfigStore;
 
 use crate::app::{
     CloseOverlayAction, GalleryNextAction, GalleryPrevAction, LeCamApp, QuitAction,
@@ -34,16 +36,22 @@ struct Args {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,lecam=info")),
-        )
-        .init();
+    let log_path = diagnostics::init_logging_and_panic_hook();
 
     let args = Args::parse();
     let include_synthetic = args.synthetic;
     let smoke_exit_ms = args.smoke_exit_ms;
+
+    let saved_size = ConfigStore::open()
+        .and_then(|store| store.load_settings())
+        .ok()
+        .and_then(|s| match (s.window_width, s.window_height) {
+            (Some(w), Some(h)) if w.is_finite() && h.is_finite() => {
+                Some((w.clamp(760.0, 3840.0), h.clamp(480.0, 2160.0)))
+            }
+            _ => None,
+        })
+        .unwrap_or((1340.0, 820.0));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -68,7 +76,7 @@ fn main() {
             let window_opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1340.0), px(820.0)),
+                    size(px(saved_size.0), px(saved_size.1)),
                     cx,
                 ))),
                 app_id: Some("org.lecam.LeCam".to_owned()),
@@ -80,13 +88,20 @@ fn main() {
                 ..Default::default()
             };
 
+            let log_path_win = log_path.clone();
             gpui_kit::open_window(window_opts, cx, move |window, cx| {
-                cx.new(|cx| {
-                    let view = LeCamApp::new(include_synthetic, window, cx)
+                let entity = cx.new(|cx| {
+                    let view = LeCamApp::new(include_synthetic, log_path_win, window, cx)
                         .expect("failed initializing LeCamApp");
                     window.focus(&view.focus_handle, cx);
                     view
-                })
+                });
+                let weak = entity.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |app, cx| app.handle_window_close_request(window, cx))
+                        .unwrap_or(true)
+                });
+                entity
             })
             .detach_and_log_err(cx);
 

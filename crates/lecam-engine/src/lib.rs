@@ -1149,6 +1149,9 @@ impl EngineWorker {
 
         match GstRecorder::start(&spec, width, height, fps, &out_dir) {
             Ok(rec) => {
+                if let Some(notice) = rec.fallback_notice() {
+                    self.emit(Event::InfoMessage(notice.to_owned()));
+                }
                 self.emit(Event::RecordingStateChanged(rec.state()));
                 self.recorder = Some(rec);
             }

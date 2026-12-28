@@ -40,16 +40,38 @@ pub struct ProbedAudioEncoder {
 }
 
 #[cfg(feature = "gstreamer")]
-pub fn probe_video_encoder(
+fn encoder_pipeline_fragment(factory_name: &'static str, bitrate_kbps: u32) -> String {
+    let kbps = bitrate_kbps.clamp(500, 80_000);
+    let bps = u64::from(kbps) * 1000;
+    match factory_name {
+        "vah264enc" | "vah265enc" | "vaav1enc" | "vaapih264enc" => {
+            format!("{factory_name} bitrate={kbps}")
+        }
+        "nvh264enc" | "nvh265enc" => {
+            format!("{factory_name} bitrate={kbps} preset=low-latency-hq")
+        }
+        "x264enc" => {
+            format!("x264enc bitrate={kbps} speed-preset=veryfast tune=zerolatency key-int-max=60")
+        }
+        "openh264enc" => format!("openh264enc bitrate={bps}"),
+        "svtav1enc" => format!("svtav1enc target-bitrate={kbps} preset=8"),
+        "vp9enc" => format!("vp9enc target-bitrate={bps} deadline=1 cpu-used=4"),
+        "vp8enc" => format!("vp8enc target-bitrate={bps} deadline=1"),
+        other => other.to_owned(),
+    }
+}
+
+/// Returns all installed GStreamer video encoders compatible with `container`, ordered by user
+/// codec preference and hardware-first priority so `GstRecorder` can fall back smoothly to a
+/// software encoder if a hardware driver fails at runtime.
+#[cfg(feature = "gstreamer")]
+pub fn probe_video_encoders(
     container: ContainerFormat,
     pref: VideoCodecPref,
     bitrate_kbps: u32,
-) -> Result<ProbedEncoder> {
+) -> Result<Vec<ProbedEncoder>> {
     use gstreamer as gst;
     gst::init().context("failed initializing GStreamer")?;
-
-    let kbps = bitrate_kbps.clamp(500, 80_000);
-    let bps = u64::from(kbps) * 1000;
 
     let candidates: &[(&'static str, bool, VideoCodecPref)] = match container {
         ContainerFormat::Webm => &[
@@ -65,64 +87,112 @@ pub fn probe_video_encoder(
             ("vah265enc", true, VideoCodecPref::Hevc),
             ("nvh265enc", true, VideoCodecPref::Hevc),
             ("vaav1enc", true, VideoCodecPref::Av1),
-            ("openh264enc", false, VideoCodecPref::H264),
             ("x264enc", false, VideoCodecPref::H264),
+            ("openh264enc", false, VideoCodecPref::H264),
             ("svtav1enc", false, VideoCodecPref::Av1),
             ("vp9enc", false, VideoCodecPref::Vp9),
         ],
     };
 
-    let pick = candidates
-        .iter()
-        .find(|(name, _, codec)| {
-            (pref == VideoCodecPref::Auto || *codec == pref)
-                && gst::ElementFactory::find(name).is_some()
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .find(|(name, _, _)| gst::ElementFactory::find(name).is_some())
-        })
-        .copied();
+    let mut ordered = Vec::new();
+    // Preferred codec matches first (HW before SW)
+    for &(factory_name, is_hardware, codec) in candidates {
+        if (pref == VideoCodecPref::Auto || codec == pref)
+            && gst::ElementFactory::find(factory_name).is_some()
+        {
+            ordered.push(ProbedEncoder {
+                factory_name,
+                pipeline_fragment: encoder_pipeline_fragment(factory_name, bitrate_kbps),
+                is_hardware,
+            });
+        }
+    }
+    // Remaining container-compatible fallbacks (so broken HW codecs can fall back to SW)
+    for &(factory_name, is_hardware, _) in candidates {
+        if !ordered.iter().any(|e| e.factory_name == factory_name)
+            && gst::ElementFactory::find(factory_name).is_some()
+        {
+            ordered.push(ProbedEncoder {
+                factory_name,
+                pipeline_fragment: encoder_pipeline_fragment(factory_name, bitrate_kbps),
+                is_hardware,
+            });
+        }
+    }
 
-    let Some((factory_name, is_hardware, _)) = pick else {
+    if ordered.is_empty() {
         bail!(
             "No compatible GStreamer video encoder found for {}",
             container.label()
         );
-    };
-
-    let pipeline_fragment = match factory_name {
-        "vah264enc" | "vah265enc" | "vaav1enc" | "vaapih264enc" => {
-            format!("{factory_name} bitrate={kbps}")
-        }
-        "nvh264enc" | "nvh265enc" => {
-            format!("{factory_name} bitrate={kbps} preset=low-latency-hq")
-        }
-        "x264enc" => {
-            format!("x264enc bitrate={kbps} speed-preset=veryfast tune=zerolatency key-int-max=60")
-        }
-        "openh264enc" => format!("openh264enc bitrate={bps}"),
-        "svtav1enc" => format!("svtav1enc target-bitrate={kbps} preset=8"),
-        "vp9enc" => format!("vp9enc target-bitrate={bps} deadline=1 cpu-used=4"),
-        "vp8enc" => format!("vp8enc target-bitrate={bps} deadline=1"),
-        other => other.to_owned(),
-    };
-
-    Ok(ProbedEncoder {
-        factory_name,
-        pipeline_fragment,
-        is_hardware,
-    })
+    }
+    Ok(ordered)
 }
 
 #[cfg(not(feature = "gstreamer"))]
-pub fn probe_video_encoder(
+pub fn probe_video_encoders(
     _container: ContainerFormat,
     _pref: VideoCodecPref,
     _bitrate_kbps: u32,
-) -> Result<ProbedEncoder> {
+) -> Result<Vec<ProbedEncoder>> {
     bail!("GStreamer recording support was disabled at compile time")
+}
+
+pub fn probe_video_encoder(
+    container: ContainerFormat,
+    pref: VideoCodecPref,
+    bitrate_kbps: u32,
+) -> Result<ProbedEncoder> {
+    let mut all = probe_video_encoders(container, pref, bitrate_kbps)?;
+    Ok(all.remove(0))
+}
+
+/// Lists installed GStreamer video and audio encoders for diagnostic reports.
+pub fn list_available_encoders() -> (Vec<String>, Vec<String>) {
+    #[cfg(feature = "gstreamer")]
+    {
+        use gstreamer as gst;
+        if gst::init().is_err() {
+            return (Vec::new(), Vec::new());
+        }
+        let video_names = [
+            "vah264enc",
+            "vaapih264enc",
+            "nvh264enc",
+            "vah265enc",
+            "nvh265enc",
+            "vaav1enc",
+            "x264enc",
+            "openh264enc",
+            "svtav1enc",
+            "vp9enc",
+            "vp8enc",
+        ];
+        let audio_names = [
+            "opusenc",
+            "voaacenc",
+            "fdkaacenc",
+            "avenc_aac",
+            "lamemp3enc",
+            "flacenc",
+            "vorbisenc",
+        ];
+        let videos = video_names
+            .into_iter()
+            .filter(|n| gst::ElementFactory::find(n).is_some())
+            .map(ToOwned::to_owned)
+            .collect();
+        let audios = audio_names
+            .into_iter()
+            .filter(|n| gst::ElementFactory::find(n).is_some())
+            .map(ToOwned::to_owned)
+            .collect();
+        (videos, audios)
+    }
+    #[cfg(not(feature = "gstreamer"))]
+    {
+        (Vec::new(), Vec::new())
+    }
 }
 
 /// Probes an installed GStreamer audio encoder compatible with `container` (Opus, AAC, FLAC, MP3,
@@ -525,6 +595,7 @@ enum RecorderControlMsg {
 pub struct GstRecorder {
     path: PathBuf,
     encoder_name: String,
+    fallback_notice: Option<String>,
     started_at: Instant,
     paused_accum_ms: u64,
     pause_started: Option<Instant>,
@@ -559,7 +630,7 @@ impl GstRecorder {
         fs::create_dir_all(output_dir)
             .with_context(|| format!("failed creating video dir {}", output_dir.display()))?;
 
-        let probed_video = probe_video_encoder(spec.container, spec.codec, spec.bitrate_kbps)?;
+        let video_candidates = probe_video_encoders(spec.container, spec.codec, spec.bitrate_kbps)?;
         let probed_audio = if spec.include_audio {
             Some(probe_audio_encoder(spec.container)?)
         } else {
@@ -583,14 +654,8 @@ impl GstRecorder {
             ContainerFormat::Webm => "webmmux name=mux",
         };
 
-        let parse_tag = match probed_video.factory_name {
-            s if s.contains("264") => " ! h264parse",
-            s if s.contains("265") => " ! h265parse",
-            _ => "",
-        };
-
         let noise_filter = MicNoiseFilter::from(spec);
-        let (audio_branch, encoder_summary) = if let Some(aud) = &probed_audio {
+        let audio_branch = if let Some(aud) = &probed_audio {
             let audio_src = build_audio_src_fragment(spec.audio_device.as_deref())
                 .context("No PipeWire or PulseAudio microphone source plugin found")?;
             let rate_stage = if gst::ElementFactory::find("audiorate").is_some() {
@@ -598,24 +663,12 @@ impl GstRecorder {
             } else {
                 ""
             };
-            let branch = format!(
+            format!(
                 " {audio_src} ! audio/x-raw ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! audioconvert ! audioresample{rate_stage} ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! identity name=rec_gate ! level name=reclvl interval=80000000 post-messages=true ! audioconvert ! {} ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! mux.",
                 aud.pipeline_fragment
-            );
-            let filter_tag = if noise_filter.enabled {
-                " (Denoise)"
-            } else {
-                ""
-            };
-            (
-                branch,
-                format!(
-                    "{} + {}{}",
-                    probed_video.factory_name, aud.label, filter_tag
-                ),
             )
         } else {
-            (String::new(), probed_video.factory_name.to_owned())
+            String::new()
         };
 
         let escaped_path = path
@@ -624,46 +677,142 @@ impl GstRecorder {
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
 
-        // Both appsrc (`do-timestamp=true`) and audio source share the live GstPipeline running_time.
-        let pipeline_str = format!(
-            "appsrc name=vidsrc is-live=true format=time do-timestamp=true ! videoconvert ! {} {parse_tag} ! queue ! {mux_frag} ! filesink location=\"{escaped_path}\"{audio_branch}",
-            probed_video.pipeline_fragment
-        );
-
-        let pipeline = gst::parse::launch(&pipeline_str)
-            .with_context(|| format!("failed building GStreamer pipeline: {pipeline_str}"))?
-            .downcast::<gst::Pipeline>()
-            .map_err(|_| anyhow::anyhow!("parsed GStreamer graph was not a Pipeline"))?;
-
-        if probed_audio.is_some() {
-            attach_noise_gate_probe(
-                &pipeline,
-                "rec_gate",
-                SharedNoiseFilterParams::new(noise_filter),
-            );
-        }
-
-        let appsrc = pipeline
-            .by_name("vidsrc")
-            .context("missing appsrc 'vidsrc'")?
-            .dynamic_cast::<gstreamer_app::AppSrc>()
-            .map_err(|_| anyhow::anyhow!("vidsrc is not an AppSrc"))?;
-
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "NV12")
             .field("width", width as i32)
             .field("height", height as i32)
             .field("framerate", gst::Fraction::new(fps as i32, 1))
             .build();
-        appsrc.set_caps(Some(&caps));
-        appsrc.set_format(gst::Format::Time);
-        appsrc.set_is_live(true);
-        appsrc.set_do_timestamp(true);
-        appsrc.set_max_bytes(u64::from(width) * u64::from(height) * 12);
 
-        pipeline
-            .set_state(gst::State::Playing)
-            .context("failed setting GStreamer recorder to Playing")?;
+        let primary_encoder = video_candidates[0].clone();
+        let mut started: Option<(gst::Pipeline, gstreamer_app::AppSrc, ProbedEncoder)> = None;
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for candidate in &video_candidates {
+            let parse_tag = match candidate.factory_name {
+                s if s.contains("264") => " ! h264parse",
+                s if s.contains("265") => " ! h265parse",
+                _ => "",
+            };
+            // Both appsrc (`do-timestamp=true`) and audio source share the live GstPipeline running_time.
+            let pipeline_str = format!(
+                "appsrc name=vidsrc is-live=true format=time do-timestamp=true ! videoconvert ! {} {parse_tag} ! queue ! {mux_frag} ! filesink location=\"{escaped_path}\"{audio_branch}",
+                candidate.pipeline_fragment
+            );
+
+            let launch_res: Result<(gst::Pipeline, gstreamer_app::AppSrc)> = (|| {
+                let pipeline = gst::parse::launch(&pipeline_str)
+                    .with_context(|| format!("failed building GStreamer pipeline: {pipeline_str}"))?
+                    .downcast::<gst::Pipeline>()
+                    .map_err(|_| anyhow::anyhow!("parsed GStreamer graph was not a Pipeline"))?;
+
+                if probed_audio.is_some() {
+                    attach_noise_gate_probe(
+                        &pipeline,
+                        "rec_gate",
+                        SharedNoiseFilterParams::new(noise_filter),
+                    );
+                }
+
+                let appsrc = pipeline
+                    .by_name("vidsrc")
+                    .context("missing appsrc 'vidsrc'")?
+                    .dynamic_cast::<gstreamer_app::AppSrc>()
+                    .map_err(|_| anyhow::anyhow!("vidsrc is not an AppSrc"))?;
+                appsrc.set_caps(Some(&caps));
+                appsrc.set_format(gst::Format::Time);
+                appsrc.set_is_live(true);
+                appsrc.set_do_timestamp(true);
+                appsrc.set_max_bytes(u64::from(width) * u64::from(height) * 12);
+
+                if let Err(err) = pipeline.set_state(gst::State::Playing) {
+                    let _ = pipeline.set_state(gst::State::Null);
+                    bail!(
+                        "{} failed entering Playing state: {err}",
+                        candidate.factory_name
+                    );
+                }
+
+                // Verify the encoder actually completes live transition without driver init errors.
+                let (state_res, _, _) = pipeline.state(Some(gst::ClockTime::from_mseconds(250)));
+                let bus_err = pipeline.bus().and_then(|bus| {
+                    bus.pop_filtered(&[gst::MessageType::Error])
+                        .and_then(|msg| {
+                            if let gst::MessageView::Error(e) = msg.view() {
+                                Some(format!("{} ({:?})", e.error(), e.debug()))
+                            } else {
+                                None
+                            }
+                        })
+                });
+                if let Some(err_text) = bus_err {
+                    let _ = pipeline.set_state(gst::State::Null);
+                    bail!(
+                        "{} emitted startup error: {err_text}",
+                        candidate.factory_name
+                    );
+                }
+                if let Err(err) = state_res {
+                    let _ = pipeline.set_state(gst::State::Null);
+                    bail!("{} state transition failed: {err}", candidate.factory_name);
+                }
+
+                Ok((pipeline, appsrc))
+            })();
+
+            match launch_res {
+                Ok((pipeline, appsrc)) => {
+                    started = Some((pipeline, appsrc, candidate.clone()));
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        encoder = candidate.factory_name,
+                        hardware = candidate.is_hardware,
+                        "Video encoder startup failed; trying next fallback: {err}"
+                    );
+                    let _ = fs::remove_file(&path);
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        let (pipeline, appsrc, active_video) = match started {
+            Some(v) => v,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    anyhow::anyhow!("All GStreamer video encoders failed to initialize")
+                }));
+            }
+        };
+
+        let fallback_notice = if active_video.factory_name != primary_encoder.factory_name {
+            let mode = if active_video.is_hardware {
+                "fallback hardware"
+            } else {
+                "software"
+            };
+            Some(format!(
+                "Encoder {} unavailable — recording with {mode} {}",
+                primary_encoder.factory_name, active_video.factory_name
+            ))
+        } else {
+            None
+        };
+
+        let encoder_summary = if let Some(aud) = &probed_audio {
+            let filter_tag = if noise_filter.enabled {
+                " (Denoise)"
+            } else {
+                ""
+            };
+            format!(
+                "{} + {}{}",
+                active_video.factory_name, aud.label, filter_tag
+            )
+        } else {
+            active_video.factory_name.to_owned()
+        };
 
         let (tx, rx) = bounded::<RecorderControlMsg>(28);
         let paused = Arc::new(AtomicBool::new(false));
@@ -731,6 +880,7 @@ impl GstRecorder {
         Ok(Self {
             path,
             encoder_name: encoder_summary,
+            fallback_notice,
             started_at: Instant::now(),
             paused_accum_ms: 0,
             pause_started: None,
@@ -796,6 +946,10 @@ impl GstRecorder {
 
     pub fn mic_level_db(&self) -> f32 {
         (self.mic_level_centi_db.load(Ordering::Relaxed) as f32 / 100.0).clamp(-60.0, 0.0)
+    }
+
+    pub fn fallback_notice(&self) -> Option<&str> {
+        self.fallback_notice.as_deref()
     }
 
     pub fn state(&self) -> RecordingState {

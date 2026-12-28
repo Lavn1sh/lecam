@@ -21,6 +21,10 @@ pub enum ThemePreference {
     Light,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub last_device_id: Option<DeviceId>,
@@ -31,6 +35,14 @@ pub struct AppSettings {
     pub compact_mode: bool,
     #[serde(default)]
     pub show_hud: bool,
+    #[serde(default = "default_true")]
+    pub panel_open: bool,
+    #[serde(default = "default_true")]
+    pub keep_running_when_vcam_active: bool,
+    #[serde(default)]
+    pub window_width: Option<f32>,
+    #[serde(default)]
+    pub window_height: Option<f32>,
     #[serde(default)]
     pub snapshot: SnapshotSpec,
     #[serde(default)]
@@ -47,6 +59,10 @@ impl Default for AppSettings {
             theme: ThemePreference::Dark,
             compact_mode: false,
             show_hud: false,
+            panel_open: true,
+            keep_running_when_vcam_active: true,
+            window_width: None,
+            window_height: None,
             snapshot: SnapshotSpec::default(),
             record: RecordSpec::default(),
             vcam: VcamSpec::default(),
@@ -372,6 +388,18 @@ impl ConfigStore {
             return user_dirs.home_dir().join("Videos").join("LeCam");
         }
         PathBuf::from("Videos/LeCam")
+    }
+
+    /// Rolling application log path (`~/.local/state/lecam/lecam.log` on Linux).
+    pub fn state_log_path() -> PathBuf {
+        if let Some(proj) = ProjectDirs::from("org", "lecam", "lecam") {
+            let dir = proj
+                .state_dir()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| proj.data_local_dir().join("logs"));
+            return dir.join("lecam.log");
+        }
+        PathBuf::from("lecam.log")
     }
 
     pub fn settings_path(&self) -> PathBuf {

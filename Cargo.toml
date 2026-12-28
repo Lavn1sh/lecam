@@ -44,6 +44,7 @@ gstreamer-app = "0.25"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2"
 naga = { version = "=31.0.1", features = ["wgsl-in"] }
+nnnoiseless = { version = "0.5.2", default-features = false }
 notify = "8"
 parking_lot = "0.12"
 pipewire = { version = "0.10", features = ["v0_3_34"] }

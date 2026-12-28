@@ -22,7 +22,11 @@ use lecam_output::{
     v4l2loopback_persistent_config_snippet,
 };
 
-use crate::app::{InspectorTab, LeCamApp, clean_device_display_name};
+use crate::{
+    app::{InspectorTab, LeCamApp, clean_device_display_name},
+    diagnostics::build_diagnostic_report,
+    gallery::reveal_in_file_manager,
+};
 
 impl LeCamApp {
     pub(crate) fn render_inspector(
@@ -554,6 +558,48 @@ impl LeCamApp {
                                             this.show_toast(
                                                 "Copied camera JSON report to clipboard".to_owned(),
                                                 false,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("copy-diagnostic-bundle")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Info)
+                                    .label("Copy diagnostics")
+                                    .tooltip("Copy system, encoder, and recent log report")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let mode =
+                                            this.preview_sink.borrow().mode_label().to_owned();
+                                        let report = build_diagnostic_report(
+                                            &this.log_path,
+                                            &mode,
+                                            this.active_device.as_ref(),
+                                            this.active_format,
+                                            &this.vcam_state,
+                                        );
+                                        cx.write_to_clipboard(ClipboardItem::new_string(report));
+                                        this.show_toast(
+                                            "Copied diagnostic report to clipboard".to_owned(),
+                                            false,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("open-log-folder")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::FolderOpen)
+                                    .label("Log file")
+                                    .tooltip("Show rolling lecam.log in file manager")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Err(err) = reveal_in_file_manager(&this.log_path) {
+                                            this.show_toast(
+                                                format!("Could not open log folder: {err}"),
+                                                true,
                                                 cx,
                                             );
                                         }
@@ -1570,6 +1616,34 @@ impl LeCamApp {
             )
             .child(
                 div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .v_flex()
+                            .child(div().text_xs().child("Keep live on window close"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Minimize instead of quitting while active"),
+                            ),
+                    )
+                    .child(
+                        Switch::new("vcam-keep-live-sw")
+                            .checked(self.keep_running_when_vcam_active)
+                            .accessibility_label("Keep virtual camera live when closing window")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.keep_running_when_vcam_active = *checked;
+                                this.persist_ui_prefs();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
                     .v_flex()
                     .gap_1()
                     .child(
@@ -1888,7 +1962,7 @@ impl LeCamApp {
                                                         .bg(primary.opacity(0.18))
                                                         .text_color(primary)
                                                         .text_xs()
-                                                        .child("RNNoise"),
+                                                        .child("RNNoise AI"),
                                                 )
                                             }),
                                     )

@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["gstreamer", "pipewire", "clipboard"]
+default = ["gstreamer", "pipewire", "clipboard", "bundled-rnnoise"]
+bundled-rnnoise = ["dep:nnnoiseless"]
 clipboard = ["dep:arboard"]
 gstreamer = ["dep:gstreamer", "dep:gstreamer-app"]
 pipewire = ["dep:pipewire"]
@@ -19,6 +20,7 @@ gstreamer-app = { workspace = true, optional = true }
 image.workspace = true
 lecam-core.workspace = true
 libc.workspace = true
+nnnoiseless = { workspace = true, optional = true }
 parking_lot.workspace = true
 pipewire = { workspace = true, optional = true }
 tracing.workspace = true

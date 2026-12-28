@@ -9,7 +9,8 @@ pub mod vcam_pipewire;
 pub use dsp::{AudioNoiseGate, SharedNoiseFilterParams, rnnoise_available};
 pub use recorder::{
     GstRecorder, MicLevelMonitor, MicNoiseFilter, ProbedAudioEncoder, ProbedEncoder,
-    VideoRecordFrame, enumerate_audio_sources, probe_audio_encoder, probe_video_encoder,
+    VideoRecordFrame, enumerate_audio_sources, list_available_encoders, probe_audio_encoder,
+    probe_video_encoder, probe_video_encoders,
 };
 pub use snapshot::save_snapshot_bgra;
 pub use vcam_loopback::{
@@ -70,9 +71,16 @@ mod tests {
     #[cfg(feature = "gstreamer")]
     #[test]
     fn gstreamer_video_and_audio_encoder_probing_finds_host_encoders() {
-        let vid = probe_video_encoder(ContainerFormat::Mkv, VideoCodecPref::Auto, 4000)
+        let vid_all = probe_video_encoders(ContainerFormat::Mkv, VideoCodecPref::Auto, 4000)
             .expect("should find at least one GStreamer video encoder on host");
-        assert!(!vid.factory_name.is_empty());
+        assert!(!vid_all.is_empty());
+        let vid = probe_video_encoder(ContainerFormat::Mkv, VideoCodecPref::Auto, 4000)
+            .expect("single encoder wrapper should return first candidate");
+        assert_eq!(vid.factory_name, vid_all[0].factory_name);
+
+        let (v_list, a_list) = list_available_encoders();
+        assert!(!v_list.is_empty());
+        assert!(!a_list.is_empty());
 
         let aud = probe_audio_encoder(ContainerFormat::Mkv)
             .expect("should find at least one GStreamer MKV audio encoder on host");

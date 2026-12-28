@@ -117,6 +117,12 @@ pub struct LeCamApp {
     pub(crate) last_measured_fps: Option<(f32, f32)>,
     pub(crate) toast: Option<ToastBanner>,
     toast_seq: u64,
+    pub(crate) log_path: PathBuf,
+    pub(crate) keep_running_when_vcam_active: bool,
+    pub(crate) close_prompt_open: bool,
+    force_quit: bool,
+    window_size: (f32, f32),
+    _window_bounds_sub: Subscription,
 
     pub(crate) preset_name_input: Entity<InputState>,
     pub(crate) lut_path_input: Entity<InputState>,
@@ -144,6 +150,7 @@ pub(crate) fn clean_device_display_name(raw: &str) -> String {
 impl LeCamApp {
     pub fn new(
         include_synthetic: bool,
+        log_path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Self> {
@@ -236,6 +243,19 @@ impl LeCamApp {
             .clone()
             .unwrap_or_else(ConfigStore::default_videos_dir);
         let recent_captures = scan_recent_captures(&pic_dir, &vid_dir, 40);
+        let init_vp = window.viewport_size();
+        let initial_window_size = (
+            f32::from(init_vp.width).clamp(760.0, 3840.0),
+            f32::from(init_vp.height).clamp(480.0, 2160.0),
+        );
+        let window_bounds_sub = cx.observe_window_bounds(window, |this, window, _cx| {
+            let vp = window.viewport_size();
+            let w = f32::from(vp.width);
+            let h = f32::from(vp.height);
+            if w >= 700.0 && h >= 440.0 {
+                this.window_size = (w, h);
+            }
+        });
 
         Ok(Self {
             focus_handle: cx.focus_handle(),
@@ -265,7 +285,7 @@ impl LeCamApp {
             audio_sources: Vec::new(),
             stats: PipelineStats::default(),
             active_tab: InspectorTab::Camera,
-            panel_open: true,
+            panel_open: settings.panel_open,
             compact_mode: settings.compact_mode,
             show_hud: settings.show_hud,
             dark_mode,
@@ -280,6 +300,12 @@ impl LeCamApp {
             last_measured_fps: None,
             toast: None,
             toast_seq: 0,
+            log_path,
+            keep_running_when_vcam_active: settings.keep_running_when_vcam_active,
+            close_prompt_open: false,
+            force_quit: false,
+            window_size: initial_window_size,
+            _window_bounds_sub: window_bounds_sub,
             preset_name_input,
             lut_path_input,
             control_sliders: HashMap::new(),
@@ -710,7 +736,7 @@ impl LeCamApp {
         cx.notify();
     }
 
-    fn persist_ui_prefs(&self) {
+    pub(crate) fn persist_ui_prefs(&self) {
         if let Ok(mut s) = self.store.load_settings() {
             s.theme = if self.dark_mode {
                 ThemePreference::Dark
@@ -719,8 +745,149 @@ impl LeCamApp {
             };
             s.compact_mode = self.compact_mode;
             s.show_hud = self.show_hud;
+            s.panel_open = self.panel_open;
+            s.keep_running_when_vcam_active = self.keep_running_when_vcam_active;
+            s.window_width = Some(self.window_size.0.clamp(760.0, 3840.0));
+            s.window_height = Some(self.window_size.1.clamp(480.0, 2160.0));
             let _ = self.store.save_settings(&s);
         }
+    }
+
+    pub(crate) fn handle_window_close_request(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let vp = window.viewport_size();
+        let w = f32::from(vp.width);
+        let h = f32::from(vp.height);
+        if w >= 700.0 && h >= 440.0 {
+            self.window_size = (w, h);
+        }
+        self.persist_ui_prefs();
+
+        if self.force_quit {
+            return true;
+        }
+
+        let recording_active = matches!(self.recording_state, RecordingState::Active { .. });
+        let vcam_active =
+            self.vcam_state.loopback_active.is_some() || self.vcam_state.pipewire_active;
+
+        if recording_active {
+            self.close_prompt_open = true;
+            cx.notify();
+            return false;
+        }
+
+        if vcam_active && self.keep_running_when_vcam_active {
+            window.minimize_window();
+            self.show_toast(
+                "Virtual camera kept live in background — press Ctrl+Q to quit".to_owned(),
+                false,
+                cx,
+            );
+            return false;
+        }
+
+        true
+    }
+
+    fn render_close_guard_overlay(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let card_bg = cx.theme().popover;
+        let border = cx.theme().border;
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let vcam_active =
+            self.vcam_state.loopback_active.is_some() || self.vcam_state.pipewire_active;
+        let title = if vcam_active {
+            "Recording & virtual camera are active"
+        } else {
+            "Recording is still in progress"
+        };
+        let subtitle = if vcam_active {
+            "Closing now will finalize your video file and stop the virtual camera feed."
+        } else {
+            "Closing now will finalize and save your current video recording before exiting."
+        };
+
+        div()
+            .id("close-guard-overlay")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0.0, 0.0, 0.0, 0.72))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .w(px(420.0))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_color(fg)
+                    .shadow_lg()
+                    .v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .font_semibold()
+                            .child(Icon::new(IconName::TriangleAlert).small())
+                            .child(title),
+                    )
+                    .child(div().text_xs().text_color(muted).child(subtitle))
+                    .child(
+                        div()
+                            .pt_1()
+                            .h_flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("close-guard-cancel")
+                                    .small()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_prompt_open = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("close-guard-minimize")
+                                    .small()
+                                    .outline()
+                                    .label("Keep in background")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_prompt_open = false;
+                                        window.minimize_window();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("close-guard-quit")
+                                    .small()
+                                    .danger()
+                                    .label("Stop & quit")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_prompt_open = false;
+                                        this.force_quit = true;
+                                        this.persist_ui_prefs();
+                                        this.engine.send(Command::StopRecording);
+                                        cx.quit();
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     /// Computes the exact rendered video rectangle in window coordinates (matching `aspect_fit_bounds`).
@@ -980,6 +1147,7 @@ impl LeCamApp {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.panel_open = !this.panel_open;
+                                this.persist_ui_prefs();
                                 cx.notify();
                             })),
                     ),
@@ -1763,7 +1931,10 @@ impl Render for LeCamApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CloseOverlayAction, _, cx| {
-                if this.gallery_open {
+                if this.close_prompt_open {
+                    this.close_prompt_open = false;
+                    cx.notify();
+                } else if this.gallery_open {
                     this.gallery_open = false;
                     cx.notify();
                 }
@@ -1774,9 +1945,12 @@ impl Render for LeCamApp {
             .on_action(cx.listener(|this, _: &GalleryNextAction, _, cx| {
                 this.gallery_step(1, cx);
             }))
-            .on_action(cx.listener(|_, _: &QuitAction, _, cx| {
+            .on_action(cx.listener(|this, _: &QuitAction, _, cx| {
+                this.force_quit = true;
+                this.persist_ui_prefs();
                 cx.quit();
             }))
+            .relative()
             .size_full()
             .v_flex()
             .bg(cx.theme().background)
@@ -1792,6 +1966,9 @@ impl Render for LeCamApp {
                     .when(show_panel, |el| el.child(self.render_inspector(window, cx))),
             )
             .when(!compact, |el| el.child(self.render_status_bar(cx)))
+            .when(self.close_prompt_open, |el| {
+                el.child(self.render_close_guard_overlay(cx))
+            })
     }
 }
 
