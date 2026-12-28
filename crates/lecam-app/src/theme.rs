@@ -4,9 +4,10 @@ use gpui_kit::{
 };
 
 /// Applies LeCam's studio themes:
-/// - **Dark mode**: Restores GPUI Kit's original neutral black/zinc dark theme with zero blue tint.
-/// - **Light mode**: Soft warm off-white surfaces (`#F5F2EB` / `#ECE7DD`) paired with warm
-///   amber/rust accents (`#B8501A`) — no pure `#FFFFFF` glare and no blue or violet shades.
+/// - **Dark mode**: Restores GPUI Kit's original neutral black dark theme untouched.
+/// - **Light mode**: Soft warm off-white surfaces (`#F6F3EC` / `#EEE9DF`) with `#E9C16C` warm
+///   gold accents and high-contrast deep charcoal ink (`#1A1610`) — zero harsh pure-white glare
+///   and zero blue or violet shades.
 pub fn apply_studio_theme(dark_mode: bool, window: Option<&mut Window>, cx: &mut App) {
     Theme::change(
         if dark_mode {
@@ -19,37 +20,37 @@ pub fn apply_studio_theme(dark_mode: bool, window: Option<&mut Window>, cx: &mut
     );
 
     if dark_mode {
-        // Keep the original default neutral black dark theme untouched.
         return;
     }
 
     Theme::update(cx, |theme| {
         let c = &mut theme.colors;
 
-        // Warm off-white & amber/rust palette — zero pure white, zero blue/violet
-        let canvas: Hsla = rgb(0xf5f2eb).into();
-        let shell: Hsla = rgb(0xece7dd).into();
-        let elevated: Hsla = rgb(0xfaf8f4).into();
-        let recessed: Hsla = rgb(0xe2dbd0).into();
-        let hover_bg: Hsla = rgb(0xd8cfc1).into();
-        let active_bg: Hsla = rgb(0xccc1b0).into();
-        let line: Hsla = rgb(0xcfc5b5).into();
-        let ink: Hsla = rgb(0x231e1a).into();
-        let ink_muted: Hsla = rgb(0x61564c).into();
+        // Soft warm off-white surfaces — zero pure-#FFFFFF glare, zero blue/violet
+        let canvas: Hsla = rgb(0xf6f3ec).into();
+        let shell: Hsla = rgb(0xeee9df).into();
+        let elevated: Hsla = rgb(0xfaf8f3).into();
+        let recessed: Hsla = rgb(0xe4ddd0).into();
+        let hover_bg: Hsla = rgb(0xdbd2c2).into();
+        let active_bg: Hsla = rgb(0xcfc4b1).into();
+        let line: Hsla = rgb(0xd1c7b6).into();
+        let ink: Hsla = rgb(0x1b1712).into();
+        let ink_muted: Hsla = rgb(0x625849).into();
 
-        // Warm rust / burnt amber accent
-        let primary: Hsla = rgb(0xb8501a).into();
-        let primary_hover: Hsla = rgb(0xa14415).into();
-        let primary_active: Hsla = rgb(0x8a3910).into();
-        let on_primary: Hsla = rgb(0xfaf8f4).into();
+        // Requested #E9C16C champagne-gold accent with crisp #1A1610 ink (10.1:1 contrast)
+        let primary: Hsla = rgb(0xe9c16c).into();
+        let primary_hover: Hsla = rgb(0xdfb355).into();
+        let primary_active: Hsla = rgb(0xcfa03e).into();
+        let on_primary: Hsla = rgb(0x1a1610).into();
+        let link_gold: Hsla = rgb(0x8e6818).into();
 
-        let danger: Hsla = rgb(0xc2352b).into();
-        let danger_hover: Hsla = rgb(0xa92b22).into();
-        let danger_active: Hsla = rgb(0x8f231b).into();
-        let on_danger: Hsla = rgb(0xfff8f5).into();
+        let danger: Hsla = rgb(0xc4372c).into();
+        let danger_hover: Hsla = rgb(0xab2d23).into();
+        let danger_active: Hsla = rgb(0x91241b).into();
+        let on_danger: Hsla = rgb(0xfff9f5).into();
 
-        let success: Hsla = rgb(0x2f7a4a).into();
-        let warning: Hsla = rgb(0xb86b14).into();
+        let success: Hsla = rgb(0x2d7a48).into();
+        let warning: Hsla = rgb(0xb07314).into();
 
         c.background = canvas;
         c.foreground = ink;
@@ -57,7 +58,7 @@ pub fn apply_studio_theme(dark_mode: bool, window: Option<&mut Window>, cx: &mut
         c.muted_foreground = ink_muted;
         c.border = line;
         c.input = line;
-        c.ring = primary;
+        c.ring = primary_active;
 
         c.sidebar = shell;
         c.sidebar_foreground = ink;
@@ -117,11 +118,11 @@ pub fn apply_studio_theme(dark_mode: bool, window: Option<&mut Window>, cx: &mut
 
         c.success = success;
         c.warning = warning;
-        c.info = primary;
-        c.link = primary;
-        c.link_hover = primary_hover;
-        c.link_active = primary_active;
-        c.selection = primary.opacity(0.22);
+        c.info = link_gold;
+        c.link = link_gold;
+        c.link_hover = ink;
+        c.link_active = ink;
+        c.selection = primary.opacity(0.35);
 
         c.tab_bar = recessed;
         c.tab_bar_segmented = recessed;

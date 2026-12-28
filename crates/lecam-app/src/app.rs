@@ -1,14 +1,12 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputState},
-        scroll::ScrollableElement as _,
+        input::InputState,
         slider::{SliderEvent, SliderState},
-        switch::Switch,
     },
     prelude::FluentBuilder as _,
     *,
@@ -21,7 +19,10 @@ use lecam_core::{
 };
 use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
 
-use crate::{preview_sink::AdaptivePreviewSink, theme::apply_studio_theme};
+use crate::{
+    preview_sink::{AdaptivePreviewSink, aspect_fit_bounds},
+    theme::apply_studio_theme,
+};
 
 gpui_kit::actions!(
     lecam,
@@ -39,18 +40,21 @@ gpui_kit::actions!(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectorTab {
-    Format,
-    Controls,
+    Camera,
     Effects,
     Output,
-    Info,
+    Presets,
 }
+
+const LECAM_MARK_PNG: &[u8] = include_bytes!("../../../assets/lecam-mark.png");
 
 pub struct LeCamApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) engine: EngineHandle,
     pub(crate) store: ConfigStore,
     pub(crate) preview_sink: Rc<RefCell<AdaptivePreviewSink>>,
+    pub(crate) viewport_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) logo_image: Arc<Image>,
 
     pub(crate) devices: Vec<DeviceInfo>,
     pub(crate) active_device: Option<DeviceInfo>,
@@ -76,9 +80,13 @@ pub struct LeCamApp {
     pub(crate) stats: PipelineStats,
 
     pub(crate) active_tab: InspectorTab,
+    pub(crate) panel_open: bool,
     pub(crate) compact_mode: bool,
     pub(crate) show_hud: bool,
     pub(crate) dark_mode: bool,
+    pub(crate) show_camera_details: bool,
+    pub(crate) show_effect_library: bool,
+    pub(crate) dragging_split: bool,
     pub(crate) snapshot_countdown: Option<u32>,
     pub(crate) last_measured_fps: Option<(f32, f32)>,
     pub(crate) toast_message: Option<(String, bool)>,
@@ -87,7 +95,7 @@ pub struct LeCamApp {
     pub(crate) lut_path_input: Entity<InputState>,
     control_sliders: HashMap<u32, (Entity<SliderState>, Subscription)>,
     effect_sliders: HashMap<(u64, String), (Entity<SliderState>, Subscription)>,
-    split_slider: Option<(Entity<SliderState>, Subscription)>,
+    noise_threshold_slider: Option<(Entity<SliderState>, Subscription)>,
 }
 
 /// Trims redundant UVC card suffixes such as `"HP TrueVision HD Camera: HP Tru"` -> `"HP TrueVision HD Camera"`.
@@ -129,6 +137,7 @@ impl LeCamApp {
         let mut sink = AdaptivePreviewSink::new();
         sink.sync_gpu_context(&engine);
 
+        let logo_image = Arc::new(Image::from_bytes(ImageFormat::Png, LECAM_MARK_PNG.to_vec()));
         let preset_name_input = cx.new(|cx| InputState::new(window, cx));
         let lut_path_input = cx.new(|cx| InputState::new(window, cx));
 
@@ -194,6 +203,8 @@ impl LeCamApp {
             engine,
             store,
             preview_sink: Rc::new(RefCell::new(sink)),
+            viewport_bounds: Rc::new(RefCell::new(None)),
+            logo_image,
             devices: Vec::new(),
             active_device: None,
             last_device_id: settings.last_device_id,
@@ -214,10 +225,14 @@ impl LeCamApp {
             vcam_state: VcamState::default(),
             audio_sources: Vec::new(),
             stats: PipelineStats::default(),
-            active_tab: InspectorTab::Controls,
+            active_tab: InspectorTab::Camera,
+            panel_open: true,
             compact_mode: settings.compact_mode,
             show_hud: settings.show_hud,
             dark_mode,
+            show_camera_details: false,
+            show_effect_library: true,
+            dragging_split: false,
             snapshot_countdown: None,
             last_measured_fps: None,
             toast_message: None,
@@ -225,7 +240,7 @@ impl LeCamApp {
             lut_path_input,
             control_sliders: HashMap::new(),
             effect_sliders: HashMap::new(),
-            split_slider: None,
+            noise_threshold_slider: None,
         })
     }
 
@@ -256,6 +271,7 @@ impl LeCamApp {
                     .max()
                     .unwrap_or(100)
                     + 1;
+                self.show_effect_library = effects.nodes.is_empty();
                 self.effects_chain = effects;
                 self.control_sliders.clear();
                 self.effect_sliders.clear();
@@ -346,6 +362,12 @@ impl LeCamApp {
     pub(crate) fn push_effects_chain(&self, cx: &mut Context<Self>) {
         self.engine
             .send(Command::SetEffects(self.effects_chain.clone()));
+        cx.notify();
+    }
+
+    pub(crate) fn push_record_spec(&self, cx: &mut Context<Self>) {
+        self.engine
+            .send(Command::UpdateRecordSpec(self.record_spec.clone()));
         cx.notify();
     }
 
@@ -440,33 +462,37 @@ impl LeCamApp {
         entity
     }
 
-    pub(crate) fn ensure_split_slider(
+    pub(crate) fn ensure_noise_threshold_slider(
         &mut self,
-        split_pos: f32,
+        threshold_db: i32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<SliderState> {
-        let clamped = split_pos.clamp(0.05, 0.95);
-        if let Some((entity, _)) = &self.split_slider {
-            if (entity.read(cx).value().start() - clamped).abs() > 0.005 {
-                entity.update(cx, |s, cx| s.set_value(clamped, window, cx));
+        let val_f = (threshold_db as f32).clamp(-60.0, -10.0);
+        if let Some((entity, _)) = &self.noise_threshold_slider {
+            if (entity.read(cx).value().start() - val_f).abs() > 0.45 {
+                entity.update(cx, |s, cx| s.set_value(val_f, window, cx));
             }
             return entity.clone();
         }
         let entity = cx.new(|_| {
             SliderState::new()
-                .min(0.05)
-                .max(0.95)
-                .step(0.01)
-                .default_value(clamped)
+                .min(-60.0)
+                .max(-10.0)
+                .step(1.0)
+                .default_value(val_f)
         });
         let sub = cx.subscribe(&entity, |this, _, event: &SliderEvent, cx| {
-            if let SliderEvent::Change(sv) = event {
-                this.effects_chain.split_pos = sv.start();
-                this.push_effects_chain(cx);
+            let SliderEvent::Change(sv) = event else {
+                return;
+            };
+            let db = sv.start().round() as i32;
+            if this.record_spec.noise_threshold_db != db {
+                this.record_spec.noise_threshold_db = db;
+                this.push_record_spec(cx);
             }
         });
-        self.split_slider = Some((entity.clone(), sub));
+        self.noise_threshold_slider = Some((entity.clone(), sub));
         entity
     }
 
@@ -484,7 +510,7 @@ impl LeCamApp {
         }
     }
 
-    fn toggle_camera_connection(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_camera_connection(&mut self, cx: &mut Context<Self>) {
         if self.active_device.is_some() {
             self.engine.send(Command::CloseDevice);
             self.toast_message = Some((
@@ -532,46 +558,75 @@ impl LeCamApp {
         }
     }
 
-    fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let bg = cx.theme().sidebar;
-        let card_bg = cx.theme().background;
+    /// Computes the exact rendered video rectangle in window coordinates (matching `aspect_fit_bounds`).
+    fn current_video_rect(&self) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        let vp = (*self.viewport_bounds.borrow())?;
+        let dims = self
+            .preview_sink
+            .borrow()
+            .dimensions()
+            .or_else(|| self.active_format.map(|f| (f.width, f.height)))?;
+        let video = aspect_fit_bounds(vp, dims.0, dims.1);
+        Some((vp, video))
+    }
+
+    fn update_split_from_window_x(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        if let Some((_, video)) = self.current_video_rect() {
+            let vw = f32::from(video.size.width).max(1.0);
+            let frac = ((f32::from(mouse_x) - f32::from(video.origin.x)) / vw).clamp(0.05, 0.95);
+            if (self.effects_chain.split_pos - frac).abs() > 0.0015 {
+                self.effects_chain.split_pos = frac;
+                self.push_effects_chain(cx);
+            }
+        }
+    }
+
+    fn render_top_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = cx.theme().title_bar;
+        let border = cx.theme().title_bar_border;
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
+        let success = cx.theme().success;
+        let danger = cx.theme().danger;
+        let warning = cx.theme().warning;
 
         let active_dev_id = self.active_device.as_ref().map(|d| d.id.clone());
+        let cam_connected = self.active_device.is_some();
+        let vcam_any = self.vcam_state.pipewire_active || self.vcam_state.loopback_active.is_some();
 
-        let device_items: Vec<AnyElement> = self
+        let rec_badge = match &self.recording_state {
+            RecordingState::Active {
+                elapsed_ms, paused, ..
+            } => {
+                let secs = elapsed_ms / 1000;
+                Some((format!("{:02}:{:02}", secs / 60, secs % 60), *paused))
+            }
+            _ => None,
+        };
+
+        let camera_pills: Vec<AnyElement> = self
             .devices
             .iter()
             .enumerate()
             .map(|(i, dev)| {
                 let is_active = active_dev_id.as_ref() == Some(&dev.id);
                 let id_clone = dev.id.clone();
-                let clean_name = clean_device_display_name(&dev.name);
-                let label = if dev.is_loopback {
-                    format!("{clean_name} (loopback)")
-                } else {
-                    clean_name
-                };
+                let label = clean_device_display_name(&dev.name);
                 let tooltip = if is_active {
                     format!(
-                        "{} ({}) — click to release camera for OBS/browser",
+                        "{} ({}) — click to release for OBS/browser",
                         dev.name, dev.path
                     )
                 } else {
-                    format!("{} ({})", dev.name, dev.path)
+                    format!("Switch to {} ({})", dev.name, dev.path)
                 };
-                let icon = if dev.is_loopback {
-                    IconName::Radio
-                } else {
-                    IconName::Camera
-                };
-                let b = Button::new(("dev-item", i))
+                let b = Button::new(("hdr-dev", i))
                     .small()
-                    .w_full()
-                    .icon(icon)
+                    .icon(if dev.is_loopback {
+                        IconName::Radio
+                    } else {
+                        IconName::Camera
+                    })
                     .selected(is_active)
                     .label(label)
                     .tooltip(tooltip);
@@ -587,339 +642,171 @@ impl LeCamApp {
             })
             .collect();
 
-        // Per-device Presets
-        let presets_list: Vec<AnyElement> = self
-            .presets
-            .iter()
-            .enumerate()
-            .map(|(i, pr)| {
-                let is_sel = self.active_preset.as_deref() == Some(pr.id.as_str());
-                let pid_apply = pr.id.clone();
-                let pid_del = pr.id.clone();
-                let b = Button::new(("preset-item", i))
-                    .small()
-                    .flex_1()
-                    .selected(is_sel)
-                    .label(pr.name.clone());
-                let b = if is_sel { b.primary() } else { b.outline() };
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .child(b.on_click(cx.listener(move |this, _, _, _| {
-                        this.engine.send(Command::ApplyPreset {
-                            preset_id: pid_apply.clone(),
-                        });
-                    })))
-                    .child(
-                        Button::new(("preset-del", i))
-                            .small()
-                            .ghost()
-                            .icon(IconName::Trash)
-                            .tooltip("Delete preset")
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.engine.send(Command::DeletePreset {
-                                    preset_id: pid_del.clone(),
-                                });
-                            })),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        // Global Profiles
-        let active_prof = self.active_profile.clone();
-        let active_profile_obj = active_prof
-            .as_ref()
-            .and_then(|id| self.profiles.iter().find(|p| &p.id == id))
-            .cloned();
-
-        let profile_items: Vec<AnyElement> = self
-            .profiles
-            .iter()
-            .enumerate()
-            .map(|(i, prof)| {
-                let is_sel = active_prof.as_deref() == Some(prof.id.as_str());
-                let pid = prof.id.clone();
-                let mut b = Button::new(("prof-item", i))
-                    .small()
-                    .w_full()
-                    .selected(is_sel)
-                    .label(prof.name.clone());
-                if is_sel {
-                    b = b.icon(IconName::Check).primary();
-                } else {
-                    b = b.outline();
-                }
-                b.on_click(cx.listener(move |this, _, _, _| {
-                    let next = if is_sel { None } else { Some(pid.clone()) };
-                    this.engine.send(Command::ActivateProfile(next));
-                }))
-                .into_any_element()
-            })
-            .collect();
-
-        let can_bind_profile = active_profile_obj.is_some()
-            && self.active_device.is_some()
-            && self.active_preset.is_some();
-
-        let preset_input = self.preset_name_input.clone();
-        let _ = window;
-
         div()
-            .w(px(252.0))
-            .h_full()
+            .h(px(48.0))
+            .w_full()
             .flex_shrink_0()
-            .v_flex()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .px_3p5()
             .bg(bg)
             .text_color(fg)
-            .border_r_1()
+            .border_b_1()
             .border_color(border)
+            // Left: Logo + Camera selector
             .child(
                 div()
                     .h_flex()
                     .items_center()
-                    .justify_between()
-                    .px_3p5()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(border)
+                    .gap_2p5()
                     .child(
                         div()
                             .h_flex()
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .size(px(24.0))
-                                    .rounded_md()
-                                    .bg(primary)
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(cx.theme().primary_foreground)
-                                    .child(Icon::new(IconName::Aperture).xsmall()),
+                                img(ImageSource::Image(self.logo_image.clone()))
+                                    .size(px(28.0))
+                                    .rounded_md(),
                             )
                             .child(div().text_sm().font_semibold().child("LeCam")),
                     )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("refresh-devs-btn")
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::RefreshCw)
-                                    .tooltip("Rescan cameras")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.engine.send(Command::RefreshDevices);
-                                    })),
-                            )
-                            .child(
-                                Button::new("theme-toggle-btn")
-                                    .small()
-                                    .ghost()
-                                    .icon(if self.dark_mode {
-                                        IconName::Sun
-                                    } else {
-                                        IconName::Moon
-                                    })
-                                    .tooltip(if self.dark_mode {
-                                        "Switch to warm off-white light theme"
-                                    } else {
-                                        "Switch to black dark theme"
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dark_mode = !this.dark_mode;
-                                        apply_studio_theme(this.dark_mode, Some(window), cx);
-                                        this.persist_ui_prefs();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                    .child(div().w(px(1.0)).h(px(18.0)).bg(border))
+                    .when(camera_pills.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("No camera detected"),
+                        )
+                    })
+                    .children(camera_pills)
+                    .when(!self.devices.is_empty(), |d| {
+                        d.child(
+                            Button::new("hdr-cam-release")
+                                .small()
+                                .ghost()
+                                .icon(if cam_connected {
+                                    IconName::CameraOff
+                                } else {
+                                    IconName::Camera
+                                })
+                                .tooltip(if cam_connected {
+                                    "Release camera for OBS or browser"
+                                } else {
+                                    "Reconnect camera"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_camera_connection(cx);
+                                })),
+                        )
+                    }),
             )
+            // Right: Live status pills + compact utility buttons
             .child(
                 div()
-                    .id("sidebar-scroll")
-                    .flex_1()
-                    .p_3()
-                    .v_flex()
-                    .gap_5()
-                    .overflow_y_scrollbar()
-                    // Cameras
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(vcam_any, |d| {
+                        d.child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_full()
+                                .bg(success.opacity(0.14))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(success)
+                                .child(div().size(px(6.0)).rounded_full().bg(success))
+                                .child(if self.vcam_state.paused {
+                                    "VCam Paused"
+                                } else {
+                                    "VCam Live"
+                                }),
+                        )
+                    })
+                    .when_some(rec_badge, |d, (timer, paused)| {
+                        d.child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_full()
+                                .bg(if paused { warning } else { danger })
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(rgb(0xffffff))
+                                .child(div().size(px(6.0)).rounded_full().bg(rgb(0xffffff)))
+                                .child(if paused {
+                                    format!("Paused {timer}")
+                                } else {
+                                    format!("REC {timer}")
+                                }),
+                        )
+                    })
                     .child(
-                        div()
-                            .v_flex()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(muted)
-                                    .child("Cameras"),
-                            )
-                            .when(device_items.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .p_2p5()
-                                        .rounded_lg()
-                                        .bg(card_bg)
-                                        .border_1()
-                                        .border_color(border)
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("No cameras detected. Connect a USB camera or rescan above."),
-                                )
-                            })
-                            .children(device_items),
+                        Button::new("hdr-refresh-devs")
+                            .small()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Rescan cameras")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.engine.send(Command::RefreshDevices);
+                            })),
                     )
-                    // Per-device Presets
                     .child(
-                        div()
-                            .v_flex()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(muted)
-                                    .child("Camera presets"),
-                            )
-                            .when(presets_list.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("Save your current controls & effects as a quick preset."),
-                                )
+                        Button::new("hdr-theme-toggle")
+                            .small()
+                            .ghost()
+                            .icon(if self.dark_mode {
+                                IconName::Sun
+                            } else {
+                                IconName::Moon
                             })
-                            .children(presets_list)
-                            .child(
-                                div()
-                                    .pt_0p5()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(div().flex_1().child(Input::new(&preset_input).small()))
-                                    .child(
-                                        Button::new("save-preset-btn")
-                                            .small()
-                                            .outline()
-                                            .icon(IconName::Plus)
-                                            .tooltip("Save current camera preset")
-                                            .disabled(self.active_device.is_none())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let raw = this
-                                                    .preset_name_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .to_string();
-                                                let name = if raw.trim().is_empty() {
-                                                    format!("Preset {}", this.presets.len() + 1)
-                                                } else {
-                                                    raw.trim().to_owned()
-                                                };
-                                                this.engine.send(Command::SavePreset { name });
-                                                this.preset_name_input
-                                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                            })),
-                                    ),
-                            ),
+                            .tooltip(if self.dark_mode {
+                                "Switch to off-white light theme"
+                            } else {
+                                "Switch to black dark theme"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dark_mode = !this.dark_mode;
+                                apply_studio_theme(this.dark_mode, Some(window), cx);
+                                this.persist_ui_prefs();
+                                cx.notify();
+                            })),
                     )
-                    // Global Scene Profiles
                     .child(
-                        div()
-                            .v_flex()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(muted)
-                                    .child("Scene profiles"),
-                            )
-                            .children(profile_items)
-                            .when_some(active_profile_obj, |el, prof| {
-                                let prof_auto = prof.clone();
-                                let prof_bind = prof.clone();
-                                el.child(
-                                    div()
-                                        .mt_1()
-                                        .p_2p5()
-                                        .rounded_lg()
-                                        .bg(card_bg)
-                                        .border_1()
-                                        .border_color(border)
-                                        .v_flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(muted)
-                                                        .child("Apply on camera connect"),
-                                                )
-                                                .child(
-                                                    Switch::new("prof-auto-sw")
-                                                        .checked(prof.auto_apply_on_connect)
-                                                        .accessibility_label(
-                                                            "Apply profile on camera connect",
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, checked: &bool, _, _| {
-                                                                let mut updated = prof_auto.clone();
-                                                                updated.auto_apply_on_connect =
-                                                                    *checked;
-                                                                this.engine.send(
-                                                                    Command::SaveProfile(updated),
-                                                                );
-                                                            },
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new("bind-preset-to-profile")
-                                                .small()
-                                                .w_full()
-                                                .outline()
-                                                .disabled(!can_bind_profile)
-                                                .label("Link active preset")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let (Some(dev), Some(preset_id)) =
-                                                        (&this.active_device, &this.active_preset)
-                                                    {
-                                                        let mut updated = prof_bind.clone();
-                                                        updated.device_presets.insert(
-                                                            dev.id.to_string(),
-                                                            preset_id.clone(),
-                                                        );
-                                                        this.engine
-                                                            .send(Command::SaveProfile(updated));
-                                                        this.toast_message = Some((
-                                                            format!(
-                                                                "Linked preset '{preset_id}' to '{}'",
-                                                                prof_bind.name
-                                                            ),
-                                                            false,
-                                                        ));
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        ),
-                                )
-                            }),
+                        Button::new("hdr-panel-toggle")
+                            .small()
+                            .ghost()
+                            .icon(if self.panel_open {
+                                IconName::PanelRightClose
+                            } else {
+                                IconName::PanelRightOpen
+                            })
+                            .tooltip(if self.panel_open {
+                                "Hide controls panel"
+                            } else {
+                                "Show controls panel"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.panel_open = !this.panel_open;
+                                cx.notify();
+                            })),
                     ),
             )
     }
 
     fn render_viewport(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let sink_for_canvas = Rc::clone(&self.preview_sink);
+        let bounds_for_canvas = Rc::clone(&self.viewport_bounds);
         let has_frame = self.preview_sink.borrow().has_frame();
         let mode_lbl = self.preview_sink.borrow().mode_label();
 
@@ -928,55 +815,183 @@ impl LeCamApp {
             self.recording_state,
             RecordingState::Active { paused: true, .. }
         );
-        let rec_timer_txt = match &self.recording_state {
-            RecordingState::Active {
-                elapsed_ms, paused, ..
-            } => {
-                let secs = elapsed_ms / 1000;
-                Some((format!("{:02}:{:02}", secs / 60, secs % 60), *paused))
-            }
-            _ => None,
-        };
-
         let vcam_any = self.vcam_state.pipewire_active || self.vcam_state.loopback_active.is_some();
+        let cam_connected = self.active_device.is_some();
 
         let hud_txt = format!(
-            "{:.1} fps  |  {:.1} ms latency  |  {} dropped  |  decode {:.1} ms  |  GPU {:.1} ms  |  {}",
+            "{:.1} fps  |  {:.1} ms  |  {} drop  |  GPU {:.1} ms  |  {}",
             self.stats.output_fps,
             self.stats.latency_ms,
             self.stats.dropped_frames,
-            self.stats.decode_ms,
             self.stats.gpu_ms,
             mode_lbl
         );
 
         let video_canvas = canvas(
-            |_, _, _| (),
+            move |bounds, _, _| {
+                *bounds_for_canvas.borrow_mut() = Some(bounds);
+            },
             move |bounds, (), window, _| {
                 sink_for_canvas.borrow().paint(window, bounds);
             },
         )
         .size_full();
 
-        let dock_bg = cx.theme().background.opacity(0.94);
+        let dock_bg = cx.theme().background.opacity(0.95);
         let border = cx.theme().border;
         let danger = cx.theme().danger;
-        let success = cx.theme().success;
-        let warning = cx.theme().warning;
         let viewport_surround = if self.dark_mode {
             rgb(0x09090b)
         } else {
             rgb(0x1c1917)
         };
-        let cam_connected = self.active_device.is_some();
+
+        // Compute exact pixel placement for the directly draggable A/B split comparison line
+        let split_overlay = if self.effects_chain.split_compare && cam_connected && has_frame {
+            self.current_video_rect().map(|(vp, video)| {
+                let rel_x = f32::from(video.origin.x) - f32::from(vp.origin.x);
+                let rel_y = f32::from(video.origin.y) - f32::from(vp.origin.y);
+                let rel_w = f32::from(video.size.width).max(1.0);
+                let rel_h = f32::from(video.size.height).max(1.0);
+                let line_x = rel_x + rel_w * self.effects_chain.split_pos.clamp(0.05, 0.95);
+                let dragging = self.dragging_split;
+                let line_color = if dragging {
+                    rgb(0xe9c16c)
+                } else {
+                    rgb(0xf6f3ec)
+                };
+                (rel_x, rel_y, rel_w, rel_h, line_x, dragging, line_color)
+            })
+        } else {
+            None
+        };
 
         div()
+            .id("lecam-viewport")
             .flex_1()
             .h_full()
             .relative()
             .bg(viewport_surround)
             .overflow_hidden()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.dragging_split {
+                    this.update_split_from_window_x(ev.position.x, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.dragging_split {
+                        this.dragging_split = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.dragging_split {
+                        this.dragging_split = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(video_canvas)
+            // Directly draggable A/B comparison line & grab handle
+            .when_some(
+                split_overlay,
+                |el, (rel_x, rel_y, rel_w, rel_h, line_x, dragging, line_color)| {
+                    el.child(
+                        // Subtle left/right Original vs Effects micro-tags
+                        div()
+                            .absolute()
+                            .top(px(rel_y + 12.0))
+                            .left(px(rel_x + 12.0))
+                            .w(px((rel_w - 24.0).max(80.0)))
+                            .h_flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgba(0x111111cc))
+                                    .text_xs()
+                                    .text_color(rgb(0xf5f2eb))
+                                    .child("Original"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgba(0x111111cc))
+                                    .text_xs()
+                                    .text_color(rgb(0xe9c16c))
+                                    .child("Effects"),
+                            ),
+                    )
+                    .child(
+                        // 30px-wide interactive drag hit-strip centered directly on the comparison line
+                        div()
+                            .id("split-drag-strip")
+                            .absolute()
+                            .top(px(rel_y))
+                            .left(px(line_x - 15.0))
+                            .w(px(30.0))
+                            .h(px(rel_h))
+                            .cursor_col_resize()
+                            .h_flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                    this.dragging_split = true;
+                                    this.update_split_from_window_x(ev.position.x, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            // Crisp 2px seam line
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(14.0))
+                                    .w(px(2.0))
+                                    .bg(line_color),
+                            )
+                            // Tactile pill grab handle centered on the line
+                            .child(
+                                div()
+                                    .w(px(26.0))
+                                    .h(px(38.0))
+                                    .rounded_full()
+                                    .bg(if dragging {
+                                        rgb(0xe9c16c)
+                                    } else {
+                                        rgb(0x161616)
+                                    })
+                                    .border_1()
+                                    .border_color(if dragging {
+                                        rgb(0x161616)
+                                    } else {
+                                        rgb(0xe9c16c)
+                                    })
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if dragging {
+                                        rgb(0x161616)
+                                    } else {
+                                        rgb(0xe9c16c)
+                                    })
+                                    .child(Icon::new(IconName::MoveHorizontal).xsmall()),
+                            ),
+                    )
+                },
+            )
             .when(!has_frame || !cam_connected, |el| {
                 el.child(
                     div()
@@ -1013,105 +1028,24 @@ impl LeCamApp {
                         }),
                 )
             })
-            // Top telemetry & live status badges
-            .child(
-                div()
-                    .absolute()
-                    .top_3()
-                    .left_3()
-                    .right_3()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .when(self.show_hud, |d| {
-                                d.child(
-                                    div()
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded_lg()
-                                        .bg(rgba(0x111111e0))
-                                        .border_1()
-                                        .border_color(rgba(0x323232cc))
-                                        .text_xs()
-                                        .text_color(rgb(0xe5e5e5))
-                                        .child(hud_txt),
-                                )
-                            })
-                            .when(self.effects_chain.split_compare, |d| {
-                                d.child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_lg()
-                                        .bg(rgba(0x111111e0))
-                                        .border_1()
-                                        .border_color(rgba(0x323232cc))
-                                        .text_xs()
-                                        .text_color(rgb(0xfcd34d))
-                                        .child(Icon::new(IconName::Columns2).xsmall())
-                                        .child("Original / Effects"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .when(vcam_any, |d| {
-                                d.child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_full()
-                                        .bg(rgba(0x111111e0))
-                                        .border_1()
-                                        .border_color(success.opacity(0.6))
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(rgb(0xd1fae5))
-                                        .child(div().size(px(7.0)).rounded_full().bg(success))
-                                        .child(if self.vcam_state.paused {
-                                            "Virtual Cam Paused"
-                                        } else {
-                                            "Virtual Cam Live"
-                                        }),
-                                )
-                            })
-                            .when_some(rec_timer_txt, |d, (timer, paused)| {
-                                d.child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_full()
-                                        .bg(if paused { warning } else { danger })
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(rgb(0xffffff))
-                                        .child(div().size(px(7.0)).rounded_full().bg(rgb(0xffffff)))
-                                        .child(if paused {
-                                            format!("Paused {timer}")
-                                        } else {
-                                            format!("REC {timer}")
-                                        }),
-                                )
-                            }),
-                    ),
-            )
+            // Optional performance HUD (off by default, toggle with H or gauge icon)
+            .when(self.show_hud, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_3()
+                        .left_3()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_lg()
+                        .bg(rgba(0x111111dd))
+                        .border_1()
+                        .border_color(rgba(0x323232cc))
+                        .text_xs()
+                        .text_color(rgb(0xe5e5e5))
+                        .child(hud_txt),
+                )
+            })
             // Countdown overlay
             .when_some(self.snapshot_countdown, |el, sec| {
                 el.child(
@@ -1184,7 +1118,7 @@ impl LeCamApp {
                         ),
                 )
             })
-            // Bottom floating shutter & view control dock (icon-driven)
+            // Minimal floating shutter dock
             .child(
                 div()
                     .absolute()
@@ -1204,11 +1138,12 @@ impl LeCamApp {
                             .bg(dock_bg)
                             .border_1()
                             .border_color(border)
-                            // Primary shutter cluster: Camera icon (Snapshot) & Video icon (Record)
+                            // Snapshot (Camera icon) & Record (Video / Stop icon)
                             .child(
                                 Button::new("tb-snap")
                                     .primary()
                                     .icon(IconName::Camera)
+                                    .disabled(!cam_connected)
                                     .accessibility_label("Take snapshot")
                                     .tooltip_with_action(
                                         "Take snapshot",
@@ -1226,6 +1161,7 @@ impl LeCamApp {
                                     } else {
                                         IconName::Video
                                     })
+                                    .disabled(!cam_connected && !is_rec)
                                     .accessibility_label(if is_rec {
                                         "Stop recording"
                                     } else {
@@ -1264,34 +1200,7 @@ impl LeCamApp {
                                         })),
                                 )
                             })
-                            // Subtle divider separating capture shutter from output & preview toggles
                             .child(div().w(px(1.0)).h(px(20.0)).mx_1().bg(border))
-                            .child({
-                                let b = Button::new("tb-cam-release")
-                                    .icon(if cam_connected {
-                                        IconName::CameraOff
-                                    } else {
-                                        IconName::Camera
-                                    })
-                                    .accessibility_label(if cam_connected {
-                                        "Release camera for OBS or browser"
-                                    } else {
-                                        "Reconnect camera"
-                                    })
-                                    .tooltip(if cam_connected {
-                                        "Release camera so OBS or browser can use it"
-                                    } else {
-                                        "Reconnect camera"
-                                    });
-                                let b = if !cam_connected {
-                                    b.primary()
-                                } else {
-                                    b.ghost()
-                                };
-                                b.on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_camera_connection(cx);
-                                }))
-                            })
                             .child({
                                 let b = Button::new("tb-vcam")
                                     .icon(IconName::Radio)
@@ -1336,7 +1245,7 @@ impl LeCamApp {
                                     .selected(sp)
                                     .accessibility_label("Split A/B comparison")
                                     .tooltip_with_action(
-                                        "Compare original vs effects",
+                                        "Compare original vs effects (drag divider on video)",
                                         &ToggleSplitCompareAction,
                                         Some("LeCamRoot"),
                                     );
@@ -1376,9 +1285,9 @@ impl LeCamApp {
                                     .accessibility_label("Toggle focus view")
                                     .tooltip_with_action(
                                         if self.compact_mode {
-                                            "Show side panels"
+                                            "Exit focus mode"
                                         } else {
-                                            "Focus preview (hide panels)"
+                                            "Focus mode (hide chrome)"
                                         },
                                         &ToggleCompactAction,
                                         Some("LeCamRoot"),
@@ -1404,49 +1313,29 @@ impl LeCamApp {
 
         let fmt_summary = self
             .active_format
-            .map_or_else(|| "No active stream".to_owned(), |f| f.to_string());
+            .map_or_else(|| "Camera disconnected".to_owned(), |f| f.to_string());
 
-        let mut vcam_parts = Vec::new();
-        if self.vcam_state.pipewire_active {
-            vcam_parts.push("PipeWire".to_owned());
-        }
-        if let Some(lb) = &self.vcam_state.loopback_active {
-            vcam_parts.push(lb.clone());
-        }
-        let vcam_active = !vcam_parts.is_empty();
-        let vcam_summary = if !vcam_active {
-            "Virtual cam off".to_owned()
-        } else if self.vcam_state.paused {
-            format!("Virtual cam: {} (paused)", vcam_parts.join(" + "))
-        } else {
-            format!("Virtual cam: {}", vcam_parts.join(" + "))
-        };
+        let vcam_active =
+            self.vcam_state.pipewire_active || self.vcam_state.loopback_active.is_some();
 
         let rec_summary = match &self.recording_state {
-            RecordingState::Idle => "Recorder ready".to_owned(),
+            RecordingState::Idle => "Ready".to_owned(),
             RecordingState::Active {
                 elapsed_ms,
                 encoder_name,
-                frames_dropped,
                 paused,
                 ..
             } => {
                 let s = elapsed_ms / 1000;
                 format!(
-                    "Recording {:02}:{:02} ({}{})",
+                    "REC {:02}:{:02} · {}{}",
                     s / 60,
                     s % 60,
                     encoder_name,
-                    if *paused {
-                        ", paused"
-                    } else if *frames_dropped > 0 {
-                        ", drops detected"
-                    } else {
-                        ""
-                    }
+                    if *paused { " (paused)" } else { "" }
                 )
             }
-            RecordingState::Error(e) => format!("Recorder error: {e}"),
+            RecordingState::Error(e) => format!("Error: {e}"),
         };
 
         let db = self.stats.audio_level_db.clamp(-60.0, 0.0);
@@ -1458,9 +1347,11 @@ impl LeCamApp {
         } else {
             success
         };
+        let gate_on = self.record_spec.include_audio && self.record_spec.noise_filter_enabled;
+        let gate_pct = ((self.record_spec.noise_threshold_db as f32 + 60.0) / 60.0).clamp(0.0, 1.0);
 
         div()
-            .h(px(30.0))
+            .h(px(26.0))
             .w_full()
             .flex_shrink_0()
             .h_flex()
@@ -1476,38 +1367,27 @@ impl LeCamApp {
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_color(fg)
-                            .child(Icon::new(IconName::Camera).xsmall())
-                            .child(fmt_summary),
-                    )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(border))
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .when(vcam_active, |d| d.text_color(fg))
-                            .child(div().size(px(6.0)).rounded_full().bg(if vcam_active {
-                                success
-                            } else {
-                                muted.opacity(0.45)
-                            }))
-                            .child(vcam_summary),
-                    ),
+                    .gap_2p5()
+                    .child(div().text_color(fg).child(fmt_summary))
+                    .when(vcam_active, |d| {
+                        d.child(div().w(px(1.0)).h(px(11.0)).bg(border)).child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .text_color(fg)
+                                .child(div().size(px(6.0)).rounded_full().bg(success))
+                                .child("Virtual Cam"),
+                        )
+                    }),
             )
             .child(
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2p5()
                     .child(rec_summary)
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(border))
+                    .child(div().w(px(1.0)).h(px(11.0)).bg(border))
                     .child(
                         div()
                             .h_flex()
@@ -1521,9 +1401,11 @@ impl LeCamApp {
                                 })
                                 .xsmall(),
                             )
+                            .when(gate_on, |d| d.child("Denoise"))
                             .child(
                                 div()
-                                    .w(px(52.0))
+                                    .relative()
+                                    .w(px(56.0))
                                     .h(px(6.0))
                                     .rounded_full()
                                     .bg(cx.theme().muted)
@@ -1538,7 +1420,18 @@ impl LeCamApp {
                                             }))
                                             .rounded_full()
                                             .bg(meter_color),
-                                    ),
+                                    )
+                                    .when(gate_on, |bar| {
+                                        bar.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(relative(gate_pct))
+                                                .w(px(2.0))
+                                                .bg(rgb(0xe9c16c)),
+                                        )
+                                    }),
                             ),
                     ),
             )
@@ -1553,7 +1446,7 @@ impl Focusable for LeCamApp {
 
 impl Render for LeCamApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 1. Drain latest preview frame onto GPUI's WgpuContext / DynamicTexture
+        // Drain latest preview frame onto GPUI's WgpuContext / DynamicTexture
         {
             let mut sink = self.preview_sink.borrow_mut();
             sink.sync_gpu_context(&self.engine);
@@ -1563,6 +1456,7 @@ impl Render for LeCamApp {
         }
 
         let compact = self.compact_mode;
+        let show_panel = !compact && self.panel_open;
 
         div()
             .key_context("LeCamRoot")
@@ -1601,15 +1495,15 @@ impl Render for LeCamApp {
             .v_flex()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .when(!compact, |el| el.child(self.render_top_bar(cx)))
             .child(
                 div()
                     .flex_1()
                     .w_full()
                     .h_flex()
                     .overflow_hidden()
-                    .when(!compact, |el| el.child(self.render_sidebar(window, cx)))
                     .child(self.render_viewport(cx))
-                    .when(!compact, |el| el.child(self.render_inspector(window, cx))),
+                    .when(show_panel, |el| el.child(self.render_inspector(window, cx))),
             )
             .when(!compact, |el| el.child(self.render_status_bar(cx)))
     }

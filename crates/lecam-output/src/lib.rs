@@ -6,8 +6,9 @@ pub mod vcam_loopback;
 pub mod vcam_pipewire;
 
 pub use recorder::{
-    GstRecorder, MicLevelMonitor, ProbedAudioEncoder, ProbedEncoder, VideoRecordFrame,
-    enumerate_audio_sources, probe_audio_encoder, probe_video_encoder,
+    GstRecorder, MicLevelMonitor, MicNoiseFilter, ProbedAudioEncoder, ProbedEncoder,
+    VideoRecordFrame, build_noise_filter_fragment, enumerate_audio_sources, probe_audio_encoder,
+    probe_video_encoder,
 };
 pub use snapshot::save_snapshot_bgra;
 pub use vcam_loopback::{
@@ -75,5 +76,20 @@ mod tests {
         let aud = probe_audio_encoder(ContainerFormat::Mkv)
             .expect("should find at least one GStreamer MKV audio encoder on host");
         assert!(!aud.factory_name.is_empty());
+
+        assert!(build_noise_filter_fragment(MicNoiseFilter::default()).is_empty());
+        let denoise_frag = build_noise_filter_fragment(MicNoiseFilter {
+            enabled: true,
+            threshold_db: -38,
+            highpass_hz: 85,
+            ratio: 6,
+        });
+        assert!(denoise_frag.contains("audiodynamic"));
+        assert!(denoise_frag.contains("audiocheblimit"));
+        let test_graph = format!(
+            "audiotestsrc num-buffers=2 ! audio/x-raw,rate=48000,channels=2{denoise_frag} ! fakesink"
+        );
+        gstreamer::parse::launch(&test_graph)
+            .expect("noise filter pipeline fragment should parse cleanly in GStreamer");
     }
 }

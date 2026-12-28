@@ -29,9 +29,9 @@ use lecam_gpu::{
     full_effects_catalog,
 };
 use lecam_output::{
-    GstRecorder, MicLevelMonitor, PipeWireVirtualCam, V4l2LoopbackSink, VideoRecordFrame,
-    check_v4l2loopback_module, discover_v4l2loopback_devices, enumerate_audio_sources,
-    save_snapshot_bgra,
+    GstRecorder, MicLevelMonitor, MicNoiseFilter, PipeWireVirtualCam, V4l2LoopbackSink,
+    VideoRecordFrame, check_v4l2loopback_module, discover_v4l2loopback_devices,
+    enumerate_audio_sources, save_snapshot_bgra,
 };
 use parking_lot::Mutex;
 
@@ -126,7 +126,7 @@ pub enum Command {
     StopRecording,
     SetVirtualCam(VcamSpec),
     RefreshLoopbackDevices,
-    SetAudioMonitorDevice(Option<String>),
+    UpdateRecordSpec(RecordSpec),
     GpuReset(GpuInit),
     Shutdown,
 }
@@ -375,7 +375,10 @@ impl EngineWorker {
             g.sync_user_shaders(shader_gen, &list);
         }
 
-        let mic_monitor = MicLevelMonitor::start(settings.record.audio_device.clone());
+        let mic_monitor = MicLevelMonitor::start(
+            settings.record.audio_device.clone(),
+            MicNoiseFilter::from(&settings.record),
+        );
         let vcam_spec = settings.vcam.clone();
 
         let mut worker = Self {
@@ -636,19 +639,27 @@ impl EngineWorker {
             Command::StopRecording => {
                 if let Some(rec) = self.recorder.take() {
                     let path = rec.stop();
-                    self.mic_monitor =
-                        MicLevelMonitor::start(self.settings.record.audio_device.clone());
+                    self.mic_monitor = MicLevelMonitor::start(
+                        self.settings.record.audio_device.clone(),
+                        MicNoiseFilter::from(&self.settings.record),
+                    );
                     self.emit(Event::RecordingStateChanged(RecordingState::Idle));
                     self.emit(Event::RecordingFinished(path));
                 }
             }
             Command::SetVirtualCam(spec) => self.configure_virtual_cam(spec),
             Command::RefreshLoopbackDevices => self.emit_vcam_state(None),
-            Command::SetAudioMonitorDevice(dev) => {
-                self.settings.record.audio_device = dev.clone();
+            Command::UpdateRecordSpec(spec) => {
+                let prev_dev = self.settings.record.audio_device.clone();
+                let prev_filter = MicNoiseFilter::from(&self.settings.record);
+                let next_filter = MicNoiseFilter::from(&spec);
+                self.settings.record = spec.clone();
                 self.save_settings_if_enabled();
-                if self.recorder.is_none() {
-                    self.mic_monitor = MicLevelMonitor::start(dev);
+                if self.recorder.is_none()
+                    && (prev_dev != spec.audio_device || prev_filter != next_filter)
+                {
+                    self.mic_monitor =
+                        MicLevelMonitor::start(spec.audio_device.clone(), next_filter);
                 }
             }
             Command::GpuReset(init) => match GpuProcessor::new(init) {
@@ -1130,7 +1141,8 @@ impl EngineWorker {
                 self.recorder = Some(rec);
             }
             Err(err) => {
-                self.mic_monitor = MicLevelMonitor::start(spec.audio_device.clone());
+                self.mic_monitor =
+                    MicLevelMonitor::start(spec.audio_device.clone(), MicNoiseFilter::from(&spec));
                 let msg = format!("Recorder failed to start: {err}");
                 self.emit(Event::RecordingStateChanged(RecordingState::Error(
                     msg.clone(),

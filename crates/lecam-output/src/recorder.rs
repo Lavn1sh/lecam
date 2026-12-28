@@ -262,6 +262,92 @@ pub fn enumerate_audio_sources() -> Vec<AudioSourceInfo> {
     }
 }
 
+/// Real-time microphone noise filter configuration applied in both `MicLevelMonitor` (so the
+/// live level meter previews the denoised signal) and `GstRecorder` (for recorded video audio).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MicNoiseFilter {
+    pub enabled: bool,
+    /// Noise gate threshold in dBFS (`-60..=-10`). Audio quieter than this threshold is attenuated.
+    pub threshold_db: i32,
+    /// High-pass cutoff frequency in Hz (`0` disables; e.g. `85` removes fan hum and desk rumble).
+    pub highpass_hz: u32,
+    /// Expander attenuation ratio (`2..=20`; e.g. `3` gentle, `6` balanced, `12` strong).
+    pub ratio: u32,
+}
+
+impl Default for MicNoiseFilter {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_db: -38,
+            highpass_hz: 85,
+            ratio: 6,
+        }
+    }
+}
+
+impl From<&RecordSpec> for MicNoiseFilter {
+    fn from(spec: &RecordSpec) -> Self {
+        Self {
+            enabled: spec.noise_filter_enabled,
+            threshold_db: spec.noise_threshold_db,
+            highpass_hz: spec.noise_highpass_hz,
+            ratio: spec.noise_reduction_ratio,
+        }
+    }
+}
+
+/// Builds the GStreamer audio denoising / noise-gate filter fragment (`audiocheblimit` high-pass
+/// rumble filter + `audiodynamic` soft-knee expander gate, plus `webrtcdsp` when available).
+#[cfg(feature = "gstreamer")]
+pub fn build_noise_filter_fragment(filter: MicNoiseFilter) -> String {
+    use gstreamer as gst;
+
+    if !filter.enabled {
+        return String::new();
+    }
+
+    let mut stages = Vec::new();
+    let has = |name: &str| gst::ElementFactory::find(name).is_some();
+
+    // 1. High-pass filter removes low-frequency AC hum, laptop fan rumble, and desk bumps
+    if filter.highpass_hz >= 20 && has("audiocheblimit") {
+        let cutoff = filter.highpass_hz.clamp(20, 300);
+        stages.push(format!(
+            "audiocheblimit mode=high-pass cutoff={cutoff} poles=4"
+        ));
+    }
+
+    // 2. Optional WebRTC spectral noise suppression if gst-plugins-bad webrtc is installed
+    if has("webrtcdsp") {
+        stages.push("webrtcdsp noise-suppression=true noise-suppression-level=moderate".to_owned());
+    }
+
+    // 3. Soft-knee dynamic expander / noise gate controlled by the user's dBFS threshold
+    if has("audiodynamic") {
+        let db = filter.threshold_db.clamp(-60, -6) as f32;
+        let linear = 10.0_f32.powf(db / 20.0).clamp(0.0005, 0.9);
+        let ratio = (filter.ratio.clamp(2, 20)) as f32;
+        stages.push(format!(
+            "audiodynamic mode=expander characteristics=soft-knee threshold={linear:.5} ratio={ratio:.1}"
+        ));
+    }
+
+    if stages.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " ! audioconvert ! audio/x-raw,format=F32LE ! {} ! audioconvert",
+            stages.join(" ! ")
+        )
+    }
+}
+
+#[cfg(not(feature = "gstreamer"))]
+pub fn build_noise_filter_fragment(_filter: MicNoiseFilter) -> String {
+    String::new()
+}
+
 /// Standalone PipeWire microphone level monitor (`-60.0 .. 0.0` dBFS) so the UI meter stays live
 /// even while not actively recording to disk.
 pub struct MicLevelMonitor {
@@ -271,7 +357,7 @@ pub struct MicLevelMonitor {
 }
 
 impl MicLevelMonitor {
-    pub fn start(audio_device: Option<String>) -> Option<Self> {
+    pub fn start(audio_device: Option<String>, noise_filter: MicNoiseFilter) -> Option<Self> {
         #[cfg(feature = "gstreamer")]
         {
             use gstreamer as gst;
@@ -281,8 +367,9 @@ impl MicLevelMonitor {
                 return None;
             }
             let src_frag = build_audio_src_fragment(audio_device.as_deref())?;
+            let filter_frag = build_noise_filter_fragment(noise_filter);
             let desc = format!(
-                "{src_frag} ! audio/x-raw ! audioconvert ! level name=lvl interval=80000000 post-messages=true ! fakesink sync=false"
+                "{src_frag} ! audio/x-raw ! audioconvert{filter_frag} ! level name=lvl interval=80000000 post-messages=true ! fakesink sync=false"
             );
             let pipeline = gst::parse::launch(&desc)
                 .ok()?
@@ -321,7 +408,7 @@ impl MicLevelMonitor {
         }
         #[cfg(not(feature = "gstreamer"))]
         {
-            let _ = audio_device;
+            let _ = (audio_device, noise_filter);
             None
         }
     }
@@ -498,13 +585,23 @@ impl GstRecorder {
             } else {
                 ""
             };
+            let noise_filter = MicNoiseFilter::from(spec);
+            let noise_stage = build_noise_filter_fragment(noise_filter);
             let branch = format!(
-                " {audio_src} ! audio/x-raw ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! audioconvert ! audioresample{rate_stage} ! audio/x-raw,rate=48000,channels=2 ! level name=reclvl interval=80000000 post-messages=true ! {} ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! mux.",
+                " {audio_src} ! audio/x-raw ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! audioconvert ! audioresample{rate_stage} ! audio/x-raw,rate=48000,channels=2{noise_stage} ! level name=reclvl interval=80000000 post-messages=true ! {} ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! mux.",
                 aud.pipeline_fragment
             );
+            let filter_tag = if noise_filter.enabled && !noise_stage.is_empty() {
+                " (Denoise)"
+            } else {
+                ""
+            };
             (
                 branch,
-                format!("{} + {}", probed_video.factory_name, aud.label),
+                format!(
+                    "{} + {}{}",
+                    probed_video.factory_name, aud.label, filter_tag
+                ),
             )
         } else {
             (String::new(), probed_video.factory_name.to_owned())

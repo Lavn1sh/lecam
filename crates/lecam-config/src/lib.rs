@@ -29,7 +29,7 @@ pub struct AppSettings {
     pub theme: ThemePreference,
     #[serde(default)]
     pub compact_mode: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_hud: bool,
     #[serde(default)]
     pub snapshot: SnapshotSpec,
@@ -39,10 +39,6 @@ pub struct AppSettings {
     pub vcam: VcamSpec,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -50,7 +46,7 @@ impl Default for AppSettings {
             active_profile: None,
             theme: ThemePreference::Dark,
             compact_mode: false,
-            show_hud: true,
+            show_hud: false,
             snapshot: SnapshotSpec::default(),
             record: RecordSpec::default(),
             vcam: VcamSpec::default(),

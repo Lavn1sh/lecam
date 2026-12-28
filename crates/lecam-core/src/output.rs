@@ -99,6 +99,18 @@ impl VideoCodecPref {
     }
 }
 
+fn default_noise_threshold_db() -> i32 {
+    -38
+}
+
+fn default_noise_highpass_hz() -> u32 {
+    85
+}
+
+fn default_noise_reduction_ratio() -> u32 {
+    6
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordSpec {
     pub container: ContainerFormat,
@@ -106,6 +118,14 @@ pub struct RecordSpec {
     pub bitrate_kbps: u32,
     pub include_audio: bool,
     pub audio_device: Option<String>,
+    #[serde(default)]
+    pub noise_filter_enabled: bool,
+    #[serde(default = "default_noise_threshold_db")]
+    pub noise_threshold_db: i32,
+    #[serde(default = "default_noise_highpass_hz")]
+    pub noise_highpass_hz: u32,
+    #[serde(default = "default_noise_reduction_ratio")]
+    pub noise_reduction_ratio: u32,
     pub output_dir: Option<PathBuf>,
     pub filename_prefix: String,
 }
@@ -118,6 +138,10 @@ impl Default for RecordSpec {
             bitrate_kbps: 6000,
             include_audio: true,
             audio_device: None,
+            noise_filter_enabled: false,
+            noise_threshold_db: default_noise_threshold_db(),
+            noise_highpass_hz: default_noise_highpass_hz(),
+            noise_reduction_ratio: default_noise_reduction_ratio(),
             output_dir: None,
             filename_prefix: "lecam".to_owned(),
         }

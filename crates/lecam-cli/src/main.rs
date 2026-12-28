@@ -69,6 +69,12 @@ enum Commands {
         out_dir: Option<PathBuf>,
         #[arg(long)]
         no_audio: bool,
+        /// Enable real-time microphone noise gate & high-pass filter
+        #[arg(long)]
+        denoise: bool,
+        /// Microphone noise gate threshold in dBFS (e.g. -38)
+        #[arg(long, default_value_t = -38, allow_hyphen_values = true)]
+        noise_threshold: i32,
     },
     /// Stream headless virtual camera (PipeWire and/or v4l2loopback) for N seconds
     Vcam {
@@ -121,12 +127,16 @@ fn main() -> Result<()> {
             seconds,
             out_dir,
             no_audio,
+            denoise,
+            noise_threshold,
         } => cmd_record(
             cli.synthetic,
             device.as_deref(),
             seconds,
             out_dir,
             !no_audio,
+            denoise,
+            noise_threshold,
         ),
         Commands::Vcam {
             device,
@@ -363,6 +373,8 @@ fn cmd_record(
     seconds: u64,
     out_dir: Option<PathBuf>,
     include_audio: bool,
+    denoise: bool,
+    noise_threshold: i32,
 ) -> Result<()> {
     let backend = CompositeCaptureBackend::new(synthetic);
     let dev_id = resolve_device_id(&backend, device, synthetic)?;
@@ -399,6 +411,10 @@ fn cmd_record(
                     bitrate_kbps: 6000,
                     include_audio,
                     audio_device: None,
+                    noise_filter_enabled: denoise,
+                    noise_threshold_db: noise_threshold,
+                    noise_highpass_hz: 85,
+                    noise_reduction_ratio: 6,
                     output_dir: out_dir.clone(),
                     filename_prefix: "lecam_clip".to_owned(),
                 }));
