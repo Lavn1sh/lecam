@@ -4,7 +4,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Native GPU-accelerated Linux webcam studio built with Rust and GPUI Kit"
 arch=('x86_64' 'aarch64')
-url="https://github.com/lavn1sh/lecam"
+url="https://github.com/Lavn1sh/lecam"
 license=('MIT')
 depends=(
   'fontconfig'
@@ -26,7 +26,7 @@ optdepends=(
   'v4l2loopback-dkms: Kernel virtual webcam (/dev/video10) for Chrome, Google Meet, and Discord'
 )
 makedepends=('cargo' 'clang' 'pkgconf')
-source=("$pkgname-$pkgver.tar.gz::https://github.com/lavn1sh/lecam/archive/refs/tags/v$pkgver.tar.gz")
+source=("$pkgname-$pkgver.tar.gz::https://github.com/Lavn1sh/lecam/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 prepare() {

@@ -39,12 +39,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            clang pkg-config libturbojpeg0-dev libudev-dev \
+            clang libclang-dev pkg-config libssl-dev libturbojpeg0-dev libudev-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            libpipewire-0.3-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly \
+            gstreamer1.0-pipewire libpipewire-0.3-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libwayland-dev libfontconfig1-dev desktop-file-utils appstream
+            libwayland-dev libfontconfig1-dev libvulkan-dev desktop-file-utils appstream
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

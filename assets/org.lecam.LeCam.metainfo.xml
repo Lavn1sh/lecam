@@ -24,9 +24,9 @@
       <li>PipeWire and v4l2loopback virtual camera outputs for OBS, browsers, and conferencing apps</li>
     </ul>
   </description>
-  <url type="homepage">https://github.com/lavn1sh/lecam</url>
-  <url type="bugtracker">https://github.com/lavn1sh/lecam/issues</url>
-  <url type="vcs-browser">https://github.com/lavn1sh/lecam</url>
+  <url type="homepage">https://github.com/Lavn1sh/lecam</url>
+  <url type="bugtracker">https://github.com/Lavn1sh/lecam/issues</url>
+  <url type="vcs-browser">https://github.com/Lavn1sh/lecam</url>
   <launchable type="desktop-id">org.lecam.LeCam.desktop</launchable>
   <branding>
     <color type="primary" scheme_preference="light">#e9c16c</color>

@@ -17,8 +17,8 @@ edition = "2024"
 license = "MIT"
 authors = ["LeCam Contributors"]
 description = "Native GPU-accelerated Linux webcam studio with V4L2/PipeWire capture, WGSL shader effects, bundled RNNoise recording, and virtual camera"
-homepage = "https://github.com/lavn1sh/lecam"
-repository = "https://github.com/lavn1sh/lecam"
+homepage = "https://github.com/Lavn1sh/lecam"
+repository = "https://github.com/Lavn1sh/lecam"
 readme = "README.md"
 
 [workspace.dependencies]
