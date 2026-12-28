@@ -3,20 +3,66 @@
   <id>org.lecam.LeCam</id>
   <name>LeCam</name>
   <summary>Native GPU-accelerated Linux webcam studio</summary>
+  <developer id="org.lecam">
+    <name>LeCam Contributors</name>
+  </developer>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <description>
     <p>
-      LeCam is a fast, native webcam studio for Linux supporting both Wayland and X11 without webviews.
-      It combines deep V4L2 camera controls, per-device presets and profiles, real-time WGSL shader effects,
-      snapshots, hardware-accelerated GStreamer video recording with PipeWire microphone metering, and both
-      PipeWire and v4l2loopback virtual camera outputs.
+      LeCam is a fast, native webcam studio for Linux supporting both Wayland and X11 with zero webviews.
+      It combines multi-app PipeWire and V4L2 camera capture, live hardware UVC controls, per-device presets
+      and scene profiles, real-time WGSL GPU shader effects, an in-app photo lightbox, hardware-accelerated
+      video recording with built-in pure-Rust RNNoise speech denoising, and PipeWire plus v4l2loopback
+      virtual cameras.
     </p>
+    <ul>
+      <li>Shared-device wgpu zero-copy live preview on Wayland and X11</li>
+      <li>Multi-app PipeWire webcam streaming alongside live V4L2 hardware controls</li>
+      <li>Built-in pure-Rust RNNoise neural speech denoising with zero external libraries</li>
+      <li>Hardware-accelerated MKV, MP4, and WebM recording with automatic software encoder fallback</li>
+      <li>PipeWire and v4l2loopback virtual camera outputs for OBS, browsers, and conferencing apps</li>
+    </ul>
   </description>
+  <url type="homepage">https://github.com/lavn1sh/lecam</url>
+  <url type="bugtracker">https://github.com/lavn1sh/lecam/issues</url>
+  <url type="vcs-browser">https://github.com/lavn1sh/lecam</url>
   <launchable type="desktop-id">org.lecam.LeCam.desktop</launchable>
+  <branding>
+    <color type="primary" scheme_preference="light">#e9c16c</color>
+    <color type="primary" scheme_preference="dark">#141312</color>
+  </branding>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+    <category>Recorder</category>
+  </categories>
+  <keywords>
+    <keyword>webcam</keyword>
+    <keyword>camera</keyword>
+    <keyword>pipewire</keyword>
+    <keyword>v4l2</keyword>
+    <keyword>virtual-camera</keyword>
+    <keyword>shaders</keyword>
+    <keyword>recording</keyword>
+  </keywords>
+  <recommends>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </recommends>
+  <requires>
+    <display_length compare="ge">760</display_length>
+  </requires>
   <provides>
     <binary>lecam</binary>
     <binary>lecam-cli</binary>
   </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-29">
+      <description>
+        <p>Initial Linux release featuring zero-copy wgpu preview, multi-app PipeWire capture, V4L2 UVC controls, WGSL effects, built-in pure-Rust RNNoise audio denoising, hybrid photo gallery, and PipeWire/v4l2loopback virtual cameras.</p>
+      </description>
+    </release>
+  </releases>
   <content_rating type="oars-1.1" />
 </component>

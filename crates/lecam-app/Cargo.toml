@@ -3,6 +3,10 @@ name = "lecam-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+description.workspace = true
+homepage.workspace = true
+repository.workspace = true
 default-run = "lecam"
 
 [[bin]]
@@ -24,6 +28,53 @@ serde_json.workspace = true
 smol.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[package.metadata.deb]
+name = "lecam"
+maintainer = "LeCam Contributors <noreply@github.com>"
+copyright = "2026, LeCam Contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+LeCam is a native GPU-accelerated Linux webcam studio built in Rust and GPUI Kit \
+with zero webviews. It supports multi-app PipeWire + V4L2 capture, hardware UVC \
+controls, real-time WGSL shader effects, built-in pure-Rust RNNoise microphone \
+denoising, hardware-accelerated recording, and PipeWire + v4l2loopback virtual cameras."""
+section = "video"
+priority = "optional"
+depends = "$auto, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pipewire"
+recommends = "gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, v4l2loopback-dkms"
+assets = [
+    ["target/release/lecam", "usr/bin/lecam", "755"],
+    ["target/release/lecam-cli", "usr/bin/lecam-cli", "755"],
+    ["assets/org.lecam.LeCam.desktop", "usr/share/applications/org.lecam.LeCam.desktop", "644"],
+    ["assets/org.lecam.LeCam.metainfo.xml", "usr/share/metainfo/org.lecam.LeCam.metainfo.xml", "644"],
+    ["assets/lecam-mark.png", "usr/share/icons/hicolor/256x256/apps/org.lecam.LeCam.png", "644"],
+    ["assets/lecam-logo.png", "usr/share/icons/hicolor/512x512/apps/org.lecam.LeCam.png", "644"],
+    ["assets/org.lecam.LeCam.svg", "usr/share/icons/hicolor/scalable/apps/org.lecam.LeCam.svg", "644"],
+    ["LICENSE", "usr/share/doc/lecam/LICENSE", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "lecam"
+assets = [
+    { source = "target/release/lecam", dest = "/usr/bin/lecam", mode = "755" },
+    { source = "target/release/lecam-cli", dest = "/usr/bin/lecam-cli", mode = "755" },
+    { source = "assets/org.lecam.LeCam.desktop", dest = "/usr/share/applications/org.lecam.LeCam.desktop", mode = "644" },
+    { source = "assets/org.lecam.LeCam.metainfo.xml", dest = "/usr/share/metainfo/org.lecam.LeCam.metainfo.xml", mode = "644" },
+    { source = "assets/lecam-mark.png", dest = "/usr/share/icons/hicolor/256x256/apps/org.lecam.LeCam.png", mode = "644" },
+    { source = "assets/lecam-logo.png", dest = "/usr/share/icons/hicolor/512x512/apps/org.lecam.LeCam.png", mode = "644" },
+    { source = "assets/org.lecam.LeCam.svg", dest = "/usr/share/icons/hicolor/scalable/apps/org.lecam.LeCam.svg", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/lecam/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+gstreamer1 = "*"
+gstreamer1-plugins-base = "*"
+gstreamer1-plugins-good = "*"
+pipewire-gstreamer = "*"
+pipewire-libs = "*"
+turbojpeg = "*"
+vulkan-loader = "*"
 
 [lints]
 workspace = true

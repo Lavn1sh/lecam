@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux multimedia & Wayland/X11 system libraries
+      - name: Install Linux multimedia, Wayland/X11, and packaging validators
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -23,7 +23,8 @@ jobs:
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             libpipewire-0.3-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libwayland-dev libfontconfig1-dev mesa-vulkan-drivers
+            libwayland-dev libfontconfig1-dev mesa-vulkan-drivers \
+            desktop-file-utils appstream
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -39,3 +40,17 @@ jobs:
 
       - name: Run workspace unit & GPU golden tests (Mesa Lavapipe)
         run: cargo test --workspace --all-features
+
+      - name: Validate desktop entry and AppStream metainfo
+        run: |
+          desktop-file-validate assets/org.lecam.LeCam.desktop
+          appstreamcli validate --pedantic --no-net assets/org.lecam.LeCam.metainfo.xml
+
+      - name: Validate AUR PKGBUILD syntax
+        run: |
+          bash -n packaging/aur/PKGBUILD
+          bash -n packaging/aur/PKGBUILD-bin
+          bash -n packaging/install-local.sh
+
+      - name: Synthetic pipeline throughput check
+        run: cargo run --bin lecam-cli -- --synthetic bench --seconds 2

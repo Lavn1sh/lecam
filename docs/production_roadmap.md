@@ -77,9 +77,10 @@ Ship 3 prioritized Linux distribution channels automatically via GitHub Actions 
    - ✅ Hardware-to-software video encoder auto-fallback in `GstRecorder` with startup health validation.
    - ✅ Rolling file logs (`~/.local/state/lecam/lecam.log`) + crash panic hook + **"Copy diagnostics"** + window geometry persistence.
    - ✅ Live virtual-camera minimize-on-close guard + active-recording close confirmation overlay.
-2. **Sprint 2 (Linux Multi-App & Packaging):**
+2. **Sprint 2 (Linux Multi-App & Packaging) — ✅ Completed:**
    - ✅ Implemented hybrid `PipeWire` capture backend (`lecam-capture/src/pipewire.rs`) for simultaneous LeCam + OBS + browser webcam sharing while preserving live hardware UVC controls.
-   - Build & validate **Flatpak (Flathub)** and **AUR (`lecam` / `lecam-bin`)** first, followed by **`.deb` + `.rpm`** via GitHub Actions CI.
-   - Ship **LeCam v1.0.0 for Linux** (Flathub + AUR + GitHub Releases `.deb`/`.rpm`).
+   - ✅ Hardened `v4l2loopback` (`VIDIOC_S_PARM` 30 fps, immediate seed frames, keep-alive frames) and `PipeWireVirtualCam` (`YUY2`/`NV12` first, lower `priority.session = 500`) + made `MicLevelMonitor` strictly on-demand so browsers/Meet never suffer mic or camera contention.
+   - ✅ Shipped validated Linux packaging for **Flatpak (Flathub)** (`packaging/flatpak/org.lecam.LeCam.yml`), **AUR (`lecam` & `lecam-bin`)**, **`.deb` + `.rpm`** (`crates/lecam-app/Cargo.toml`), local user installer (`packaging/install-local.sh`), and automated GitHub Actions CI + Release workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`).
+   - Next: tag **`v0.1.0` / `v1.0.0`** on GitHub to publish release artifacts + submit to Flathub & AUR.
 3. **Sprint 3 (macOS v1.1):** `AVFoundation` capture + `AVAssetWriter`/VideoToolbox + `CMIOExtension` virtual camera + notarized `.dmg`.
 4. **Sprint 4 (Windows v1.2):** Media Foundation capture + WASAPI + `IMFSinkWriter` + `MFCreateVirtualCamera` + WinGet installer.

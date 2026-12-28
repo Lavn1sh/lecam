@@ -1,0 +1,154 @@
+name: Release Linux Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0)'
+        required: true
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-packages:
+    name: Build tarball, .deb, and .rpm (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="${{ inputs.version }}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang pkg-config libturbojpeg0-dev libudev-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            libpipewire-0.3-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libfontconfig1-dev desktop-file-utils appstream
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deb and cargo-generate-rpm
+        run: cargo install cargo-deb cargo-generate-rpm --locked
+
+      - name: Validate desktop metadata
+        run: |
+          desktop-file-validate assets/org.lecam.LeCam.desktop
+          appstreamcli validate --pedantic --no-net assets/org.lecam.LeCam.metainfo.xml
+
+      - name: Build release binaries
+        run: cargo build --release --locked --bin lecam --bin lecam-cli
+
+      - name: Package portable Linux x86_64 tarball (for AUR lecam-bin & direct install)
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          STAGE="dist/lecam-v${VER}-linux-x86_64"
+          mkdir -p "${STAGE}/bin" \
+            "${STAGE}/share/applications" \
+            "${STAGE}/share/metainfo" \
+            "${STAGE}/share/icons/hicolor/256x256/apps" \
+            "${STAGE}/share/icons/hicolor/512x512/apps" \
+            "${STAGE}/share/icons/hicolor/scalable/apps"
+          install -m755 target/release/lecam "${STAGE}/bin/lecam"
+          install -m755 target/release/lecam-cli "${STAGE}/bin/lecam-cli"
+          install -m644 LICENSE "${STAGE}/LICENSE"
+          install -m644 assets/org.lecam.LeCam.desktop "${STAGE}/share/applications/org.lecam.LeCam.desktop"
+          install -m644 assets/org.lecam.LeCam.metainfo.xml "${STAGE}/share/metainfo/org.lecam.LeCam.metainfo.xml"
+          install -m644 assets/lecam-mark.png "${STAGE}/share/icons/hicolor/256x256/apps/org.lecam.LeCam.png"
+          install -m644 assets/lecam-logo.png "${STAGE}/share/icons/hicolor/512x512/apps/org.lecam.LeCam.png"
+          install -m644 assets/org.lecam.LeCam.svg "${STAGE}/share/icons/hicolor/scalable/apps/org.lecam.LeCam.svg"
+          tar -C dist -czf "dist/lecam-v${VER}-linux-x86_64.tar.gz" "lecam-v${VER}-linux-x86_64"
+
+      - name: Build .deb package
+        run: |
+          cargo deb -p lecam-app --no-build --output dist/
+
+      - name: Build .rpm package
+        run: |
+          cargo generate-rpm -p crates/lecam-app -o dist/
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.deb *.rpm > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/SHA256SUMS.txt
+
+  flatpak-bundle:
+    name: Build Flatpak bundle (org.lecam.LeCam)
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate offline cargo-sources.json from Cargo.lock
+        run: |
+          python3 -m pip install --break-system-packages aiohttp tomlkit || true
+          curl -sSL https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py \
+            -o /tmp/flatpak-cargo-generator.py
+          python3 /tmp/flatpak-cargo-generator.py Cargo.lock -o packaging/flatpak/cargo-sources.json
+
+      - name: Build Flatpak bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: org.lecam.LeCam-x86_64.flatpak
+          manifest-path: packaging/flatpak/org.lecam.LeCam.yml
+          cache-key: flatpak-builder-${{ hashFiles('Cargo.lock') }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-bundle
+          path: org.lecam.LeCam-x86_64.flatpak
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-packages, flatpak-bundle]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.flatpak
+            release-assets/*.deb
+            release-assets/*.rpm
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt

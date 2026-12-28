@@ -1,0 +1,45 @@
+id: org.lecam.LeCam
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.llvm18
+command: lecam
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=all
+  - --filesystem=xdg-run/pipewire-0
+  - --talk-name=org.freedesktop.portal.Camera
+  - --talk-name=org.freedesktop.FileManager1
+  - --filesystem=xdg-pictures/LeCam:create
+  - --filesystem=xdg-videos/LeCam:create
+  - --env=RUST_LOG=warn,lecam=info
+
+modules:
+  - name: lecam
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm18/bin
+      env:
+        CARGO_HOME: /run/build/lecam/cargo
+        LIBCLANG_PATH: /usr/lib/sdk/llvm18/lib
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release --locked --bin lecam --bin lecam-cli
+      - install -Dm755 target/release/lecam /app/bin/lecam
+      - install -Dm755 target/release/lecam-cli /app/bin/lecam-cli
+      - install -Dm644 LICENSE /app/share/licenses/org.lecam.LeCam/LICENSE
+      - install -Dm644 assets/org.lecam.LeCam.desktop /app/share/applications/org.lecam.LeCam.desktop
+      - install -Dm644 assets/org.lecam.LeCam.metainfo.xml /app/share/metainfo/org.lecam.LeCam.metainfo.xml
+      - install -Dm644 assets/lecam-mark.png /app/share/icons/hicolor/256x256/apps/org.lecam.LeCam.png
+      - install -Dm644 assets/lecam-logo.png /app/share/icons/hicolor/512x512/apps/org.lecam.LeCam.png
+      - install -Dm644 assets/org.lecam.LeCam.svg /app/share/icons/hicolor/scalable/apps/org.lecam.LeCam.svg
+    sources:
+      - type: dir
+        path: ../..
+      - cargo-sources.json
