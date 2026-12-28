@@ -1,0 +1,717 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use crossbeam_channel::{Sender, bounded};
+use lecam_core::{AudioSourceInfo, ContainerFormat, RecordSpec, RecordingState, VideoCodecPref};
+
+use crate::snapshot::local_timestamp_slug;
+
+pub struct VideoRecordFrame {
+    pub nv12: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub capture_ts: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbedEncoder {
+    pub factory_name: &'static str,
+    pub pipeline_fragment: String,
+    pub is_hardware: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbedAudioEncoder {
+    pub factory_name: &'static str,
+    pub label: &'static str,
+    pub pipeline_fragment: String,
+}
+
+#[cfg(feature = "gstreamer")]
+pub fn probe_video_encoder(
+    container: ContainerFormat,
+    pref: VideoCodecPref,
+    bitrate_kbps: u32,
+) -> Result<ProbedEncoder> {
+    use gstreamer as gst;
+    gst::init().context("failed initializing GStreamer")?;
+
+    let kbps = bitrate_kbps.clamp(500, 80_000);
+    let bps = u64::from(kbps) * 1000;
+
+    let candidates: &[(&'static str, bool, VideoCodecPref)] = match container {
+        ContainerFormat::Webm => &[
+            ("vaav1enc", true, VideoCodecPref::Av1),
+            ("vp9enc", false, VideoCodecPref::Vp9),
+            ("svtav1enc", false, VideoCodecPref::Av1),
+            ("vp8enc", false, VideoCodecPref::Vp9),
+        ],
+        ContainerFormat::Mkv | ContainerFormat::Mp4 => &[
+            ("vah264enc", true, VideoCodecPref::H264),
+            ("vaapih264enc", true, VideoCodecPref::H264),
+            ("nvh264enc", true, VideoCodecPref::H264),
+            ("vah265enc", true, VideoCodecPref::Hevc),
+            ("nvh265enc", true, VideoCodecPref::Hevc),
+            ("vaav1enc", true, VideoCodecPref::Av1),
+            ("openh264enc", false, VideoCodecPref::H264),
+            ("x264enc", false, VideoCodecPref::H264),
+            ("svtav1enc", false, VideoCodecPref::Av1),
+            ("vp9enc", false, VideoCodecPref::Vp9),
+        ],
+    };
+
+    let pick = candidates
+        .iter()
+        .find(|(name, _, codec)| {
+            (pref == VideoCodecPref::Auto || *codec == pref)
+                && gst::ElementFactory::find(name).is_some()
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|(name, _, _)| gst::ElementFactory::find(name).is_some())
+        })
+        .copied();
+
+    let Some((factory_name, is_hardware, _)) = pick else {
+        bail!(
+            "No compatible GStreamer video encoder found for {}",
+            container.label()
+        );
+    };
+
+    let pipeline_fragment = match factory_name {
+        "vah264enc" | "vah265enc" | "vaav1enc" | "vaapih264enc" => {
+            format!("{factory_name} bitrate={kbps}")
+        }
+        "nvh264enc" | "nvh265enc" => {
+            format!("{factory_name} bitrate={kbps} preset=low-latency-hq")
+        }
+        "x264enc" => {
+            format!("x264enc bitrate={kbps} speed-preset=veryfast tune=zerolatency key-int-max=60")
+        }
+        "openh264enc" => format!("openh264enc bitrate={bps}"),
+        "svtav1enc" => format!("svtav1enc target-bitrate={kbps} preset=8"),
+        "vp9enc" => format!("vp9enc target-bitrate={bps} deadline=1 cpu-used=4"),
+        "vp8enc" => format!("vp8enc target-bitrate={bps} deadline=1"),
+        other => other.to_owned(),
+    };
+
+    Ok(ProbedEncoder {
+        factory_name,
+        pipeline_fragment,
+        is_hardware,
+    })
+}
+
+#[cfg(not(feature = "gstreamer"))]
+pub fn probe_video_encoder(
+    _container: ContainerFormat,
+    _pref: VideoCodecPref,
+    _bitrate_kbps: u32,
+) -> Result<ProbedEncoder> {
+    bail!("GStreamer recording support was disabled at compile time")
+}
+
+/// Probes an installed GStreamer audio encoder compatible with `container` (Opus, AAC, FLAC, MP3,
+/// Vorbis) so microphone audio never drops silently when `opusenc` is absent.
+#[cfg(feature = "gstreamer")]
+pub fn probe_audio_encoder(container: ContainerFormat) -> Result<ProbedAudioEncoder> {
+    use gstreamer as gst;
+    gst::init().context("failed initializing GStreamer")?;
+
+    let has = |name: &str| gst::ElementFactory::find(name).is_some();
+
+    let candidates: &[(&'static str, &'static str)] = match container {
+        ContainerFormat::Webm => &[("opusenc", "Opus"), ("vorbisenc", "Vorbis")],
+        ContainerFormat::Mp4 => &[
+            ("voaacenc", "AAC"),
+            ("fdkaacenc", "AAC"),
+            ("avenc_aac", "AAC"),
+            ("opusenc", "Opus"),
+            ("lamemp3enc", "MP3"),
+            ("flacenc", "FLAC"),
+        ],
+        ContainerFormat::Mkv => &[
+            ("opusenc", "Opus"),
+            ("voaacenc", "AAC"),
+            ("fdkaacenc", "AAC"),
+            ("avenc_aac", "AAC"),
+            ("lamemp3enc", "MP3"),
+            ("flacenc", "FLAC"),
+            ("vorbisenc", "Vorbis"),
+        ],
+    };
+
+    let Some(&(factory_name, label)) = candidates.iter().find(|(name, _)| has(name)) else {
+        bail!(
+            "No compatible GStreamer audio encoder found for {} (install gst-plugins-base for Opus or switch container to MKV/MP4)",
+            container.label()
+        );
+    };
+
+    let pipeline_fragment = match factory_name {
+        "opusenc" => "opusenc bitrate=128000".to_owned(),
+        "voaacenc" | "fdkaacenc" | "avenc_aac" => {
+            if has("aacparse") {
+                format!("{factory_name} bitrate=128000 ! aacparse")
+            } else {
+                format!("{factory_name} bitrate=128000")
+            }
+        }
+        "flacenc" => {
+            if has("flacparse") {
+                "flacenc ! flacparse".to_owned()
+            } else {
+                "flacenc".to_owned()
+            }
+        }
+        "lamemp3enc" => {
+            if has("mpegaudioparse") {
+                "lamemp3enc target=bitrate bitrate=192 cbr=true ! mpegaudioparse".to_owned()
+            } else {
+                "lamemp3enc target=bitrate bitrate=192 cbr=true".to_owned()
+            }
+        }
+        other => other.to_owned(),
+    };
+
+    Ok(ProbedAudioEncoder {
+        factory_name,
+        label,
+        pipeline_fragment,
+    })
+}
+
+#[cfg(not(feature = "gstreamer"))]
+pub fn probe_audio_encoder(_container: ContainerFormat) -> Result<ProbedAudioEncoder> {
+    bail!("GStreamer audio support was disabled at compile time")
+}
+
+pub fn enumerate_audio_sources() -> Vec<AudioSourceInfo> {
+    #[cfg(feature = "gstreamer")]
+    {
+        use gstreamer::prelude::*;
+        if gstreamer::init().is_err() {
+            return Vec::new();
+        }
+        let monitor = gstreamer::DeviceMonitor::new();
+        let caps = gstreamer::Caps::builder("audio/x-raw").build();
+        let _ = monitor.add_filter(Some("Audio/Source"), Some(&caps));
+        let started = monitor.start().is_ok();
+        let devices = monitor.devices();
+        if started {
+            monitor.stop();
+        }
+
+        let mut list = Vec::new();
+        for dev in devices {
+            let props = dev.properties();
+            if let Some(ref s) = props
+                && let Ok(media_class) = s.get::<String>("media.class")
+                && media_class != "Audio/Source"
+            {
+                continue;
+            }
+            let name = dev.display_name().to_string();
+            let is_default = props
+                .as_ref()
+                .and_then(|s| s.get::<bool>("is-default").ok())
+                .unwrap_or(false);
+            let id = props
+                .as_ref()
+                .and_then(|s| {
+                    s.get::<String>("node.name")
+                        .ok()
+                        .or_else(|| s.get::<i32>("object.serial").ok().map(|v| v.to_string()))
+                        .or_else(|| s.get::<u64>("object.serial").ok().map(|v| v.to_string()))
+                        .or_else(|| s.get::<String>("object.serial").ok())
+                })
+                .unwrap_or_else(|| name.clone());
+
+            if !list
+                .iter()
+                .any(|existing: &AudioSourceInfo| existing.id == id)
+            {
+                list.push(AudioSourceInfo {
+                    id,
+                    name,
+                    is_default,
+                });
+            }
+        }
+        list.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        list
+    }
+    #[cfg(not(feature = "gstreamer"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Standalone PipeWire microphone level monitor (`-60.0 .. 0.0` dBFS) so the UI meter stays live
+/// even while not actively recording to disk.
+pub struct MicLevelMonitor {
+    level_centi_db: Arc<AtomicI32>,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl MicLevelMonitor {
+    pub fn start(audio_device: Option<String>) -> Option<Self> {
+        #[cfg(feature = "gstreamer")]
+        {
+            use gstreamer as gst;
+            use gstreamer::prelude::*;
+
+            if gst::init().is_err() || gst::ElementFactory::find("level").is_none() {
+                return None;
+            }
+            let src_frag = build_audio_src_fragment(audio_device.as_deref())?;
+            let desc = format!(
+                "{src_frag} ! audio/x-raw ! audioconvert ! level name=lvl interval=80000000 post-messages=true ! fakesink sync=false"
+            );
+            let pipeline = gst::parse::launch(&desc)
+                .ok()?
+                .downcast::<gst::Pipeline>()
+                .ok()?;
+            if pipeline.set_state(gst::State::Playing).is_err() {
+                return None;
+            }
+
+            let level_centi_db = Arc::new(AtomicI32::new(-6000));
+            let level_bg = Arc::clone(&level_centi_db);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+
+            let join = thread::Builder::new()
+                .name("lecam-mic-meter".to_owned())
+                .spawn(move || {
+                    if let Some(bus) = pipeline.bus() {
+                        while !stop_bg.load(Ordering::Relaxed) {
+                            if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(80))
+                                && let Some(db) = extract_level_rms_db(&msg)
+                            {
+                                level_bg.store((db * 100.0) as i32, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    let _ = pipeline.set_state(gst::State::Null);
+                })
+                .ok()?;
+
+            Some(Self {
+                level_centi_db,
+                stop,
+                join: Some(join),
+            })
+        }
+        #[cfg(not(feature = "gstreamer"))]
+        {
+            let _ = audio_device;
+            None
+        }
+    }
+
+    pub fn level_db(&self) -> f32 {
+        (self.level_centi_db.load(Ordering::Relaxed) as f32 / 100.0).clamp(-60.0, 0.0)
+    }
+}
+
+impl Drop for MicLevelMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+#[cfg(feature = "gstreamer")]
+fn build_audio_src_fragment(audio_device: Option<&str>) -> Option<String> {
+    use gstreamer as gst;
+
+    let resolved_target = audio_device
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            // Pick the active default Audio/Source node so PipeWire never stalls waiting on an
+            // offline Bluetooth headset configured in historical WirePlumber settings.
+            let sources = enumerate_audio_sources();
+            sources
+                .iter()
+                .find(|s| s.is_default)
+                .or_else(|| sources.first())
+                .map(|s| s.id.clone())
+        });
+
+    // Prefer `pulsesrc` (ranked `primary + 10` in GStreamer because it inherits `GstAudioBaseSrc`
+    // with a sample-accurate ringbuffer over `pipewire-pulse`), falling back to `pipewiresrc`.
+    if gst::ElementFactory::find("pulsesrc").is_some() {
+        if let Some(ref dev) = resolved_target {
+            let sanitized: String = dev
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+                .collect();
+            if !sanitized.is_empty() && !sanitized.chars().all(|c| c.is_ascii_digit()) {
+                return Some(format!("pulsesrc device=\"{sanitized}\""));
+            }
+        } else {
+            return Some("pulsesrc".to_owned());
+        }
+    }
+    if gst::ElementFactory::find("pipewiresrc").is_some() {
+        let stream_props = "stream-properties=\"props,media.type=Audio,media.category=Capture\"";
+        if let Some(dev) = resolved_target {
+            let sanitized: String = dev
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+                .collect();
+            if !sanitized.is_empty() {
+                return Some(format!(
+                    "pipewiresrc target-object=\"{sanitized}\" {stream_props}"
+                ));
+            }
+        }
+        return Some(format!("pipewiresrc {stream_props}"));
+    }
+    if gst::ElementFactory::find("autoaudiosrc").is_some() {
+        return Some("autoaudiosrc".to_owned());
+    }
+    None
+}
+
+#[cfg(feature = "gstreamer")]
+fn extract_level_rms_db(msg: &gstreamer::Message) -> Option<f32> {
+    use gstreamer::MessageView;
+    let MessageView::Element(elem) = msg.view() else {
+        return None;
+    };
+    let s = elem.structure()?;
+    if s.name() != "level" {
+        return None;
+    }
+    let arr = s.get::<gstreamer::glib::ValueArray>("rms").ok()?;
+    let mut peak_db = -60.0f32;
+    for val in arr.iter() {
+        if let Ok(db) = val.get::<f64>()
+            && db.is_finite()
+        {
+            peak_db = peak_db.max((db as f32).clamp(-60.0, 0.0));
+        }
+    }
+    Some(peak_db)
+}
+
+enum RecorderControlMsg {
+    Frame(VideoRecordFrame),
+    SetPaused(bool),
+    Stop,
+}
+
+pub struct GstRecorder {
+    path: PathBuf,
+    encoder_name: String,
+    started_at: Instant,
+    paused_accum_ms: u64,
+    pause_started: Option<Instant>,
+    paused: Arc<AtomicBool>,
+    frames_written: Arc<AtomicU64>,
+    frames_dropped: Arc<AtomicU64>,
+    mic_level_centi_db: Arc<AtomicI32>,
+    tx: Option<Sender<RecorderControlMsg>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl GstRecorder {
+    #[cfg(feature = "gstreamer")]
+    pub fn start(
+        spec: &RecordSpec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        output_dir: &Path,
+    ) -> Result<Self> {
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+
+        gst::init().context("failed initializing GStreamer")?;
+        let width = width & !1;
+        let height = height & !1;
+        let fps = fps.clamp(1, 240);
+        if width < 16 || height < 16 {
+            bail!("recording dimensions {width}x{height} too small");
+        }
+
+        fs::create_dir_all(output_dir)
+            .with_context(|| format!("failed creating video dir {}", output_dir.display()))?;
+
+        let probed_video = probe_video_encoder(spec.container, spec.codec, spec.bitrate_kbps)?;
+        let probed_audio = if spec.include_audio {
+            Some(probe_audio_encoder(spec.container)?)
+        } else {
+            None
+        };
+
+        let prefix = if spec.filename_prefix.trim().is_empty() {
+            "lecam"
+        } else {
+            spec.filename_prefix.trim()
+        };
+        let path = output_dir.join(format!(
+            "{prefix}_{}.{}",
+            local_timestamp_slug(),
+            spec.container.extension()
+        ));
+
+        let mux_frag = match spec.container {
+            ContainerFormat::Mkv => "matroskamux name=mux writing-app=LeCam",
+            ContainerFormat::Mp4 => "mp4mux name=mux fragment-duration=1000",
+            ContainerFormat::Webm => "webmmux name=mux",
+        };
+
+        let parse_tag = match probed_video.factory_name {
+            s if s.contains("264") => " ! h264parse",
+            s if s.contains("265") => " ! h265parse",
+            _ => "",
+        };
+
+        let (audio_branch, encoder_summary) = if let Some(aud) = &probed_audio {
+            let audio_src = build_audio_src_fragment(spec.audio_device.as_deref())
+                .context("No PipeWire or PulseAudio microphone source plugin found")?;
+            let rate_stage = if gst::ElementFactory::find("audiorate").is_some() {
+                " ! audiorate"
+            } else {
+                ""
+            };
+            let branch = format!(
+                " {audio_src} ! audio/x-raw ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! audioconvert ! audioresample{rate_stage} ! audio/x-raw,rate=48000,channels=2 ! level name=reclvl interval=80000000 post-messages=true ! {} ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! mux.",
+                aud.pipeline_fragment
+            );
+            (
+                branch,
+                format!("{} + {}", probed_video.factory_name, aud.label),
+            )
+        } else {
+            (String::new(), probed_video.factory_name.to_owned())
+        };
+
+        let escaped_path = path
+            .to_str()
+            .context("non-UTF8 recording output path")?
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+
+        // Both appsrc (`do-timestamp=true`) and pipewiresrc (`do-timestamp=true`) stamp buffers
+        // from the same live GstPipeline running_time clock so audio and video stay locked in sync.
+        let pipeline_str = format!(
+            "appsrc name=vidsrc is-live=true format=time do-timestamp=true ! videoconvert ! {} {parse_tag} ! queue ! {mux_frag} ! filesink location=\"{escaped_path}\"{audio_branch}",
+            probed_video.pipeline_fragment
+        );
+
+        let pipeline = gst::parse::launch(&pipeline_str)
+            .with_context(|| format!("failed building GStreamer pipeline: {pipeline_str}"))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow::anyhow!("parsed GStreamer graph was not a Pipeline"))?;
+
+        let appsrc = pipeline
+            .by_name("vidsrc")
+            .context("missing appsrc 'vidsrc'")?
+            .dynamic_cast::<gstreamer_app::AppSrc>()
+            .map_err(|_| anyhow::anyhow!("vidsrc is not an AppSrc"))?;
+
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "NV12")
+            .field("width", width as i32)
+            .field("height", height as i32)
+            .field("framerate", gst::Fraction::new(fps as i32, 1))
+            .build();
+        appsrc.set_caps(Some(&caps));
+        appsrc.set_format(gst::Format::Time);
+        appsrc.set_is_live(true);
+        appsrc.set_do_timestamp(true);
+        appsrc.set_max_bytes(u64::from(width) * u64::from(height) * 12);
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .context("failed setting GStreamer recorder to Playing")?;
+
+        let (tx, rx) = bounded::<RecorderControlMsg>(28);
+        let paused = Arc::new(AtomicBool::new(false));
+        let frames_written = Arc::new(AtomicU64::new(0));
+        let frames_dropped = Arc::new(AtomicU64::new(0));
+        let mic_level_centi_db = Arc::new(AtomicI32::new(-6000));
+
+        let fw_bg = Arc::clone(&frames_written);
+        let mic_bg = Arc::clone(&mic_level_centi_db);
+        let frame_dur_ns = 1_000_000_000u64 / u64::from(fps);
+
+        let worker = thread::Builder::new()
+            .name("lecam-gst-recorder".to_owned())
+            .spawn(move || {
+                let bus = pipeline.bus();
+
+                while let Ok(msg) = rx.recv() {
+                    if let Some(bus) = &bus {
+                        while let Some(gmsg) = bus.pop() {
+                            if let Some(db) = extract_level_rms_db(&gmsg) {
+                                mic_bg.store((db * 100.0) as i32, Ordering::Relaxed);
+                            }
+                        }
+                    }
+
+                    match msg {
+                        RecorderControlMsg::SetPaused(p) => {
+                            let target = if p {
+                                gst::State::Paused
+                            } else {
+                                gst::State::Playing
+                            };
+                            let _ = pipeline.set_state(target);
+                        }
+                        RecorderControlMsg::Stop => break,
+                        RecorderControlMsg::Frame(frame) => {
+                            if frame.width != width || frame.height != height {
+                                continue;
+                            }
+                            let _ = frame.capture_ts;
+                            let mut gst_buf = gst::Buffer::from_mut_slice(frame.nv12);
+                            if let Some(buf_mut) = gst_buf.get_mut() {
+                                buf_mut.set_duration(gst::ClockTime::from_nseconds(frame_dur_ns));
+                            }
+                            if appsrc.push_buffer(gst_buf).is_ok() {
+                                fw_bg.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+
+                // Ensure pipeline is Playing so EOS propagates through both appsrc and pipewiresrc
+                let _ = pipeline.set_state(gst::State::Playing);
+                let _ = appsrc.end_of_stream();
+                let _ = pipeline.send_event(gst::event::Eos::new());
+                if let Some(bus) = &bus {
+                    let _ = bus.timed_pop_filtered(
+                        gst::ClockTime::from_seconds(3),
+                        &[gst::MessageType::Eos, gst::MessageType::Error],
+                    );
+                }
+                let _ = pipeline.set_state(gst::State::Null);
+            })?;
+
+        Ok(Self {
+            path,
+            encoder_name: encoder_summary,
+            started_at: Instant::now(),
+            paused_accum_ms: 0,
+            pause_started: None,
+            paused,
+            frames_written,
+            frames_dropped,
+            mic_level_centi_db,
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    #[cfg(not(feature = "gstreamer"))]
+    pub fn start(
+        _spec: &RecordSpec,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+        _output_dir: &Path,
+    ) -> Result<Self> {
+        let _ = (
+            fs::create_dir_all,
+            local_timestamp_slug,
+            bounded::<RecorderControlMsg>,
+        );
+        bail!("GStreamer recording support was disabled at compile time")
+    }
+
+    pub fn submit_frame(&self, frame: VideoRecordFrame) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(tx) = &self.tx
+            && tx.try_send(RecorderControlMsg::Frame(frame)).is_err()
+        {
+            self.frames_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_paused(&mut self, pause: bool) {
+        let was_paused = self.paused.swap(pause, Ordering::Relaxed);
+        if pause && !was_paused {
+            self.pause_started = Some(Instant::now());
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(RecorderControlMsg::SetPaused(true));
+            }
+        } else if !pause && was_paused {
+            if let Some(t) = self.pause_started.take() {
+                self.paused_accum_ms += t.elapsed().as_millis() as u64;
+            }
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(RecorderControlMsg::SetPaused(false));
+            }
+        }
+    }
+
+    fn current_paused_ms(&self) -> u64 {
+        self.paused_accum_ms
+            + self
+                .pause_started
+                .map_or(0, |t| t.elapsed().as_millis() as u64)
+    }
+
+    pub fn mic_level_db(&self) -> f32 {
+        (self.mic_level_centi_db.load(Ordering::Relaxed) as f32 / 100.0).clamp(-60.0, 0.0)
+    }
+
+    pub fn state(&self) -> RecordingState {
+        let total_ms = self.started_at.elapsed().as_millis() as u64;
+        RecordingState::Active {
+            path: self.path.clone(),
+            elapsed_ms: total_ms.saturating_sub(self.current_paused_ms()),
+            frames_written: self.frames_written.load(Ordering::Relaxed),
+            frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
+            encoder_name: self.encoder_name.clone(),
+            paused: self.paused.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn stop(mut self) -> PathBuf {
+        self.finish_inner();
+        self.path.clone()
+    }
+
+    fn finish_inner(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(RecorderControlMsg::Stop);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for GstRecorder {
+    fn drop(&mut self) {
+        self.finish_inner();
+    }
+}

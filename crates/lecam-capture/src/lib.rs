@@ -1,0 +1,185 @@
+//! Camera capture backends and hotplug monitoring for LeCam.
+
+pub mod synthetic;
+pub mod v4l2;
+pub mod v4l2_sys;
+
+use std::thread::JoinHandle;
+
+use anyhow::Result;
+use crossbeam_channel::Receiver;
+use lecam_core::{ControlDesc, ControlFlags, DeviceId, DeviceInfo, FormatCaps, Frame, FrameFormat};
+
+pub use synthetic::{SYNTHETIC_DEVICE_ID, SyntheticBackend, SyntheticDevice};
+pub use v4l2::{V4l2Backend, V4l2Device};
+
+#[derive(Clone, Debug)]
+pub enum HotplugEvent {
+    Changed,
+}
+
+#[derive(Clone, Debug)]
+pub enum CaptureEvent {
+    Frame(Frame),
+    ControlChanged {
+        id: u32,
+        value: i64,
+        flags: ControlFlags,
+    },
+    Error(String),
+}
+
+pub type FrameSink = Box<dyn Fn(CaptureEvent) + Send + 'static>;
+
+pub struct StreamHandle {
+    format: FrameFormat,
+    stop_fn: Option<Box<dyn FnOnce() + Send + 'static>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl StreamHandle {
+    pub fn new(
+        format: FrameFormat,
+        stop_fn: impl FnOnce() + Send + 'static,
+        join: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            format,
+            stop_fn: Some(Box::new(stop_fn)),
+            join: Some(join),
+        }
+    }
+
+    pub fn negotiated_format(&self) -> FrameFormat {
+        self.format
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(stop_fn) = self.stop_fn.take() {
+            stop_fn();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub trait CaptureBackend: Send + Sync {
+    fn enumerate(&self) -> Result<Vec<DeviceInfo>>;
+    fn open(&self, id: &DeviceId) -> Result<Box<dyn CaptureDevice>>;
+    fn hotplug(&self) -> Option<Receiver<HotplugEvent>>;
+}
+
+pub trait CaptureDevice: Send {
+    fn info(&self) -> &DeviceInfo;
+    fn formats(&self) -> Result<Vec<FormatCaps>>;
+    fn controls(&mut self) -> Result<Vec<ControlDesc>>;
+    fn get_control(&self, id: u32) -> Result<i64>;
+    fn set_control(&self, id: u32, value: i64) -> Result<i64>;
+    fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle>;
+}
+
+/// Composite backend combining real V4L2 cameras with the optional synthetic test generator.
+pub struct CompositeCaptureBackend {
+    v4l2: V4l2Backend,
+    synthetic: SyntheticBackend,
+    include_synthetic: bool,
+}
+
+impl CompositeCaptureBackend {
+    pub fn new(include_synthetic: bool) -> Self {
+        Self {
+            v4l2: V4l2Backend::new(),
+            synthetic: SyntheticBackend,
+            include_synthetic,
+        }
+    }
+}
+
+impl CaptureBackend for CompositeCaptureBackend {
+    fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
+        let mut list = self.v4l2.enumerate()?;
+        if self.include_synthetic || list.is_empty() {
+            list.extend(self.synthetic.enumerate()?);
+        }
+        Ok(list)
+    }
+
+    fn open(&self, id: &DeviceId) -> Result<Box<dyn CaptureDevice>> {
+        if id.as_str() == SYNTHETIC_DEVICE_ID || id.as_str() == "synthetic://0" {
+            self.synthetic.open(id)
+        } else {
+            self.v4l2.open(id)
+        }
+    }
+
+    fn hotplug(&self) -> Option<Receiver<HotplugEvent>> {
+        self.v4l2.hotplug()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use lecam_core::PixelFormat;
+
+    use super::*;
+
+    #[test]
+    fn synthetic_backend_streams_frames_and_updates_controls() {
+        let backend = SyntheticBackend;
+        let devs = backend.enumerate().expect("enumerate");
+        assert_eq!(devs.len(), 1);
+
+        let mut dev = backend.open(&devs[0].id).expect("open");
+        let ctrls = dev.controls().expect("controls");
+        assert_eq!(ctrls.len(), 3);
+
+        // Switching auto_exposure to manual removes INACTIVE flag on exposure_time_absolute
+        assert_eq!(dev.set_control(2, 1).expect("set manual"), 1);
+        let updated = dev.controls().expect("controls after manual");
+        let exp = updated.iter().find(|c| c.id == 3).unwrap();
+        assert!(!exp.flags.contains(ControlFlags::INACTIVE));
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let fmt = FrameFormat::new(PixelFormat::Yuyv, 320, 240, 60);
+        let mut handle = dev
+            .start(
+                &fmt,
+                Box::new(move |ev| {
+                    if let CaptureEvent::Frame(f) = ev {
+                        assert_eq!(f.data.len(), 320 * 240 * 2);
+                        count_cb.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+            )
+            .expect("start stream");
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        handle.stop();
+        assert!(count.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn v4l2_backend_enumerates_host_without_metadata_nodes() {
+        let backend = V4l2Backend::new();
+        let devices = backend.enumerate().expect("enumerate v4l2");
+        for dev in &devices {
+            assert!(
+                dev.capabilities.iter().any(|c| c == "VIDEO_CAPTURE"),
+                "every enumerated node must support VIDEO_CAPTURE: {dev:?}"
+            );
+        }
+    }
+}

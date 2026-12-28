@@ -1,0 +1,389 @@
+//! Configuration, per-device presets, and global profiles for LeCam.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result};
+use directories::{ProjectDirs, UserDirs};
+use lecam_core::{
+    DeviceId, EffectChainSpec, FrameFormat, RecordSpec, SnapshotSpec, VcamSpec,
+    slugify_control_name,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemePreference {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub last_device_id: Option<DeviceId>,
+    pub active_profile: Option<String>,
+    #[serde(default)]
+    pub theme: ThemePreference,
+    #[serde(default)]
+    pub compact_mode: bool,
+    #[serde(default = "default_true")]
+    pub show_hud: bool,
+    #[serde(default)]
+    pub snapshot: SnapshotSpec,
+    #[serde(default)]
+    pub record: RecordSpec,
+    #[serde(default)]
+    pub vcam: VcamSpec,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            last_device_id: None,
+            active_profile: None,
+            theme: ThemePreference::Dark,
+            compact_mode: false,
+            show_hud: true,
+            snapshot: SnapshotSpec::default(),
+            record: RecordSpec::default(),
+            vcam: VcamSpec::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DevicePreset {
+    pub id: String,
+    pub name: String,
+    pub format: Option<FrameFormat>,
+    #[serde(default)]
+    pub controls: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub effects: EffectChainSpec,
+    pub vcam: Option<VcamSpec>,
+    pub record: Option<RecordSpec>,
+}
+
+impl DevicePreset {
+    pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let mut id = slugify_control_name(&name);
+        if id.is_empty() {
+            id = "preset".to_owned();
+        }
+        Self {
+            id,
+            name,
+            format: None,
+            controls: BTreeMap::new(),
+            effects: EffectChainSpec::default(),
+            vcam: None,
+            record: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeviceConfig {
+    pub device_id: DeviceId,
+    pub device_name: String,
+    pub last_format: Option<FrameFormat>,
+    #[serde(default)]
+    pub last_controls: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub last_effects: EffectChainSpec,
+    pub active_preset: Option<String>,
+    #[serde(default)]
+    pub presets: BTreeMap<String, DevicePreset>,
+}
+
+impl DeviceConfig {
+    pub fn new(device_id: DeviceId, device_name: impl Into<String>) -> Self {
+        Self {
+            device_id,
+            device_name: device_name.into(),
+            last_format: None,
+            last_controls: BTreeMap::new(),
+            last_effects: EffectChainSpec::default(),
+            active_preset: None,
+            presets: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub auto_apply_on_connect: bool,
+    /// Maps `DeviceId` string -> `preset_id`.
+    #[serde(default)]
+    pub device_presets: BTreeMap<String, String>,
+}
+
+impl Profile {
+    pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let mut id = slugify_control_name(&name);
+        if id.is_empty() {
+            id = "profile".to_owned();
+        }
+        Self {
+            id,
+            name,
+            auto_apply_on_connect: false,
+            device_presets: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigStore {
+    root: PathBuf,
+}
+
+impl ConfigStore {
+    pub fn open() -> Result<Self> {
+        let root = if let Some(proj) = ProjectDirs::from("org", "lecam", "lecam") {
+            proj.config_dir().to_path_buf()
+        } else {
+            PathBuf::from(".lecam-config")
+        };
+        Self::at_dir(root)
+    }
+
+    pub fn at_dir(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        fs::create_dir_all(root.join("devices"))
+            .with_context(|| format!("failed to create {}/devices", root.display()))?;
+        fs::create_dir_all(root.join("profiles"))
+            .with_context(|| format!("failed to create {}/profiles", root.display()))?;
+        fs::create_dir_all(root.join("shaders"))
+            .with_context(|| format!("failed to create {}/shaders", root.display()))?;
+
+        let store = Self { root };
+        store.seed_default_profiles_if_empty()?;
+        Ok(store)
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn shaders_dir(&self) -> PathBuf {
+        self.root.join("shaders")
+    }
+
+    pub fn default_pictures_dir() -> PathBuf {
+        if let Some(user_dirs) = UserDirs::new() {
+            if let Some(pic) = user_dirs.picture_dir() {
+                return pic.join("LeCam");
+            }
+            return user_dirs.home_dir().join("Pictures").join("LeCam");
+        }
+        PathBuf::from("Pictures/LeCam")
+    }
+
+    pub fn default_videos_dir() -> PathBuf {
+        if let Some(user_dirs) = UserDirs::new() {
+            if let Some(vid) = user_dirs.video_dir() {
+                return vid.join("LeCam");
+            }
+            return user_dirs.home_dir().join("Videos").join("LeCam");
+        }
+        PathBuf::from("Videos/LeCam")
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.root.join("settings.toml")
+    }
+
+    pub fn load_settings(&self) -> Result<AppSettings> {
+        let path = self.settings_path();
+        if !path.exists() {
+            return Ok(AppSettings::default());
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        let path = self.settings_path();
+        let serialized = toml::to_string_pretty(settings).context("failed serializing settings")?;
+        atomic_write(&path, serialized.as_bytes())
+    }
+
+    pub fn device_path(&self, id: &DeviceId) -> PathBuf {
+        self.root
+            .join("devices")
+            .join(format!("{}.toml", id.sanitized_filename()))
+    }
+
+    pub fn load_device(&self, id: &DeviceId, fallback_name: &str) -> Result<DeviceConfig> {
+        let path = self.device_path(id);
+        if !path.exists() {
+            return Ok(DeviceConfig::new(id.clone(), fallback_name));
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))
+    }
+
+    pub fn save_device(&self, cfg: &DeviceConfig) -> Result<()> {
+        let path = self.device_path(&cfg.device_id);
+        let serialized = toml::to_string_pretty(cfg).context("failed serializing device config")?;
+        atomic_write(&path, serialized.as_bytes())
+    }
+
+    pub fn profile_path(&self, profile_id: &str) -> PathBuf {
+        let safe = DeviceId::new(profile_id).sanitized_filename();
+        self.root.join("profiles").join(format!("{safe}.toml"))
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<Profile>> {
+        let mut out = Vec::new();
+        let dir = self.root.join("profiles");
+        if !dir.exists() {
+            return Ok(out);
+        }
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+                continue;
+            }
+            match fs::read_to_string(&path)
+                .and_then(|s| toml::from_str::<Profile>(&s).map_err(std::io::Error::other))
+            {
+                Ok(p) => out.push(p),
+                Err(err) => {
+                    tracing::warn!("Skipping malformed profile {}: {err}", path.display());
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    pub fn save_profile(&self, profile: &Profile) -> Result<()> {
+        let path = self.profile_path(&profile.id);
+        let serialized = toml::to_string_pretty(profile).context("failed serializing profile")?;
+        atomic_write(&path, serialized.as_bytes())
+    }
+
+    pub fn delete_profile(&self, profile_id: &str) -> Result<()> {
+        let path = self.profile_path(profile_id);
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn export_preset_toml(preset: &DevicePreset) -> Result<String> {
+        toml::to_string_pretty(preset).context("failed exporting preset")
+    }
+
+    pub fn import_preset_toml(raw: &str) -> Result<DevicePreset> {
+        toml::from_str(raw).context("failed importing preset")
+    }
+
+    pub fn export_profile_toml(profile: &Profile) -> Result<String> {
+        toml::to_string_pretty(profile).context("failed exporting profile")
+    }
+
+    pub fn import_profile_toml(&self, raw: &str) -> Result<Profile> {
+        let profile: Profile = toml::from_str(raw).context("failed importing profile")?;
+        self.save_profile(&profile)?;
+        Ok(profile)
+    }
+
+    fn seed_default_profiles_if_empty(&self) -> Result<()> {
+        if !self.list_profiles()?.is_empty() {
+            return Ok(());
+        }
+        for name in ["Meeting", "Streaming", "Low Light"] {
+            let profile = Profile::new(name);
+            self.save_profile(&profile)?;
+        }
+        Ok(())
+    }
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, bytes).with_context(|| format!("failed writing {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("failed renaming to {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use lecam_core::{EffectMeta, EffectNodeSpec, PixelFormat};
+
+    use super::*;
+
+    fn temp_config_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("lecam-config-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn settings_and_presets_round_trip() {
+        let dir = temp_config_dir("roundtrip");
+        let store = ConfigStore::at_dir(&dir).expect("open store");
+
+        // Default profiles seeded
+        let profiles = store.list_profiles().expect("list profiles");
+        assert_eq!(profiles.len(), 3);
+
+        let dev_id = DeviceId::new("usb-0bda:58c2-12345");
+        let mut dev_cfg = store.load_device(&dev_id, "HP TrueVision").expect("load");
+        let mut preset = DevicePreset::new("Studio Warm");
+        preset.format = Some(FrameFormat::new(PixelFormat::Mjpeg, 1280, 720, 30));
+        preset.controls.insert("auto_exposure".to_owned(), 1);
+        preset
+            .controls
+            .insert("exposure_time_absolute".to_owned(), 200);
+        let meta = EffectMeta {
+            id: "color_grade".to_owned(),
+            name: "Colour Grade".to_owned(),
+            category: lecam_core::EffectCategory::Color,
+            params: vec![],
+            compile_error: None,
+        };
+        preset.effects.nodes.push(EffectNodeSpec::new(1, &meta));
+
+        let exported = ConfigStore::export_preset_toml(&preset).expect("export");
+        let imported = ConfigStore::import_preset_toml(&exported).expect("import");
+        assert_eq!(imported, preset);
+
+        dev_cfg.presets.insert(preset.id.clone(), preset.clone());
+        dev_cfg.active_preset = Some(preset.id.clone());
+        store.save_device(&dev_cfg).expect("save device");
+
+        let reloaded = store.load_device(&dev_id, "Fallback").expect("reload");
+        assert_eq!(reloaded, dev_cfg);
+
+        let mut settings = store.load_settings().expect("load settings");
+        settings.last_device_id = Some(dev_id);
+        settings.active_profile = Some("meeting".to_owned());
+        store.save_settings(&settings).expect("save settings");
+        assert_eq!(store.load_settings().expect("reload settings"), settings);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

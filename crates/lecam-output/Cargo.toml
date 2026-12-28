@@ -1,0 +1,27 @@
+[package]
+name = "lecam-output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["gstreamer", "pipewire", "clipboard"]
+clipboard = ["dep:arboard"]
+gstreamer = ["dep:gstreamer", "dep:gstreamer-app"]
+pipewire = ["dep:pipewire"]
+
+[dependencies]
+anyhow.workspace = true
+arboard = { workspace = true, optional = true }
+crossbeam-channel.workspace = true
+gstreamer = { workspace = true, optional = true }
+gstreamer-app = { workspace = true, optional = true }
+image.workspace = true
+lecam-core.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+pipewire = { workspace = true, optional = true }
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.lecam.LeCam</id>
+  <name>LeCam</name>
+  <summary>Native GPU-accelerated Linux webcam studio</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      LeCam is a fast, native webcam studio for Linux supporting both Wayland and X11 without webviews.
+      It combines deep V4L2 camera controls, per-device presets and profiles, real-time WGSL shader effects,
+      snapshots, hardware-accelerated GStreamer video recording with PipeWire microphone metering, and both
+      PipeWire and v4l2loopback virtual camera outputs.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.lecam.LeCam.desktop</launchable>
+  <provides>
+    <binary>lecam</binary>
+    <binary>lecam-cli</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+</component>

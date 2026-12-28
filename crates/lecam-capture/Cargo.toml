@@ -1,0 +1,21 @@
+[package]
+name = "lecam-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["udev"]
+udev = ["dep:udev"]
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+lecam-core.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+udev = { workspace = true, optional = true }
+
+[lints]
+workspace = true

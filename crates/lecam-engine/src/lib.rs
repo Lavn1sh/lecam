@@ -1,0 +1,1689 @@
+//! Headless multimedia & GPU engine for LeCam.
+
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use lecam_capture::{
+    CaptureBackend, CaptureDevice, CaptureEvent, CompositeCaptureBackend, StreamHandle,
+};
+use lecam_config::{AppSettings, ConfigStore, DeviceConfig, DevicePreset, Profile};
+use lecam_core::{
+    AudioSourceInfo, ControlDesc, ControlFlags, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta,
+    FormatCaps, Frame, FrameFormat, PipelineStats, RecordSpec, RecordingState, SW_CTRL_BRIGHTNESS,
+    SW_CTRL_PAN, SW_CTRL_TILT, SW_CTRL_WB_TEMP, SW_CTRL_ZOOM, SnapshotSpec, VcamSpec, VcamState,
+    choose_preferred_format, is_software_control_id, sort_preset_controls,
+};
+use lecam_gpu::{
+    GpuBlitter, GpuInit, GpuProcessor, MjpegDecoder, ProcessRequest, SharedGpuFrame,
+    SoftwareControls, UserShaderWatcher, bgra_to_nv12, bgra_to_yuyv, cpu_frame_to_bgra,
+    full_effects_catalog,
+};
+use lecam_output::{
+    GstRecorder, MicLevelMonitor, PipeWireVirtualCam, V4l2LoopbackSink, VideoRecordFrame,
+    check_v4l2loopback_module, discover_v4l2loopback_devices, enumerate_audio_sources,
+    save_snapshot_bgra,
+};
+use parking_lot::Mutex;
+
+#[derive(Clone)]
+pub enum PreviewFrame {
+    Gpu {
+        frame: SharedGpuFrame,
+        blitter: GpuBlitter,
+    },
+    CpuBgra {
+        width: u32,
+        height: u32,
+        bgra: Arc<Vec<u8>>,
+        seq: u64,
+    },
+}
+
+impl PreviewFrame {
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Gpu { frame, .. } => (frame.width, frame.height),
+            Self::CpuBgra { width, height, .. } => (*width, *height),
+        }
+    }
+}
+
+/// Latest-wins mailbox decoupling high-FPS preview rendering from the UI event bus.
+#[derive(Clone)]
+pub struct PreviewMailbox {
+    latest: Arc<Mutex<Option<PreviewFrame>>>,
+    version: Arc<AtomicU64>,
+    wake_tx: Sender<()>,
+    wake_rx: Receiver<()>,
+}
+
+impl PreviewMailbox {
+    pub fn new() -> Self {
+        let (wake_tx, wake_rx) = bounded(1);
+        Self {
+            latest: Arc::new(Mutex::new(None)),
+            version: Arc::new(AtomicU64::new(0)),
+            wake_tx,
+            wake_rx,
+        }
+    }
+
+    pub fn publish(&self, frame: PreviewFrame) {
+        *self.latest.lock() = Some(frame);
+        self.version.fetch_add(1, Ordering::Release);
+        let _ = self.wake_tx.try_send(());
+    }
+
+    pub fn take_latest(&self) -> Option<PreviewFrame> {
+        self.latest.lock().take()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub fn wake_receiver(&self) -> Receiver<()> {
+        self.wake_rx.clone()
+    }
+}
+
+impl Default for PreviewMailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub enum Command {
+    RefreshDevices,
+    OpenDevice(DeviceId),
+    CloseDevice,
+    SetFormat(FrameFormat),
+    MeasureActualFps { seconds: u32 },
+    SetControl { id: u32, value: i64 },
+    ResetControl { id: u32 },
+    ResetAllControls,
+    SavePreset { name: String },
+    ApplyPreset { preset_id: String },
+    DeletePreset { preset_id: String },
+    SaveProfile(Profile),
+    ActivateProfile(Option<String>),
+    DeleteProfile(String),
+    SetEffects(EffectChainSpec),
+    ReloadShaders,
+    TakeSnapshot(SnapshotSpec),
+    StartRecording(RecordSpec),
+    PauseRecording(bool),
+    StopRecording,
+    SetVirtualCam(VcamSpec),
+    RefreshLoopbackDevices,
+    SetAudioMonitorDevice(Option<String>),
+    GpuReset(GpuInit),
+    Shutdown,
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenedEvent {
+    pub device: DeviceInfo,
+    pub active_format: FrameFormat,
+    pub formats: Vec<FormatCaps>,
+    pub controls: Vec<ControlDesc>,
+    pub presets: Vec<DevicePreset>,
+    pub active_preset: Option<String>,
+    pub effects: EffectChainSpec,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    DevicesChanged(Vec<DeviceInfo>),
+    Opened(Box<OpenedEvent>),
+    Closed,
+    FormatChanged(FrameFormat),
+    MeasuredFpsResult {
+        measured_fps: f32,
+        duration_secs: f32,
+        frames: u64,
+    },
+    ControlChanged {
+        id: u32,
+        value: i64,
+        flags: ControlFlags,
+    },
+    PresetsChanged {
+        presets: Vec<DevicePreset>,
+        active_preset: Option<String>,
+    },
+    ProfilesChanged {
+        profiles: Vec<Profile>,
+        active_profile: Option<String>,
+    },
+    EffectsCatalogChanged(Vec<EffectMeta>),
+    EffectsChainChanged(EffectChainSpec),
+    SnapshotCountdown(u32),
+    SnapshotSaved(PathBuf),
+    RecordingStateChanged(RecordingState),
+    RecordingFinished(PathBuf),
+    VcamStateChanged(VcamState),
+    AudioSourcesChanged(Vec<AudioSourceInfo>),
+    Stats(PipelineStats),
+    InfoMessage(String),
+    Error(String),
+}
+
+pub struct EngineOptions {
+    pub include_synthetic_camera: bool,
+    pub config_store: Option<ConfigStore>,
+    pub initial_gpu: Option<GpuInit>,
+    pub auto_open_first_device: bool,
+    pub persist_settings: bool,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            include_synthetic_camera: false,
+            config_store: None,
+            initial_gpu: None,
+            auto_open_first_device: true,
+            persist_settings: true,
+        }
+    }
+}
+
+pub struct EngineHandle {
+    cmd_tx: Sender<Command>,
+    evt_rx: Receiver<Event>,
+    preview: PreviewMailbox,
+    join: Option<JoinHandle<()>>,
+}
+
+impl EngineHandle {
+    pub fn spawn(opts: EngineOptions) -> Result<Self> {
+        let store = match opts.config_store {
+            Some(s) => s,
+            None => ConfigStore::open()?,
+        };
+        let (cmd_tx, cmd_rx) = unbounded::<Command>();
+        let (evt_tx, evt_rx) = unbounded::<Event>();
+        let preview = PreviewMailbox::new();
+        let preview_worker = preview.clone();
+
+        let join = thread::Builder::new()
+            .name("lecam-engine".to_owned())
+            .spawn(move || {
+                let backend = Box::new(CompositeCaptureBackend::new(opts.include_synthetic_camera));
+                let mut worker = EngineWorker::new(
+                    backend,
+                    store,
+                    opts.initial_gpu,
+                    opts.auto_open_first_device,
+                    opts.persist_settings,
+                    cmd_rx,
+                    evt_tx,
+                    preview_worker,
+                );
+                worker.run();
+            })?;
+
+        Ok(Self {
+            cmd_tx,
+            evt_rx,
+            preview,
+            join: Some(join),
+        })
+    }
+
+    pub fn send(&self, cmd: Command) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn command_sender(&self) -> Sender<Command> {
+        self.cmd_tx.clone()
+    }
+
+    pub fn events(&self) -> &Receiver<Event> {
+        &self.evt_rx
+    }
+
+    pub fn preview_mailbox(&self) -> &PreviewMailbox {
+        &self.preview
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(Command::Shutdown);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for EngineHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct ActiveSession {
+    device: Box<dyn CaptureDevice>,
+    stream: Option<StreamHandle>,
+    active_format: FrameFormat,
+    _formats: Vec<FormatCaps>,
+    controls: Vec<ControlDesc>,
+    sw_controls: SoftwareControls,
+    config: DeviceConfig,
+}
+
+struct WarmDevice {
+    id: DeviceId,
+    device: Box<dyn CaptureDevice>,
+    parked_at: Instant,
+}
+
+struct PendingSnapshots {
+    spec: SnapshotSpec,
+    remaining_burst: u32,
+    trigger_at: Instant,
+    last_announced_sec: u32,
+}
+
+struct FpsMeasurement {
+    started_at: Instant,
+    target_duration: Duration,
+    frames: u64,
+}
+
+struct EngineWorker {
+    backend: Box<dyn CaptureBackend>,
+    store: ConfigStore,
+    persist_settings: bool,
+    settings: AppSettings,
+    profiles: Vec<Profile>,
+    shader_watcher: Option<UserShaderWatcher>,
+    last_shader_gen: u64,
+
+    gpu: Option<GpuProcessor>,
+    ui_blitter: Option<GpuBlitter>,
+    cpu_decoder: MjpegDecoder,
+    cpu_bgra_scratch: Vec<u8>,
+    nv12_scratch: Vec<u8>,
+    yuyv_scratch: Vec<u8>,
+
+    cmd_rx: Receiver<Command>,
+    cap_tx: Sender<CaptureEvent>,
+    cap_rx: Receiver<CaptureEvent>,
+    latest_frame: Arc<Mutex<Option<Frame>>>,
+    evt_tx: Sender<Event>,
+    preview: PreviewMailbox,
+
+    devices: Vec<DeviceInfo>,
+    session: Option<ActiveSession>,
+    warm_device: Option<WarmDevice>,
+
+    pending_snap: Option<PendingSnapshots>,
+    fps_measure: Option<FpsMeasurement>,
+    recorder: Option<GstRecorder>,
+    mic_monitor: Option<MicLevelMonitor>,
+    vcam_spec: VcamSpec,
+    loopback_sink: Option<V4l2LoopbackSink>,
+    pw_vcam: Option<PipeWireVirtualCam>,
+
+    // Per-second rolling stats
+    stats_window_start: Instant,
+    captured_in_window: u32,
+    output_in_window: u32,
+    total_dropped: u64,
+    ema_decode_ms: f32,
+    ema_gpu_ms: f32,
+    ema_readback_ms: f32,
+    ema_latency_ms: f32,
+}
+
+impl EngineWorker {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        backend: Box<dyn CaptureBackend>,
+        store: ConfigStore,
+        initial_gpu: Option<GpuInit>,
+        auto_open_first: bool,
+        persist_settings: bool,
+        cmd_rx: Receiver<Command>,
+        evt_tx: Sender<Event>,
+        preview: PreviewMailbox,
+    ) -> Self {
+        let settings = store.load_settings().unwrap_or_default();
+        let profiles = store.list_profiles().unwrap_or_default();
+        let shader_watcher = UserShaderWatcher::start(store.shaders_dir()).ok();
+        let (cap_tx, cap_rx) = bounded::<CaptureEvent>(64);
+
+        let mut gpu = initial_gpu.and_then(|init| GpuProcessor::new(init).ok());
+        let ui_blitter = gpu
+            .as_ref()
+            .filter(|g| g.is_shared_zero_copy())
+            .map(GpuProcessor::create_ui_blitter);
+
+        if let (Some(g), Some(w)) = (gpu.as_mut(), shader_watcher.as_ref()) {
+            let (shader_gen, list) = w.snapshot();
+            g.sync_user_shaders(shader_gen, &list);
+        }
+
+        let mic_monitor = MicLevelMonitor::start(settings.record.audio_device.clone());
+        let vcam_spec = settings.vcam.clone();
+
+        let mut worker = Self {
+            backend,
+            store,
+            persist_settings,
+            settings,
+            profiles,
+            shader_watcher,
+            last_shader_gen: 0,
+            gpu,
+            ui_blitter,
+            cpu_decoder: MjpegDecoder::new(),
+            cpu_bgra_scratch: Vec::new(),
+            nv12_scratch: Vec::new(),
+            yuyv_scratch: Vec::new(),
+            cmd_rx,
+            cap_tx,
+            cap_rx,
+            latest_frame: Arc::new(Mutex::new(None)),
+            evt_tx,
+            preview,
+            devices: Vec::new(),
+            session: None,
+            warm_device: None,
+            pending_snap: None,
+            fps_measure: None,
+            recorder: None,
+            mic_monitor,
+            vcam_spec,
+            loopback_sink: None,
+            pw_vcam: None,
+            stats_window_start: Instant::now(),
+            captured_in_window: 0,
+            output_in_window: 0,
+            total_dropped: 0,
+            ema_decode_ms: 0.0,
+            ema_gpu_ms: 0.0,
+            ema_readback_ms: 0.0,
+            ema_latency_ms: 0.0,
+        };
+
+        worker.emit_effects_catalog();
+        worker.emit(Event::ProfilesChanged {
+            profiles: worker.profiles.clone(),
+            active_profile: worker.settings.active_profile.clone(),
+        });
+        worker.emit(Event::AudioSourcesChanged(enumerate_audio_sources()));
+        worker.emit_vcam_state(None);
+        worker.refresh_devices();
+
+        if auto_open_first && !worker.devices.is_empty() {
+            let preferred_id = worker
+                .settings
+                .last_device_id
+                .clone()
+                .filter(|id| worker.devices.iter().any(|d| &d.id == id))
+                .unwrap_or_else(|| {
+                    worker
+                        .devices
+                        .iter()
+                        .find(|d| !d.is_loopback)
+                        .unwrap_or(&worker.devices[0])
+                        .id
+                        .clone()
+                });
+            worker.open_device(preferred_id);
+        }
+
+        worker
+    }
+
+    fn run(&mut self) {
+        let hotplug_rx = self
+            .backend
+            .hotplug()
+            .unwrap_or_else(crossbeam_channel::never);
+        let ticker = crossbeam_channel::tick(Duration::from_millis(200));
+
+        loop {
+            crossbeam_channel::select! {
+                recv(self.cmd_rx) -> msg => {
+                    match msg {
+                        Ok(Command::Shutdown) | Err(_) => break,
+                        Ok(cmd) => self.handle_command(cmd),
+                    }
+                }
+                recv(self.cap_rx) -> msg => {
+                    if let Ok(ev) = msg {
+                        self.handle_capture_event(ev);
+                    }
+                }
+                recv(hotplug_rx) -> _ => {
+                    self.refresh_devices();
+                }
+                recv(ticker) -> _ => {
+                    self.on_periodic_tick();
+                }
+            }
+        }
+
+        if let Some(mut sess) = self.session.take()
+            && let Some(mut st) = sess.stream.take()
+        {
+            st.stop();
+        }
+        if let Some(rec) = self.recorder.take() {
+            let path = rec.stop();
+            self.emit(Event::RecordingFinished(path));
+        }
+        self.loopback_sink = None;
+        self.pw_vcam = None;
+    }
+
+    fn emit(&self, ev: Event) {
+        let _ = self.evt_tx.send(ev);
+    }
+
+    fn emit_effects_catalog(&mut self) {
+        let user_list = if let Some(w) = &self.shader_watcher {
+            let (shader_gen, list) = w.snapshot();
+            self.last_shader_gen = shader_gen;
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.sync_user_shaders(shader_gen, &list);
+            }
+            list
+        } else {
+            Vec::new()
+        };
+        self.emit(Event::EffectsCatalogChanged(full_effects_catalog(
+            &user_list,
+        )));
+    }
+
+    fn refresh_devices(&mut self) {
+        match self.backend.enumerate() {
+            Ok(list) => {
+                self.devices = list.clone();
+                self.emit(Event::DevicesChanged(list));
+            }
+            Err(err) => self.emit(Event::Error(format!("Failed enumerating cameras: {err}"))),
+        }
+    }
+
+    fn handle_command(&mut self, cmd: Command) {
+        match cmd {
+            Command::RefreshDevices => self.refresh_devices(),
+            Command::OpenDevice(id) => self.open_device(id),
+            Command::CloseDevice => self.close_current_device(false),
+            Command::SetFormat(fmt) => self.set_format(fmt),
+            Command::MeasureActualFps { seconds } => {
+                self.fps_measure = Some(FpsMeasurement {
+                    started_at: Instant::now(),
+                    target_duration: Duration::from_secs(u64::from(seconds.clamp(1, 30))),
+                    frames: 0,
+                });
+                self.emit(Event::InfoMessage(format!(
+                    "Measuring actual capture FPS over {}s…",
+                    seconds.clamp(1, 30)
+                )));
+            }
+            Command::SetControl { id, value } => self.set_control(id, value, true),
+            Command::ResetControl { id } => {
+                let default = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.controls.iter().find(|c| c.id == id))
+                    .map(|c| c.default);
+                if let Some(def) = default {
+                    self.set_control(id, def, true);
+                }
+            }
+            Command::ResetAllControls => self.reset_all_controls(),
+            Command::SavePreset { name } => self.save_current_as_preset(name),
+            Command::ApplyPreset { preset_id } => self.apply_preset(&preset_id),
+            Command::DeletePreset { preset_id } => self.delete_preset(&preset_id),
+            Command::SaveProfile(profile) => {
+                if let Err(err) = self.store.save_profile(&profile) {
+                    self.emit(Event::Error(format!("Failed saving profile: {err}")));
+                } else {
+                    self.profiles = self.store.list_profiles().unwrap_or_default();
+                    self.emit(Event::ProfilesChanged {
+                        profiles: self.profiles.clone(),
+                        active_profile: self.settings.active_profile.clone(),
+                    });
+                }
+            }
+            Command::ActivateProfile(profile_id) => {
+                self.settings.active_profile = profile_id.clone();
+                let _ = self.store.save_settings(&self.settings);
+                self.emit(Event::ProfilesChanged {
+                    profiles: self.profiles.clone(),
+                    active_profile: profile_id.clone(),
+                });
+                if let (Some(pid), Some(sess)) = (profile_id, self.session.as_ref()) {
+                    let dev_key = sess.device.info().id.as_str().to_owned();
+                    if let Some(preset_id) = self
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .and_then(|p| p.device_presets.get(&dev_key))
+                        .cloned()
+                    {
+                        self.apply_preset(&preset_id);
+                    }
+                }
+            }
+            Command::DeleteProfile(profile_id) => {
+                let _ = self.store.delete_profile(&profile_id);
+                if self.settings.active_profile.as_deref() == Some(profile_id.as_str()) {
+                    self.settings.active_profile = None;
+                    let _ = self.store.save_settings(&self.settings);
+                }
+                self.profiles = self.store.list_profiles().unwrap_or_default();
+                self.emit(Event::ProfilesChanged {
+                    profiles: self.profiles.clone(),
+                    active_profile: self.settings.active_profile.clone(),
+                });
+            }
+            Command::SetEffects(chain) => {
+                if let Some(sess) = self.session.as_mut() {
+                    sess.config.last_effects = chain.clone();
+                    let _ = self.store.save_device(&sess.config);
+                    self.emit(Event::EffectsChainChanged(chain));
+                }
+            }
+            Command::ReloadShaders => {
+                if let Some(w) = &self.shader_watcher {
+                    w.reload_now();
+                }
+                self.emit_effects_catalog();
+            }
+            Command::TakeSnapshot(spec) => {
+                self.settings.snapshot = spec.clone();
+                self.save_settings_if_enabled();
+                let delay = spec.delay_secs;
+                let burst = spec.burst_count.clamp(1, 20);
+                if delay > 0 {
+                    self.emit(Event::SnapshotCountdown(delay));
+                }
+                self.pending_snap = Some(PendingSnapshots {
+                    spec,
+                    remaining_burst: burst,
+                    trigger_at: Instant::now() + Duration::from_secs(u64::from(delay)),
+                    last_announced_sec: delay,
+                });
+            }
+            Command::StartRecording(spec) => self.start_recording(spec),
+            Command::PauseRecording(paused) => {
+                let st = self.recorder.as_mut().map(|rec| {
+                    rec.set_paused(paused);
+                    rec.state()
+                });
+                if let Some(st) = st {
+                    self.emit(Event::RecordingStateChanged(st));
+                }
+            }
+            Command::StopRecording => {
+                if let Some(rec) = self.recorder.take() {
+                    let path = rec.stop();
+                    self.mic_monitor =
+                        MicLevelMonitor::start(self.settings.record.audio_device.clone());
+                    self.emit(Event::RecordingStateChanged(RecordingState::Idle));
+                    self.emit(Event::RecordingFinished(path));
+                }
+            }
+            Command::SetVirtualCam(spec) => self.configure_virtual_cam(spec),
+            Command::RefreshLoopbackDevices => self.emit_vcam_state(None),
+            Command::SetAudioMonitorDevice(dev) => {
+                self.settings.record.audio_device = dev.clone();
+                self.save_settings_if_enabled();
+                if self.recorder.is_none() {
+                    self.mic_monitor = MicLevelMonitor::start(dev);
+                }
+            }
+            Command::GpuReset(init) => match GpuProcessor::new(init) {
+                Ok(mut proc) => {
+                    if let Some(w) = &self.shader_watcher {
+                        let (shader_gen, list) = w.snapshot();
+                        proc.sync_user_shaders(shader_gen, &list);
+                    }
+                    self.ui_blitter = if proc.is_shared_zero_copy() {
+                        Some(proc.create_ui_blitter())
+                    } else {
+                        None
+                    };
+                    self.gpu = Some(proc);
+                }
+                Err(err) => {
+                    self.gpu = None;
+                    self.ui_blitter = None;
+                    self.emit(Event::Error(format!(
+                        "GPU pipeline unavailable, falling back to CPU preview: {err}"
+                    )));
+                }
+            },
+            Command::Shutdown => {}
+        }
+    }
+
+    fn save_settings_if_enabled(&self) {
+        if self.persist_settings {
+            let _ = self.store.save_settings(&self.settings);
+        }
+    }
+
+    fn close_current_device(&mut self, keep_warm: bool) {
+        if !keep_warm {
+            self.warm_device = None;
+        }
+        if let Some(mut sess) = self.session.take() {
+            if let Some(mut st) = sess.stream.take() {
+                st.stop();
+            }
+            let _ = self.store.save_device(&sess.config);
+            if keep_warm {
+                self.warm_device = Some(WarmDevice {
+                    id: sess.device.info().id.clone(),
+                    device: sess.device,
+                    parked_at: Instant::now(),
+                });
+            }
+            self.emit(Event::Closed);
+        }
+    }
+
+    fn open_device(&mut self, id: DeviceId) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.device.info().id == id)
+        {
+            return;
+        }
+        self.close_current_device(true);
+
+        let device_res = if let Some(warm) = self.warm_device.take() {
+            if warm.id == id {
+                Ok(warm.device)
+            } else {
+                self.backend.open(&id)
+            }
+        } else {
+            self.backend.open(&id)
+        };
+
+        let mut device = match device_res {
+            Ok(d) => d,
+            Err(err) => {
+                self.emit(Event::Error(format!("Failed opening {id}: {err}")));
+                return;
+            }
+        };
+
+        let info = device.info().clone();
+        let formats = match device.formats() {
+            Ok(f) => f,
+            Err(err) => {
+                self.emit(Event::Error(format!(
+                    "Failed querying formats on {}: {err}",
+                    info.name
+                )));
+                return;
+            }
+        };
+        let mut controls = device.controls().unwrap_or_default();
+        let sw_fallbacks = ControlDesc::synthesize_software_fallbacks(&controls);
+        controls.extend(sw_fallbacks);
+
+        let mut cfg = self
+            .store
+            .load_device(&info.id, &info.name)
+            .unwrap_or_else(|_| DeviceConfig::new(info.id.clone(), info.name.clone()));
+
+        // Check if active profile specifies an auto-apply preset for this camera
+        let profile_preset = self
+            .settings
+            .active_profile
+            .as_ref()
+            .and_then(|pid| self.profiles.iter().find(|p| &p.id == pid))
+            .filter(|p| p.auto_apply_on_connect)
+            .and_then(|p| p.device_presets.get(info.id.as_str()))
+            .and_then(|preset_id| cfg.presets.get(preset_id))
+            .cloned();
+
+        if let Some(preset) = &profile_preset {
+            if let Some(f) = preset.format {
+                cfg.last_format = Some(f);
+            }
+            cfg.last_controls = preset.controls.clone();
+            cfg.last_effects = preset.effects.clone();
+            cfg.active_preset = Some(preset.id.clone());
+        }
+
+        let target_format = cfg
+            .last_format
+            .or_else(|| choose_preferred_format(&formats))
+            .unwrap_or_else(|| FrameFormat::new(lecam_core::PixelFormat::Mjpeg, 640, 480, 30));
+
+        let mut sw_controls = SoftwareControls::default();
+        // Apply remembered/preset controls in safe auto-before-manual dependency order
+        let ordered_entries: Vec<(String, i64)> = cfg
+            .last_controls
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (slug, val) in sort_preset_controls(&ordered_entries) {
+            if let Some(c) = controls.iter_mut().find(|c| c.slug == slug) {
+                if c.is_software {
+                    apply_sw_control(&mut sw_controls, c.id, val);
+                    c.value = val;
+                } else if let Ok(clamped) = device.set_control(c.id, val) {
+                    c.value = clamped;
+                    cfg.last_controls.insert(slug, clamped);
+                }
+            }
+        }
+
+        // Refresh hardware control flags after batch apply (in case auto modes changed INACTIVE flags)
+        if let Ok(fresh_hw) = device.controls() {
+            for hw in fresh_hw {
+                if let Some(existing) = controls.iter_mut().find(|c| c.id == hw.id) {
+                    existing.value = hw.value;
+                    existing.flags = hw.flags;
+                }
+            }
+        }
+
+        let stream = match self.start_device_stream(&mut *device, &target_format) {
+            Ok(s) => s,
+            Err(err) => {
+                self.emit(Event::Error(format!(
+                    "Failed starting video stream on {}: {err}",
+                    info.name
+                )));
+                return;
+            }
+        };
+        let active_format = stream.negotiated_format();
+        cfg.last_format = Some(active_format);
+        let _ = self.store.save_device(&cfg);
+
+        self.settings.last_device_id = Some(info.id.clone());
+        self.save_settings_if_enabled();
+
+        let presets: Vec<DevicePreset> = cfg.presets.values().cloned().collect();
+        let active_preset = cfg.active_preset.clone();
+        let effects = cfg.last_effects.clone();
+
+        self.emit(Event::Opened(Box::new(OpenedEvent {
+            device: info,
+            active_format,
+            formats: formats.clone(),
+            controls: controls.clone(),
+            presets,
+            active_preset,
+            effects,
+        })));
+
+        self.session = Some(ActiveSession {
+            device,
+            stream: Some(stream),
+            active_format,
+            _formats: formats,
+            controls,
+            sw_controls,
+            config: cfg,
+        });
+    }
+
+    fn start_device_stream(
+        &self,
+        device: &mut dyn CaptureDevice,
+        fmt: &FrameFormat,
+    ) -> Result<StreamHandle> {
+        let tx = self.cap_tx.clone();
+        let latest = Arc::clone(&self.latest_frame);
+        device.start(
+            fmt,
+            Box::new(move |ev| match ev {
+                CaptureEvent::Frame(frame) => {
+                    // Always store latest frame and wake processing channel without blocking capture
+                    *latest.lock() = Some(frame.clone());
+                    let _ = tx.try_send(CaptureEvent::Frame(frame));
+                }
+                other => {
+                    let _ = tx.try_send(other);
+                }
+            }),
+        )
+    }
+
+    fn set_format(&mut self, requested: FrameFormat) {
+        let Some(mut sess) = self.session.take() else {
+            return;
+        };
+        if let Some(mut old_stream) = sess.stream.take() {
+            old_stream.stop();
+        }
+        match self.start_device_stream(&mut *sess.device, &requested) {
+            Ok(new_stream) => {
+                let negotiated = new_stream.negotiated_format();
+                sess.active_format = negotiated;
+                sess.config.last_format = Some(negotiated);
+                sess.stream = Some(new_stream);
+                let _ = self.store.save_device(&sess.config);
+                self.emit(Event::FormatChanged(negotiated));
+            }
+            Err(err) => {
+                self.emit(Event::Error(format!(
+                    "Failed switching format to {requested}: {err}"
+                )));
+                // Attempt fallback to previous format
+                let prev = sess.active_format;
+                if let Ok(restored) = self.start_device_stream(&mut *sess.device, &prev) {
+                    sess.stream = Some(restored);
+                }
+            }
+        }
+        self.session = Some(sess);
+    }
+
+    fn set_control(&mut self, id: u32, value: i64, persist: bool) {
+        let mut events_to_emit = Vec::new();
+        if let Some(sess) = self.session.as_mut() {
+            if is_software_control_id(id) {
+                let clamped = apply_sw_control(&mut sess.sw_controls, id, value);
+                if let Some(desc) = sess.controls.iter_mut().find(|c| c.id == id) {
+                    desc.value = clamped;
+                    if persist {
+                        sess.config.last_controls.insert(desc.slug.clone(), clamped);
+                        let _ = self.store.save_device(&sess.config);
+                    }
+                    events_to_emit.push(Event::ControlChanged {
+                        id,
+                        value: clamped,
+                        flags: desc.flags,
+                    });
+                }
+            } else {
+                match sess.device.set_control(id, value) {
+                    Ok(clamped) => {
+                        let mut changed_auto = false;
+                        if let Some(desc) = sess.controls.iter_mut().find(|c| c.id == id) {
+                            desc.value = clamped;
+                            changed_auto = lecam_core::is_auto_mode_slug(&desc.slug);
+                            if persist {
+                                sess.config.last_controls.insert(desc.slug.clone(), clamped);
+                                let _ = self.store.save_device(&sess.config);
+                            }
+                            events_to_emit.push(Event::ControlChanged {
+                                id,
+                                value: clamped,
+                                flags: desc.flags,
+                            });
+                        }
+                        if changed_auto && let Ok(fresh) = sess.device.controls() {
+                            for hw in fresh {
+                                if let Some(existing) =
+                                    sess.controls.iter_mut().find(|c| c.id == hw.id)
+                                    && (existing.flags != hw.flags || existing.value != hw.value)
+                                {
+                                    existing.flags = hw.flags;
+                                    existing.value = hw.value;
+                                    events_to_emit.push(Event::ControlChanged {
+                                        id: hw.id,
+                                        value: hw.value,
+                                        flags: hw.flags,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        events_to_emit.push(Event::Error(format!(
+                            "Failed setting control 0x{id:08x}: {err}"
+                        )));
+                    }
+                }
+            }
+        }
+        for ev in events_to_emit {
+            self.emit(ev);
+        }
+    }
+
+    fn reset_all_controls(&mut self) {
+        let Some(sess) = self.session.as_ref() else {
+            return;
+        };
+        let defaults: Vec<(String, (u32, i64))> = sess
+            .controls
+            .iter()
+            .filter(|c| !matches!(c.kind, lecam_core::ControlKind::Button))
+            .map(|c| (c.slug.clone(), (c.id, c.default)))
+            .collect();
+        for (_, (id, def)) in sort_preset_controls(&defaults) {
+            self.set_control(id, def, false);
+        }
+        if let Some(sess) = self.session.as_mut() {
+            sess.config.last_controls.clear();
+            for c in &sess.controls {
+                sess.config.last_controls.insert(c.slug.clone(), c.value);
+            }
+            let _ = self.store.save_device(&sess.config);
+        }
+    }
+
+    fn save_current_as_preset(&mut self, name: String) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut preset = DevicePreset::new(trimmed);
+        let mut emit_payload = None;
+        if let Some(sess) = self.session.as_mut() {
+            preset.format = Some(sess.active_format);
+            let mut ctrls = BTreeMap::new();
+            for c in &sess.controls {
+                if !matches!(c.kind, lecam_core::ControlKind::Button) {
+                    ctrls.insert(c.slug.clone(), c.value);
+                }
+            }
+            preset.controls = ctrls;
+            preset.effects = sess.config.last_effects.clone();
+            preset.vcam = Some(self.vcam_spec.clone());
+            preset.record = Some(self.settings.record.clone());
+
+            sess.config
+                .presets
+                .insert(preset.id.clone(), preset.clone());
+            sess.config.active_preset = Some(preset.id.clone());
+            let _ = self.store.save_device(&sess.config);
+            emit_payload = Some((
+                sess.config.presets.values().cloned().collect(),
+                sess.config.active_preset.clone(),
+            ));
+        }
+        if let Some((presets, active_preset)) = emit_payload {
+            self.emit(Event::PresetsChanged {
+                presets,
+                active_preset,
+            });
+        }
+    }
+
+    fn apply_preset(&mut self, preset_id: &str) {
+        let Some(preset) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.config.presets.get(preset_id))
+            .cloned()
+        else {
+            return;
+        };
+
+        if let Some(fmt) = preset.format
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.active_format != fmt)
+        {
+            self.set_format(fmt);
+        }
+
+        let entries: Vec<(String, i64)> = preset
+            .controls
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (slug, val) in sort_preset_controls(&entries) {
+            let id = self
+                .session
+                .as_ref()
+                .and_then(|s| s.controls.iter().find(|c| c.slug == slug))
+                .map(|c| c.id);
+            if let Some(ctrl_id) = id {
+                self.set_control(ctrl_id, val, false);
+            }
+        }
+
+        let mut presets_payload = None;
+        if let Some(sess) = self.session.as_mut() {
+            sess.config.last_effects = preset.effects.clone();
+            sess.config.active_preset = Some(preset.id.clone());
+            sess.config.last_controls = preset.controls.clone();
+            let _ = self.store.save_device(&sess.config);
+            presets_payload = Some((
+                sess.config.presets.values().cloned().collect(),
+                sess.config.active_preset.clone(),
+            ));
+        }
+        self.emit(Event::EffectsChainChanged(preset.effects));
+        if let Some((presets, active_preset)) = presets_payload {
+            self.emit(Event::PresetsChanged {
+                presets,
+                active_preset,
+            });
+        }
+    }
+
+    fn delete_preset(&mut self, preset_id: &str) {
+        let mut payload = None;
+        if let Some(sess) = self.session.as_mut() {
+            sess.config.presets.remove(preset_id);
+            if sess.config.active_preset.as_deref() == Some(preset_id) {
+                sess.config.active_preset = None;
+            }
+            let _ = self.store.save_device(&sess.config);
+            payload = Some((
+                sess.config.presets.values().cloned().collect(),
+                sess.config.active_preset.clone(),
+            ));
+        }
+        if let Some((presets, active_preset)) = payload {
+            self.emit(Event::PresetsChanged {
+                presets,
+                active_preset,
+            });
+        }
+    }
+
+    fn start_recording(&mut self, spec: RecordSpec) {
+        if let Some(existing) = self.recorder.take() {
+            let path = existing.stop();
+            self.emit(Event::RecordingFinished(path));
+        }
+        let Some(sess) = self.session.as_ref() else {
+            self.emit(Event::Error(
+                "Cannot start recording without an active camera".to_owned(),
+            ));
+            return;
+        };
+        self.settings.record = spec.clone();
+        self.save_settings_if_enabled();
+
+        let out_dir = spec
+            .output_dir
+            .clone()
+            .unwrap_or_else(ConfigStore::default_videos_dir);
+        let width = sess.active_format.width;
+        let height = sess.active_format.height;
+        let fps = sess.active_format.interval.fps_rounded().max(1);
+
+        // Release standalone mic monitor during recording so the recorder has sole mic capture
+        // and drives the live dBFS meter directly from its own `level` element.
+        self.mic_monitor = None;
+
+        match GstRecorder::start(&spec, width, height, fps, &out_dir) {
+            Ok(rec) => {
+                self.emit(Event::RecordingStateChanged(rec.state()));
+                self.recorder = Some(rec);
+            }
+            Err(err) => {
+                self.mic_monitor = MicLevelMonitor::start(spec.audio_device.clone());
+                let msg = format!("Recorder failed to start: {err}");
+                self.emit(Event::RecordingStateChanged(RecordingState::Error(
+                    msg.clone(),
+                )));
+                self.emit(Event::Error(msg));
+            }
+        }
+    }
+
+    fn configure_virtual_cam(&mut self, spec: VcamSpec) {
+        self.vcam_spec = spec.clone();
+        self.settings.vcam = spec.clone();
+        self.save_settings_if_enabled();
+
+        let (cam_w, cam_h, cam_fps) = self.session.as_ref().map_or((1280, 720, 30), |s| {
+            (
+                s.active_format.width,
+                s.active_format.height,
+                s.active_format.interval.fps_rounded().max(1),
+            )
+        });
+        let out_w = spec.output_width.unwrap_or(cam_w);
+        let out_h = spec.output_height.unwrap_or(cam_h);
+        let out_fps = spec.output_fps.unwrap_or(cam_fps);
+
+        let mut last_err: Option<String> = None;
+
+        // 1. v4l2loopback sink
+        if spec.enable_v4l2loopback {
+            let loopbacks = discover_v4l2loopback_devices();
+            let chosen_path = spec
+                .loopback_device
+                .clone()
+                .filter(|p| loopbacks.iter().any(|d| &d.path == p))
+                .or_else(|| loopbacks.first().map(|d| d.path.clone()));
+            if let Some(path) = chosen_path {
+                let needs_reopen = self
+                    .loopback_sink
+                    .as_ref()
+                    .is_none_or(|s| s.device_path() != path);
+                if needs_reopen {
+                    match V4l2LoopbackSink::open(&path, out_w, out_h) {
+                        Ok(sink) => self.loopback_sink = Some(sink),
+                        Err(err) => {
+                            last_err = Some(err.to_string());
+                            self.loopback_sink = None;
+                        }
+                    }
+                }
+            } else {
+                self.loopback_sink = None;
+                let chk = check_v4l2loopback_module();
+                if !chk.installed {
+                    last_err = Some(format!(
+                        "v4l2loopback is not installed for kernel {}. Install `{}` or use PipeWire Camera above for OBS.",
+                        chk.kernel_release, chk.install_hint_cmd
+                    ));
+                } else {
+                    last_err = Some(
+                        "v4l2loopback is not loaded yet. Click 'Load module' below to create /dev/video10."
+                            .to_owned(),
+                    );
+                }
+            }
+        } else {
+            self.loopback_sink = None;
+        }
+
+        // 2. PipeWire virtual camera node
+        if spec.enable_pipewire {
+            let needs_restart = self
+                .pw_vcam
+                .as_ref()
+                .is_none_or(|pw| !pw.is_alive() || pw.dimensions() != (out_w & !1, out_h & !1));
+            if needs_restart {
+                self.pw_vcam = None;
+                match PipeWireVirtualCam::start(out_w, out_h, out_fps) {
+                    Ok(pw) => self.pw_vcam = Some(pw),
+                    Err(err) => {
+                        last_err = Some(err.to_string());
+                    }
+                }
+            }
+        } else {
+            self.pw_vcam = None;
+        }
+
+        self.emit_vcam_state(last_err);
+    }
+
+    fn emit_vcam_state(&self, last_error: Option<String>) {
+        let available_loopbacks = discover_v4l2loopback_devices()
+            .into_iter()
+            .map(|d| d.path)
+            .collect();
+        let chk = check_v4l2loopback_module();
+        self.emit(Event::VcamStateChanged(VcamState {
+            loopback_active: self
+                .loopback_sink
+                .as_ref()
+                .map(|s| s.device_path().to_owned()),
+            pipewire_active: self
+                .pw_vcam
+                .as_ref()
+                .is_some_and(PipeWireVirtualCam::is_alive),
+            available_loopbacks,
+            loopback_module_installed: chk.installed,
+            kernel_release: chk.kernel_release,
+            loopback_install_hint: chk.install_hint_cmd,
+            paused: self.vcam_spec.paused,
+            last_error,
+        }));
+    }
+
+    fn handle_capture_event(&mut self, ev: CaptureEvent) {
+        // Coalesce queued frames so processing never lags behind camera hardware
+        let mut current = ev;
+        while let Ok(newer) = self.cap_rx.try_recv() {
+            match newer {
+                CaptureEvent::Frame(f) => {
+                    if matches!(current, CaptureEvent::Frame(_)) {
+                        self.total_dropped += 1;
+                        self.captured_in_window += 1;
+                        current = CaptureEvent::Frame(f);
+                    } else {
+                        self.dispatch_non_frame_event(current);
+                        current = CaptureEvent::Frame(f);
+                    }
+                }
+                other => self.dispatch_non_frame_event(other),
+            }
+        }
+
+        match current {
+            CaptureEvent::Frame(frame) => self.process_captured_frame(frame),
+            other => self.dispatch_non_frame_event(other),
+        }
+    }
+
+    fn dispatch_non_frame_event(&mut self, ev: CaptureEvent) {
+        match ev {
+            CaptureEvent::ControlChanged { id, value, flags } => {
+                if let Some(sess) = self.session.as_mut()
+                    && let Some(c) = sess.controls.iter_mut().find(|c| c.id == id)
+                {
+                    c.value = value;
+                    c.flags = flags;
+                }
+                self.emit(Event::ControlChanged { id, value, flags });
+            }
+            CaptureEvent::Error(msg) => self.emit(Event::Error(msg)),
+            CaptureEvent::Frame(_) => {}
+        }
+    }
+
+    fn process_captured_frame(&mut self, frame: Frame) {
+        self.captured_in_window += 1;
+
+        if let Some(meas) = self.fps_measure.as_mut() {
+            meas.frames += 1;
+            let elapsed = meas.started_at.elapsed();
+            if elapsed >= meas.target_duration {
+                let secs = elapsed.as_secs_f32().max(0.001);
+                let fps = meas.frames as f32 / secs;
+                let frames = meas.frames;
+                self.fps_measure = None;
+                self.emit(Event::MeasuredFpsResult {
+                    measured_fps: fps,
+                    duration_secs: secs,
+                    frames,
+                });
+            }
+        }
+
+        let Some(sess) = self.session.as_ref() else {
+            return;
+        };
+        let effects = sess.config.last_effects.clone();
+        let sw_controls = sess.sw_controls;
+
+        let now = Instant::now();
+        let snap_due = self
+            .pending_snap
+            .as_ref()
+            .is_some_and(|p| now >= p.trigger_at && p.remaining_burst > 0);
+        let snap_wants_effects = self
+            .pending_snap
+            .as_ref()
+            .is_none_or(|p| p.spec.apply_effects);
+
+        let need_recorder = self.recorder.is_some();
+        let need_vcam = self.loopback_sink.is_some()
+            || self
+                .pw_vcam
+                .as_ref()
+                .is_some_and(PipeWireVirtualCam::is_alive);
+
+        let sink_size = if need_recorder {
+            Some((frame.format.width & !1, frame.format.height & !1))
+        } else if need_vcam {
+            let w = self.vcam_spec.output_width.unwrap_or(frame.format.width) & !1;
+            let h = self.vcam_spec.output_height.unwrap_or(frame.format.height) & !1;
+            Some((w.max(16), h.max(16)))
+        } else {
+            None
+        };
+
+        let need_cpu_preview = self.ui_blitter.is_none();
+        let readback_bgra = need_cpu_preview || (snap_due && snap_wants_effects);
+
+        // Process on GPU when available, otherwise use CPU fast-path
+        if let Some(gpu) = self.gpu.as_mut() {
+            match gpu.process(ProcessRequest {
+                frame: &frame,
+                effects: &effects,
+                sw_controls,
+                readback_bgra,
+                readback_sink_size: sink_size,
+            }) {
+                Ok(out) => {
+                    self.ema_decode_ms = ema(self.ema_decode_ms, out.decode_ms);
+                    self.ema_gpu_ms = ema(self.ema_gpu_ms, out.gpu_ms);
+                    self.ema_readback_ms = ema(self.ema_readback_ms, out.readback_ms);
+
+                    if let Some(blitter) = &self.ui_blitter {
+                        self.preview.publish(PreviewFrame::Gpu {
+                            frame: out.shared_preview,
+                            blitter: blitter.clone(),
+                        });
+                    } else if let Some((w, h, ref bgra)) = out.bgra_full {
+                        self.preview.publish(PreviewFrame::CpuBgra {
+                            width: w,
+                            height: h,
+                            bgra: Arc::new(bgra.clone()),
+                            seq: frame.seq,
+                        });
+                    }
+
+                    if snap_due {
+                        self.fulfill_snapshot(&frame, out.bgra_full.as_ref());
+                    }
+
+                    if let Some((sw, sh, ref sink_bgra)) = out.bgra_sink {
+                        self.fanout_cpu_sinks(sink_bgra, sw, sh, frame.ts);
+                    }
+                    self.output_in_window += 1;
+                    self.update_latency_ema(frame.ts);
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!("GPU frame processing error: {err}");
+                }
+            }
+        }
+
+        // CPU fast-path fallback (M1 / pre-window / headless without Vulkan)
+        let t0 = Instant::now();
+        let mut bgra = std::mem::take(&mut self.cpu_bgra_scratch);
+        if let Ok((w, h)) = cpu_frame_to_bgra(&mut self.cpu_decoder, &frame, &mut bgra) {
+            let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            self.ema_decode_ms = ema(self.ema_decode_ms, dec_ms);
+            self.ema_gpu_ms = 0.0;
+            self.ema_readback_ms = 0.0;
+
+            if snap_due {
+                let tuple = (w, h, bgra.clone());
+                self.fulfill_snapshot(&frame, Some(&tuple));
+            }
+            if need_recorder || need_vcam {
+                self.fanout_cpu_sinks(&bgra, w, h, frame.ts);
+            }
+            self.preview.publish(PreviewFrame::CpuBgra {
+                width: w,
+                height: h,
+                bgra: Arc::new(bgra.clone()),
+                seq: frame.seq,
+            });
+            self.output_in_window += 1;
+            self.update_latency_ema(frame.ts);
+        }
+        self.cpu_bgra_scratch = bgra;
+    }
+
+    fn fulfill_snapshot(
+        &mut self,
+        raw_frame: &Frame,
+        processed_bgra: Option<&(u32, u32, Vec<u8>)>,
+    ) {
+        let Some(mut pending) = self.pending_snap.take() else {
+            return;
+        };
+        let out_dir = pending
+            .spec
+            .output_dir
+            .clone()
+            .unwrap_or_else(ConfigStore::default_pictures_dir);
+
+        let save_res = if pending.spec.apply_effects
+            && let Some((w, h, bgra)) = processed_bgra
+        {
+            save_snapshot_bgra(
+                bgra,
+                *w,
+                *h,
+                pending.spec.format,
+                &out_dir,
+                pending.spec.copy_to_clipboard,
+            )
+        } else {
+            let mut raw_bgra = Vec::new();
+            match cpu_frame_to_bgra(&mut self.cpu_decoder, raw_frame, &mut raw_bgra) {
+                Ok((w, h)) => save_snapshot_bgra(
+                    &raw_bgra,
+                    w,
+                    h,
+                    pending.spec.format,
+                    &out_dir,
+                    pending.spec.copy_to_clipboard,
+                ),
+                Err(e) => Err(e),
+            }
+        };
+
+        match save_res {
+            Ok(path) => self.emit(Event::SnapshotSaved(path)),
+            Err(err) => self.emit(Event::Error(format!("Snapshot failed: {err}"))),
+        }
+
+        pending.remaining_burst = pending.remaining_burst.saturating_sub(1);
+        if pending.remaining_burst > 0 {
+            pending.trigger_at = Instant::now() + Duration::from_millis(180);
+            self.pending_snap = Some(pending);
+        }
+    }
+
+    fn fanout_cpu_sinks(&mut self, bgra: &[u8], width: u32, height: u32, ts: Duration) {
+        if let Some(rec) = &self.recorder {
+            bgra_to_nv12(bgra, width, height, &mut self.nv12_scratch);
+            rec.submit_frame(VideoRecordFrame {
+                nv12: self.nv12_scratch.clone(),
+                width: width & !1,
+                height: height & !1,
+                capture_ts: ts,
+            });
+        }
+
+        let has_loopback = self.loopback_sink.is_some();
+        let has_pw = self
+            .pw_vcam
+            .as_ref()
+            .is_some_and(PipeWireVirtualCam::is_alive);
+        if has_loopback || has_pw {
+            bgra_to_yuyv(bgra, width, height, &mut self.yuyv_scratch);
+            let paused = self.vcam_spec.paused;
+            if let Some(lb) = self.loopback_sink.as_mut()
+                && let Err(err) = lb.write_yuyv(&self.yuyv_scratch, width, height, paused)
+            {
+                tracing::warn!("v4l2loopback write error: {err}");
+            }
+            if let Some(pw) = &self.pw_vcam {
+                pw.push_frame(bgra, &self.yuyv_scratch, paused);
+            }
+        }
+    }
+
+    fn update_latency_ema(&mut self, capture_ts: Duration) {
+        let mut now_ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now_ts) } == 0
+            && now_ts.tv_sec >= 0
+        {
+            let now = Duration::new(now_ts.tv_sec as u64, now_ts.tv_nsec as u32);
+            if now >= capture_ts {
+                let lat_ms = (now - capture_ts).as_secs_f32() * 1000.0;
+                if lat_ms < 5_000.0 {
+                    self.ema_latency_ms = ema(self.ema_latency_ms, lat_ms);
+                }
+            }
+        }
+    }
+
+    fn on_periodic_tick(&mut self) {
+        // 1. Expire warm device cache after 2.5 seconds
+        if self
+            .warm_device
+            .as_ref()
+            .is_some_and(|w| w.parked_at.elapsed() >= Duration::from_millis(2500))
+        {
+            self.warm_device = None;
+        }
+
+        // 2. Check hot-reloaded user shaders
+        if let Some(w) = &self.shader_watcher {
+            let (shader_gen, _) = w.snapshot();
+            if shader_gen != self.last_shader_gen {
+                self.emit_effects_catalog();
+            }
+        }
+
+        // 3. Emit snapshot countdown ticks
+        let mut announce = None;
+        if let Some(p) = self.pending_snap.as_mut() {
+            let now = Instant::now();
+            if p.trigger_at > now {
+                let secs_left = (p.trigger_at - now).as_secs() as u32 + 1;
+                if secs_left != p.last_announced_sec {
+                    p.last_announced_sec = secs_left;
+                    announce = Some(secs_left);
+                }
+            }
+        }
+        if let Some(s) = announce {
+            self.emit(Event::SnapshotCountdown(s));
+        }
+
+        // 4. Keep writing paused placeholder to v4l2loopback even if camera is closed
+        if self.session.is_none()
+            && let Some(lb) = self.loopback_sink.as_mut()
+        {
+            let w = self.vcam_spec.output_width.unwrap_or(1280);
+            let h = self.vcam_spec.output_height.unwrap_or(720);
+            let _ = lb.write_yuyv(&[], w, h, true);
+        }
+
+        // 5. Emit recorder state & 1 Hz pipeline stats
+        if let Some(rec) = &self.recorder {
+            self.emit(Event::RecordingStateChanged(rec.state()));
+        }
+
+        let elapsed = self.stats_window_start.elapsed();
+        if elapsed >= Duration::from_millis(950) {
+            let secs = elapsed.as_secs_f32().max(0.001);
+            let capture_fps = self.captured_in_window as f32 / secs;
+            let output_fps = self.output_in_window as f32 / secs;
+            self.captured_in_window = 0;
+            self.output_in_window = 0;
+            self.stats_window_start = Instant::now();
+
+            let audio_level_db = self
+                .recorder
+                .as_ref()
+                .map(GstRecorder::mic_level_db)
+                .or_else(|| self.mic_monitor.as_ref().map(MicLevelMonitor::level_db))
+                .unwrap_or(-60.0);
+
+            self.emit(Event::Stats(PipelineStats {
+                capture_fps,
+                output_fps,
+                dropped_frames: self.total_dropped,
+                decode_ms: self.ema_decode_ms,
+                gpu_ms: self.ema_gpu_ms,
+                readback_ms: self.ema_readback_ms,
+                latency_ms: self.ema_latency_ms,
+                gpu_zero_copy: self.ui_blitter.is_some(),
+                audio_level_db,
+            }));
+        }
+    }
+}
+
+fn apply_sw_control(sw: &mut SoftwareControls, id: u32, val: i64) -> i64 {
+    match id {
+        SW_CTRL_ZOOM => {
+            sw.zoom_pct = val.clamp(100, 400);
+            sw.zoom_pct
+        }
+        SW_CTRL_PAN => {
+            sw.pan_pct = val.clamp(-100, 100);
+            sw.pan_pct
+        }
+        SW_CTRL_TILT => {
+            sw.tilt_pct = val.clamp(-100, 100);
+            sw.tilt_pct
+        }
+        SW_CTRL_WB_TEMP => {
+            sw.wb_temp_k = val.clamp(2500, 8500);
+            sw.wb_temp_k
+        }
+        SW_CTRL_BRIGHTNESS => {
+            sw.brightness_pct = val.clamp(-100, 100);
+            sw.brightness_pct
+        }
+        _ => val,
+    }
+}
+
+#[inline]
+fn ema(prev: f32, sample: f32) -> f32 {
+    if prev <= 0.0001 {
+        sample
+    } else {
+        prev * 0.8 + sample * 0.2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lecam_capture::SYNTHETIC_DEVICE_ID;
+
+    use super::*;
+
+    #[test]
+    fn headless_engine_streams_synthetic_camera_and_saves_snapshot() {
+        let dir = std::env::temp_dir().join(format!("lecam-engine-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::at_dir(&dir).expect("config store");
+
+        let mut engine = EngineHandle::spawn(EngineOptions {
+            include_synthetic_camera: true,
+            config_store: Some(store),
+            initial_gpu: None,
+            auto_open_first_device: false,
+            persist_settings: false,
+        })
+        .expect("spawn engine");
+
+        engine.send(Command::OpenDevice(DeviceId::new(SYNTHETIC_DEVICE_ID)));
+
+        let mut opened = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(Event::Opened(ev)) = engine.events().recv_timeout(Duration::from_millis(200))
+                && ev.device.id.as_str() == SYNTHETIC_DEVICE_ID
+            {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened, "expected Event::Opened for synthetic camera");
+
+        // Request a snapshot into temp dir
+        let snap_dir = dir.join("snaps");
+        engine.send(Command::TakeSnapshot(SnapshotSpec {
+            output_dir: Some(snap_dir),
+            ..Default::default()
+        }));
+
+        let mut saved_path = None;
+        let snap_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < snap_deadline {
+            if let Ok(Event::SnapshotSaved(p)) =
+                engine.events().recv_timeout(Duration::from_millis(200))
+            {
+                saved_path = Some(p);
+                break;
+            }
+        }
+        let path = saved_path.expect("expected SnapshotSaved event");
+        assert!(path.exists());
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

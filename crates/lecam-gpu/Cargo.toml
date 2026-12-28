@@ -1,0 +1,25 @@
+[package]
+name = "lecam-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["turbojpeg"]
+turbojpeg = ["dep:turbojpeg"]
+golden = []
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+lecam-core.workspace = true
+naga.workspace = true
+notify.workspace = true
+parking_lot.workspace = true
+pollster.workspace = true
+turbojpeg = { workspace = true, optional = true }
+wgpu.workspace = true
+zune-jpeg.workspace = true
+
+[lints]
+workspace = true

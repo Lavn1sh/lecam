@@ -1,0 +1,184 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapshotFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl SnapshotFormat {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WebP",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSpec {
+    pub format: SnapshotFormat,
+    pub apply_effects: bool,
+    pub delay_secs: u32,
+    pub burst_count: u32,
+    pub copy_to_clipboard: bool,
+    pub output_dir: Option<PathBuf>,
+}
+
+impl Default for SnapshotSpec {
+    fn default() -> Self {
+        Self {
+            format: SnapshotFormat::Png,
+            apply_effects: true,
+            delay_secs: 0,
+            burst_count: 1,
+            copy_to_clipboard: false,
+            output_dir: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContainerFormat {
+    #[default]
+    Mkv,
+    Mp4,
+    Webm,
+}
+
+impl ContainerFormat {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Mkv => "mkv",
+            Self::Mp4 => "mp4",
+            Self::Webm => "webm",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mkv => "Matroska (.mkv)",
+            Self::Mp4 => "Fragmented MP4 (.mp4)",
+            Self::Webm => "WebM (.webm)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoCodecPref {
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+    Av1,
+    Vp9,
+}
+
+impl VideoCodecPref {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Hardware Preferred)",
+            Self::H264 => "H.264",
+            Self::Hevc => "H.265 / HEVC",
+            Self::Av1 => "AV1",
+            Self::Vp9 => "VP9",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordSpec {
+    pub container: ContainerFormat,
+    pub codec: VideoCodecPref,
+    pub bitrate_kbps: u32,
+    pub include_audio: bool,
+    pub audio_device: Option<String>,
+    pub output_dir: Option<PathBuf>,
+    pub filename_prefix: String,
+}
+
+impl Default for RecordSpec {
+    fn default() -> Self {
+        Self {
+            container: ContainerFormat::Mkv,
+            codec: VideoCodecPref::Auto,
+            bitrate_kbps: 6000,
+            include_audio: true,
+            audio_device: None,
+            output_dir: None,
+            filename_prefix: "lecam".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecordingState {
+    #[default]
+    Idle,
+    Active {
+        path: PathBuf,
+        elapsed_ms: u64,
+        frames_written: u64,
+        frames_dropped: u64,
+        encoder_name: String,
+        paused: bool,
+    },
+    Error(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcamSpec {
+    pub enable_v4l2loopback: bool,
+    pub loopback_device: Option<String>,
+    pub enable_pipewire: bool,
+    pub output_width: Option<u32>,
+    pub output_height: Option<u32>,
+    pub output_fps: Option<u32>,
+    pub paused: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcamState {
+    pub loopback_active: Option<String>,
+    pub pipewire_active: bool,
+    pub available_loopbacks: Vec<String>,
+    pub loopback_module_installed: bool,
+    pub kernel_release: String,
+    pub loopback_install_hint: String,
+    pub paused: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioSourceInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PipelineStats {
+    pub capture_fps: f32,
+    pub output_fps: f32,
+    pub dropped_frames: u64,
+    pub decode_ms: f32,
+    pub gpu_ms: f32,
+    pub readback_ms: f32,
+    pub latency_ms: f32,
+    pub gpu_zero_copy: bool,
+    pub audio_level_db: f32,
+}

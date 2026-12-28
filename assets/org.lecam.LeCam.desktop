@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=LeCam
+GenericName=Webcam Studio
+Comment=Native GPU-accelerated Linux webcam studio with V4L2 controls, shader effects, recording, and virtual camera
+Exec=lecam
+Icon=org.lecam.LeCam
+Terminal=false
+Categories=AudioVideo;Video;Recorder;Photography;
+Keywords=webcam;camera;v4l2;pipewire;virtual-camera;effects;recording;
+StartupNotify=true
+StartupWMClass=lecam
