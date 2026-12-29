@@ -14,16 +14,18 @@ use std::{
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use lecam_capture::{
-    CaptureBackend, CaptureDevice, CaptureEvent, CompositeCaptureBackend, StreamHandle,
+    CaptureBackend, CaptureDevice, CaptureEvent, CompositeCaptureBackend, PHONE_LINK_DEVICE_ID,
+    PhoneLinkHub, PhoneLinkServer, StreamHandle, is_adb_available,
 };
 use lecam_config::{
     AppSettings, ConfigStore, DeviceConfig, DevicePreset, Profile, default_preset_id_for_profile,
 };
 use lecam_core::{
     AudioSourceInfo, ControlDesc, ControlFlags, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta,
-    FormatCaps, Frame, FrameFormat, PipelineStats, RecordSpec, RecordingState, SW_CTRL_BRIGHTNESS,
-    SW_CTRL_PAN, SW_CTRL_TILT, SW_CTRL_WB_TEMP, SW_CTRL_ZOOM, SnapshotSpec, VcamSpec, VcamState,
-    choose_preferred_format, is_software_control_id, sort_preset_controls,
+    FormatCaps, Frame, FrameFormat, NetworkCameraSpec, PhoneLinkState, PipelineStats, RecordSpec,
+    RecordingState, SW_CTRL_BRIGHTNESS, SW_CTRL_PAN, SW_CTRL_TILT, SW_CTRL_WB_TEMP, SW_CTRL_ZOOM,
+    SnapshotSpec, VcamSpec, VcamState, choose_preferred_format, is_software_control_id,
+    slugify_control_name, sort_preset_controls, validate_network_stream_url,
 };
 use lecam_gpu::{
     GpuBlitter, GpuInit, GpuProcessor, MjpegDecoder, ProcessRequest, SharedGpuFrame,
@@ -35,7 +37,7 @@ use lecam_output::{
     V4l2LoopbackSink, VideoRecordFrame, check_v4l2loopback_module, discover_v4l2loopback_devices,
     enumerate_audio_sources, save_snapshot_bgra,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 #[derive(Clone)]
 pub enum PreviewFrame {
@@ -130,6 +132,11 @@ pub enum Command {
     RefreshLoopbackDevices,
     UpdateRecordSpec(RecordSpec),
     SetMicMonitorActive(bool),
+    AddNetworkCamera { name: String, url: String },
+    RemoveNetworkCamera { id: String },
+    StartPhoneLink,
+    StopPhoneLink,
+    SetPhoneLinkUsbReverse(bool),
     GpuReset(GpuInit),
     Shutdown,
 }
@@ -177,6 +184,8 @@ pub enum Event {
     RecordingFinished(PathBuf),
     VcamStateChanged(VcamState),
     AudioSourcesChanged(Vec<AudioSourceInfo>),
+    NetworkCamerasChanged(Vec<NetworkCameraSpec>),
+    PhoneLinkStateChanged(PhoneLinkState),
     Stats(PipelineStats),
     InfoMessage(String),
     Error(String),
@@ -223,7 +232,18 @@ impl EngineHandle {
         let join = thread::Builder::new()
             .name("lecam-engine".to_owned())
             .spawn(move || {
-                let backend = Box::new(CompositeCaptureBackend::new(opts.include_synthetic_camera));
+                let initial_net = store
+                    .load_settings()
+                    .ok()
+                    .map(|s| s.network_cameras)
+                    .unwrap_or_default();
+                let network_cameras = Arc::new(RwLock::new(initial_net));
+                let phone_hub = PhoneLinkHub::new();
+                let backend = Box::new(CompositeCaptureBackend::with_network_and_phone(
+                    opts.include_synthetic_camera,
+                    Arc::clone(&network_cameras),
+                    phone_hub.clone(),
+                ));
                 let mut worker = EngineWorker::new(
                     backend,
                     store,
@@ -233,6 +253,8 @@ impl EngineHandle {
                     cmd_rx,
                     evt_tx,
                     preview_worker,
+                    network_cameras,
+                    phone_hub,
                 );
                 worker.run();
             })?;
@@ -330,6 +352,10 @@ struct EngineWorker {
     devices: Vec<DeviceInfo>,
     session: Option<ActiveSession>,
     warm_device: Option<WarmDevice>,
+    network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
+    phone_hub: PhoneLinkHub,
+    phone_server: Option<PhoneLinkServer>,
+    last_phone_clients: u32,
 
     pending_snap: Option<PendingSnapshots>,
     fps_measure: Option<FpsMeasurement>,
@@ -363,6 +389,8 @@ impl EngineWorker {
         cmd_rx: Receiver<Command>,
         evt_tx: Sender<Event>,
         preview: PreviewMailbox,
+        network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
+        phone_hub: PhoneLinkHub,
     ) -> Self {
         let settings = store.load_settings().unwrap_or_default();
         let profiles = store.list_profiles().unwrap_or_default();
@@ -405,6 +433,10 @@ impl EngineWorker {
             devices: Vec::new(),
             session: None,
             warm_device: None,
+            network_cameras,
+            phone_hub,
+            phone_server: None,
+            last_phone_clients: 0,
             pending_snap: None,
             fps_measure: None,
             recorder: None,
@@ -430,6 +462,13 @@ impl EngineWorker {
             active_profile: worker.settings.active_profile.clone(),
         });
         worker.emit(Event::AudioSourcesChanged(enumerate_audio_sources()));
+        worker.emit(Event::NetworkCamerasChanged(
+            worker.settings.network_cameras.clone(),
+        ));
+        worker.emit(Event::PhoneLinkStateChanged(PhoneLinkState {
+            adb_available: is_adb_available(),
+            ..Default::default()
+        }));
         worker.emit_vcam_state(None);
         worker.refresh_devices();
 
@@ -500,6 +539,9 @@ impl EngineWorker {
         }
         self.loopback_sink = None;
         self.pw_vcam = None;
+        if let Some(mut srv) = self.phone_server.take() {
+            srv.stop();
+        }
     }
 
     fn emit(&self, ev: Event) {
@@ -669,6 +711,11 @@ impl EngineWorker {
                 self.mic_monitor_requested = active;
                 self.sync_mic_monitor(false);
             }
+            Command::AddNetworkCamera { name, url } => self.add_network_camera(name, url),
+            Command::RemoveNetworkCamera { id } => self.remove_network_camera(&id),
+            Command::StartPhoneLink => self.start_phone_link(),
+            Command::StopPhoneLink => self.stop_phone_link(),
+            Command::SetPhoneLinkUsbReverse(enable) => self.set_phone_link_usb_reverse(enable),
             Command::GpuReset(init) => match GpuProcessor::new(init) {
                 Ok(mut proc) => {
                     if let Some(w) = &self.shader_watcher {
@@ -697,6 +744,127 @@ impl EngineWorker {
     fn save_settings_if_enabled(&self) {
         if self.persist_settings {
             let _ = self.store.save_settings(&self.settings);
+        }
+    }
+
+    fn add_network_camera(&mut self, name: String, url: String) {
+        let trimmed_url = url.trim().to_owned();
+        if let Err(err) = validate_network_stream_url(&trimmed_url) {
+            self.emit(Event::Error(err));
+            return;
+        }
+        let clean_name = if name.trim().is_empty() {
+            format!("Network Cam {}", self.settings.network_cameras.len() + 1)
+        } else {
+            name.trim().to_owned()
+        };
+        let base_slug = {
+            let s = slugify_control_name(&clean_name);
+            if s.is_empty() { "stream".to_owned() } else { s }
+        };
+        let mut id = base_slug.clone();
+        let mut n = 2usize;
+        while self.settings.network_cameras.iter().any(|c| c.id == id) {
+            id = format!("{base_slug}_{n}");
+            n += 1;
+        }
+
+        let spec = NetworkCameraSpec {
+            id,
+            name: clean_name,
+            url: trimmed_url,
+        };
+        let dev_id = spec.device_id();
+        self.settings.network_cameras.push(spec);
+        *self.network_cameras.write() = self.settings.network_cameras.clone();
+        self.save_settings_if_enabled();
+        self.emit(Event::NetworkCamerasChanged(
+            self.settings.network_cameras.clone(),
+        ));
+        self.refresh_devices();
+        self.open_device(dev_id);
+    }
+
+    fn remove_network_camera(&mut self, id: &str) {
+        let target_dev_id = DeviceId::new(format!("net-{id}"));
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.device.info().id == target_dev_id)
+        {
+            self.close_current_device(false);
+        }
+        self.settings.network_cameras.retain(|c| c.id != id);
+        *self.network_cameras.write() = self.settings.network_cameras.clone();
+        self.save_settings_if_enabled();
+        self.emit(Event::NetworkCamerasChanged(
+            self.settings.network_cameras.clone(),
+        ));
+        self.refresh_devices();
+    }
+
+    fn start_phone_link(&mut self) {
+        if let Some(srv) = &self.phone_server {
+            self.emit(Event::PhoneLinkStateChanged(srv.state(None)));
+            return;
+        }
+        match PhoneLinkServer::start(self.phone_hub.clone(), &ConfigStore::tls_dir()) {
+            Ok(srv) => {
+                let st = srv.state(None);
+                self.last_phone_clients = st.connected_clients;
+                self.phone_server = Some(srv);
+                self.emit(Event::PhoneLinkStateChanged(st));
+            }
+            Err(err) => {
+                self.emit(Event::PhoneLinkStateChanged(PhoneLinkState {
+                    adb_available: is_adb_available(),
+                    last_error: Some(err.to_string()),
+                    ..Default::default()
+                }));
+                self.emit(Event::Error(format!("Failed starting Phone Link: {err}")));
+            }
+        }
+    }
+
+    fn stop_phone_link(&mut self) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.device.info().id.as_str() == PHONE_LINK_DEVICE_ID)
+        {
+            self.close_current_device(false);
+        }
+        if let Some(mut srv) = self.phone_server.take() {
+            srv.stop();
+        }
+        self.last_phone_clients = 0;
+        self.emit(Event::PhoneLinkStateChanged(PhoneLinkState {
+            adb_available: is_adb_available(),
+            ..Default::default()
+        }));
+        self.refresh_devices();
+    }
+
+    fn set_phone_link_usb_reverse(&mut self, enable: bool) {
+        if enable && self.phone_server.is_none() {
+            self.start_phone_link();
+        }
+        let outcome = if let Some(srv) = self.phone_server.as_mut() {
+            match srv.set_usb_reverse(enable) {
+                Ok(()) => Some((srv.state(None), None)),
+                Err(err) => {
+                    let msg = err.to_string();
+                    Some((srv.state(Some(msg.clone())), Some(msg)))
+                }
+            }
+        } else {
+            None
+        };
+        if let Some((st, err_opt)) = outcome {
+            self.emit(Event::PhoneLinkStateChanged(st));
+            if let Some(msg) = err_opt {
+                self.emit(Event::Error(msg));
+            }
         }
     }
 
@@ -1604,6 +1772,25 @@ impl EngineWorker {
             .is_some_and(|w| w.parked_at.elapsed() >= Duration::from_millis(2500))
         {
             self.warm_device = None;
+        }
+
+        // 1b. Monitor Phone Link client connections and auto-expose / open the phone feed
+        if let Some(srv) = &self.phone_server {
+            let cur = self.phone_hub.connected_clients();
+            if cur != self.last_phone_clients {
+                let newly_connected = cur > self.last_phone_clients;
+                self.last_phone_clients = cur;
+                self.emit(Event::PhoneLinkStateChanged(srv.state(None)));
+                self.refresh_devices();
+                if newly_connected
+                    && self
+                        .session
+                        .as_ref()
+                        .is_none_or(|s| s.device.info().id.as_str() != PHONE_LINK_DEVICE_ID)
+                {
+                    self.open_device(DeviceId::new(PHONE_LINK_DEVICE_ID));
+                }
+            }
         }
 
         // 2. Check hot-reloaded user shaders

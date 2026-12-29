@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#0a0a0b" />
+<title>LeCam Phone Link</title>
+<style>
+  :root {
+    --bg: #0a0a0b;
+    --card: #151412;
+    --border: #2a2620;
+    --fg: #f6f3ec;
+    --muted: #a8a095;
+    --gold: #e9c16c;
+    --gold-fg: #14120d;
+    --danger: #dc4c4c;
+    --ok: #3fb96c;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100dvh; width: 100%;
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+  .shell {
+    display: flex; flex-direction: column; height: 100dvh;
+    padding: env(safe-area-inset-top) 12px env(safe-area-inset-bottom) 12px;
+    gap: 10px;
+  }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 4px 2px;
+  }
+  .brand { font-weight: 700; font-size: 15px; letter-spacing: 0.02em; color: var(--gold); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--card); border: 1px solid var(--border); color: var(--muted);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .pill.live { color: var(--ok); border-color: rgba(63,185,108,0.4); }
+  .pill.live .dot { background: var(--ok); }
+  .pill.err { color: var(--danger); border-color: rgba(220,76,76,0.45); }
+  .pill.err .dot { background: var(--danger); }
+
+  .stage {
+    position: relative; flex: 1; min-height: 0;
+    border-radius: 16px; overflow: hidden;
+    background: #050506; border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center;
+  }
+  video {
+    width: 100%; height: 100%; object-fit: contain;
+    background: #000;
+  }
+  .placeholder {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 8px;
+    text-align: center; padding: 24px; color: var(--muted); font-size: 13px;
+  }
+  .hud {
+    position: absolute; top: 10px; left: 10px;
+    padding: 4px 8px; border-radius: 8px; font-size: 11px;
+    background: rgba(10,10,11,0.78); border: 1px solid var(--border);
+    color: var(--fg); display: none;
+  }
+
+  .panel {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 16px; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .row.between { justify-content: space-between; }
+  .group { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .lbl { font-size: 11px; color: var(--muted); min-width: 56px; }
+  button {
+    appearance: none; border: 1px solid var(--border); background: #1e1c18;
+    color: var(--fg); border-radius: 10px; padding: 8px 12px;
+    font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  button.sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+  button.active { background: var(--gold); color: var(--gold-fg); border-color: var(--gold); }
+  button.primary {
+    flex: 1; padding: 12px 16px; font-size: 15px;
+    background: var(--gold); color: var(--gold-fg); border-color: var(--gold);
+  }
+  button.stop { background: var(--danger); color: #fff; border-color: var(--danger); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  .errbox {
+    display: none; font-size: 12px; color: #ffb4b4;
+    background: rgba(220,76,76,0.16); border: 1px solid rgba(220,76,76,0.4);
+    border-radius: 10px; padding: 8px 10px;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <div class="brand">LeCam Phone Link</div>
+    <div id="statusPill" class="pill"><span class="dot"></span><span id="statusTxt">Ready</span></div>
+  </div>
+
+  <div class="stage">
+    <video id="preview" playsinline muted autoplay></video>
+    <div id="placeholder" class="placeholder">
+      <div style="font-size:15px;color:var(--fg);font-weight:600;">Use this phone as a Linux webcam</div>
+      <div>Tap <b>Start Camera</b> below to stream directly to LeCam on your PC.</div>
+    </div>
+    <div id="hud" class="hud">0 fps</div>
+  </div>
+
+  <div id="errBox" class="errbox"></div>
+
+  <div class="panel">
+    <div class="row">
+      <button id="startBtn" class="primary">Start Camera</button>
+      <button id="flipBtn">Flip Lens</button>
+      <button id="torchBtn" disabled>Flash</button>
+    </div>
+
+    <div class="row between">
+      <span class="lbl">Size</span>
+      <div class="group" id="resGroup">
+        <button class="sm" data-res="640x480">480p</button>
+        <button class="sm active" data-res="1280x720">720p</button>
+        <button class="sm" data-res="1920x1080">1080p</button>
+      </div>
+    </div>
+
+    <div class="row between">
+      <span class="lbl">Quality</span>
+      <div class="group" id="qualGroup">
+        <button class="sm" data-q="0.70">Fast</button>
+        <button class="sm active" data-q="0.82">Balanced</button>
+        <button class="sm" data-q="0.91">Crisp</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<canvas id="cap" style="display:none"></canvas>
+
+<script>
+(() => {
+  const video = document.getElementById('preview');
+  const canvas = document.getElementById('cap');
+  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+  const startBtn = document.getElementById('startBtn');
+  const flipBtn = document.getElementById('flipBtn');
+  const torchBtn = document.getElementById('torchBtn');
+  const placeholder = document.getElementById('placeholder');
+  const hud = document.getElementById('hud');
+  const statusPill = document.getElementById('statusPill');
+  const statusTxt = document.getElementById('statusTxt');
+  const errBox = document.getElementById('errBox');
+
+  let stream = null;
+  let ws = null;
+  let running = false;
+  let facingMode = 'environment';
+  let targetW = 1280, targetH = 720;
+  let jpegQuality = 0.82;
+  let torchOn = false;
+  let wakeLock = null;
+  let inFlight = false;
+  let lastSendAt = 0;
+  let framesSent = 0;
+  let fpsTimer = null;
+
+  function setStatus(text, cls) {
+    statusTxt.textContent = text;
+    statusPill.className = 'pill' + (cls ? ' ' + cls : '');
+  }
+  function showError(msg) {
+    if (!msg) { errBox.style.display = 'none'; errBox.textContent = ''; return; }
+    errBox.style.display = 'block';
+    errBox.textContent = msg;
+  }
+
+  async function requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator && !wakeLock) {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      }
+    } catch (_) {}
+  }
+  function releaseWakeLock() {
+    if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
+  }
+
+  function updateTorchSupport() {
+    torchOn = false;
+    torchBtn.classList.remove('active');
+    const track = stream && stream.getVideoTracks()[0];
+    if (track && track.getCapabilities) {
+      const caps = track.getCapabilities();
+      torchBtn.disabled = !caps.torch;
+    } else {
+      torchBtn.disabled = true;
+    }
+  }
+
+  async function openCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('Camera API requires HTTPS (or USB localhost). Accept the local certificate or use USB mode.');
+    }
+    if (stream) {
+      stream.getTracks().forEach(t => t.stop());
+      stream = null;
+    }
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: { ideal: facingMode },
+        width: { ideal: targetW },
+        height: { ideal: targetH },
+        frameRate: { ideal: 30, max: 30 }
+      }
+    });
+    video.srcObject = stream;
+    await video.play();
+    placeholder.style.display = 'none';
+    updateTorchSupport();
+  }
+
+  function connectWs() {
+    return new Promise((resolve, reject) => {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const sock = new WebSocket(`${proto}//${location.host}/ws`);
+      sock.binaryType = 'arraybuffer';
+      sock.onopen = () => { ws = sock; resolve(); };
+      sock.onerror = () => reject(new Error('WebSocket connection to LeCam failed'));
+      sock.onmessage = () => { inFlight = false; };
+      sock.onclose = () => {
+        if (running) {
+          setStatus('Reconnecting…', 'err');
+          ws = null;
+          inFlight = false;
+          setTimeout(() => {
+            if (running) connectWs().then(() => setStatus('Streaming', 'live')).catch(() => {});
+          }, 1200);
+        }
+      };
+    });
+  }
+
+  function pumpLoop() {
+    if (!running) return;
+    requestAnimationFrame(pumpLoop);
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+
+    const now = performance.now();
+    // Backpressure: wait for 1-byte server ACK (with 350ms timeout safety)
+    if (inFlight && (now - lastSendAt) < 350) return;
+    if ((now - lastSendAt) < 30) return; // cap ~33 fps
+
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    inFlight = true;
+    lastSendAt = now;
+    canvas.toBlob(blob => {
+      if (!running || !ws || ws.readyState !== WebSocket.OPEN || !blob) {
+        inFlight = false;
+        return;
+      }
+      ws.send(blob);
+      framesSent++;
+    }, 'image/jpeg', jpegQuality);
+  }
+
+  async function startStreaming() {
+    showError('');
+    setStatus('Connecting…', '');
+    try {
+      await openCamera();
+      await connectWs();
+      await requestWakeLock();
+      running = true;
+      inFlight = false;
+      framesSent = 0;
+      startBtn.textContent = 'Stop Camera';
+      startBtn.classList.add('stop');
+      hud.style.display = 'block';
+      setStatus('Streaming', 'live');
+      fpsTimer = setInterval(() => {
+        hud.textContent = `${video.videoWidth}×${video.videoHeight} · ${framesSent} fps`;
+        framesSent = 0;
+      }, 1000);
+      requestAnimationFrame(pumpLoop);
+    } catch (e) {
+      stopStreaming();
+      setStatus('Error', 'err');
+      showError(e.message || String(e));
+    }
+  }
+
+  function stopStreaming() {
+    running = false;
+    inFlight = false;
+    if (fpsTimer) { clearInterval(fpsTimer); fpsTimer = null; }
+    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    video.srcObject = null;
+    releaseWakeLock();
+    startBtn.textContent = 'Start Camera';
+    startBtn.classList.remove('stop');
+    placeholder.style.display = 'flex';
+    hud.style.display = 'none';
+    torchBtn.disabled = true;
+    torchBtn.classList.remove('active');
+    setStatus('Ready', '');
+  }
+
+  startBtn.addEventListener('click', () => {
+    if (running) stopStreaming(); else startStreaming();
+  });
+
+  flipBtn.addEventListener('click', async () => {
+    facingMode = facingMode === 'environment' ? 'user' : 'environment';
+    if (running) {
+      try { await openCamera(); } catch (e) { showError(e.message || String(e)); }
+    }
+  });
+
+  torchBtn.addEventListener('click', async () => {
+    const track = stream && stream.getVideoTracks()[0];
+    if (!track) return;
+    try {
+      torchOn = !torchOn;
+      await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+      torchBtn.classList.toggle('active', torchOn);
+    } catch (_) {
+      torchOn = false;
+      torchBtn.classList.remove('active');
+    }
+  });
+
+  document.querySelectorAll('#resGroup button').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      document.querySelectorAll('#resGroup button').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const [w, h] = btn.dataset.res.split('x').map(Number);
+      targetW = w; targetH = h;
+      if (running) {
+        try { await openCamera(); } catch (e) { showError(e.message || String(e)); }
+      }
+    });
+  });
+
+  document.querySelectorAll('#qualGroup button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#qualGroup button').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      jpegQuality = Number(btn.dataset.q);
+    });
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && running) requestWakeLock();
+  });
+})();
+</script>
+</body>
+</html>

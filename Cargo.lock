@@ -4251,6 +4251,7 @@ dependencies = [
  "gpui-fast-wgpu",
  "gpui-kit",
  "image",
+ "lecam-capture",
  "lecam-config",
  "lecam-core",
  "lecam-engine",
@@ -4267,11 +4268,16 @@ name = "lecam-capture"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "crossbeam-channel",
+ "gstreamer",
+ "gstreamer-app",
  "lecam-core",
  "libc",
  "parking_lot",
  "pipewire",
+ "rustls",
+ "rustls-pki-types",
  "tracing",
  "udev",
 ]

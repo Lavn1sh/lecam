@@ -20,9 +20,9 @@ use gpui_kit::{
 };
 use lecam_config::{CompositionGuide, ConfigStore, DevicePreset, Profile, ThemePreference};
 use lecam_core::{
-    AudioSourceInfo, ControlDesc, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta, FormatCaps,
-    FrameFormat, ParamValue, PipelineStats, RecordSpec, RecordingState, SnapshotSpec, VcamSpec,
-    VcamState,
+    AudioSourceInfo, BackendKind, ControlDesc, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta,
+    FormatCaps, FrameFormat, NetworkCameraSpec, ParamValue, PhoneLinkState, PipelineStats,
+    RecordSpec, RecordingState, SnapshotSpec, VcamSpec, VcamState,
 };
 use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
 
@@ -31,6 +31,7 @@ use crate::{
         CapturedMedia, MediaKind, ThumbnailCache, open_path_externally, reveal_in_file_manager,
         scan_recent_captures,
     },
+    phone_modal::PhoneModalTab,
     preview_sink::{AdaptivePreviewSink, aspect_fit_bounds},
     theme::apply_studio_theme,
 };
@@ -99,6 +100,10 @@ pub struct LeCamApp {
     pub(crate) vcam_spec: VcamSpec,
     pub(crate) vcam_state: VcamState,
     pub(crate) audio_sources: Vec<AudioSourceInfo>,
+    pub(crate) network_cameras: Vec<NetworkCameraSpec>,
+    pub(crate) phone_link_state: PhoneLinkState,
+    pub(crate) phone_modal_open: bool,
+    pub(crate) phone_modal_tab: PhoneModalTab,
     pub(crate) stats: PipelineStats,
 
     pub(crate) active_tab: InspectorTab,
@@ -128,6 +133,8 @@ pub struct LeCamApp {
 
     pub(crate) preset_name_input: Entity<InputState>,
     pub(crate) paused_slate_input: Entity<InputState>,
+    pub(crate) net_cam_name_input: Entity<InputState>,
+    pub(crate) net_cam_url_input: Entity<InputState>,
     pub(crate) effect_path_inputs: HashMap<(u64, String), Entity<InputState>>,
     control_sliders: HashMap<u32, (Entity<SliderState>, Subscription)>,
     effect_sliders: HashMap<(u64, String), (Entity<SliderState>, Subscription)>,
@@ -200,6 +207,11 @@ impl LeCamApp {
 
         let logo_image = Arc::new(Image::from_bytes(ImageFormat::Png, LECAM_MARK_PNG.to_vec()));
         let preset_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
+        let net_cam_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Pixel 8 Pro / IP Cam"));
+        let net_cam_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("http://192.168.1.50:8080/video or rtsp://...")
+        });
         let initial_slate = settings
             .vcam
             .paused_image_path
@@ -322,6 +334,10 @@ impl LeCamApp {
             vcam_spec: settings.vcam,
             vcam_state: VcamState::default(),
             audio_sources: Vec::new(),
+            network_cameras: settings.network_cameras,
+            phone_link_state: PhoneLinkState::default(),
+            phone_modal_open: false,
+            phone_modal_tab: PhoneModalTab::QrLink,
             stats: PipelineStats::default(),
             active_tab: InspectorTab::Camera,
             panel_open: settings.panel_open,
@@ -349,6 +365,8 @@ impl LeCamApp {
             _window_bounds_sub: window_bounds_sub,
             preset_name_input,
             paused_slate_input,
+            net_cam_name_input,
+            net_cam_url_input,
             effect_path_inputs: HashMap::new(),
             control_sliders: HashMap::new(),
             effect_sliders: HashMap::new(),
@@ -592,6 +610,12 @@ impl LeCamApp {
             Event::AudioSourcesChanged(sources) => {
                 self.audio_sources = sources;
             }
+            Event::NetworkCamerasChanged(cams) => {
+                self.network_cameras = cams;
+            }
+            Event::PhoneLinkStateChanged(st) => {
+                self.phone_link_state = st;
+            }
             Event::Stats(st) => {
                 self.stats = st;
             }
@@ -786,6 +810,16 @@ impl LeCamApp {
             .is_focused(window)
             || self
                 .paused_slate_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .net_cam_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .net_cam_url_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -1159,7 +1193,11 @@ impl LeCamApp {
                 };
                 let b = Button::new(("hdr-dev", i))
                     .small()
-                    .icon(if dev.is_loopback {
+                    .icon(if dev.backend == BackendKind::PhoneLink {
+                        IconName::Smartphone
+                    } else if dev.backend == BackendKind::Network {
+                        IconName::Globe
+                    } else if dev.is_loopback {
                         IconName::Radio
                     } else {
                         IconName::Camera
@@ -1212,6 +1250,22 @@ impl LeCamApp {
                         )
                     })
                     .children(camera_pills)
+                    .child({
+                        let active = self.phone_modal_open || self.phone_link_state.running;
+                        let b = Button::new("hdr-phone-link")
+                            .small()
+                            .icon(IconName::Smartphone)
+                            .selected(active)
+                            .tooltip("Connect phone (QR) or network stream (RTSP / HTTP / SRT)");
+                        let b = if active { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            if this.phone_modal_open {
+                                this.close_phone_modal(cx);
+                            } else {
+                                this.open_phone_modal(PhoneModalTab::QrLink, cx);
+                            }
+                        }))
+                    })
                     .when(!self.devices.is_empty(), |d| {
                         d.child(
                             Button::new("hdr-cam-release")
@@ -2314,6 +2368,8 @@ impl Render for LeCamApp {
                 if this.close_prompt_open {
                     this.close_prompt_open = false;
                     cx.notify();
+                } else if this.phone_modal_open {
+                    this.close_phone_modal(cx);
                 } else if this.gallery_open {
                     this.gallery_open = false;
                     cx.notify();
@@ -2352,6 +2408,9 @@ impl Render for LeCamApp {
                     .when(show_panel, |el| el.child(self.render_inspector(window, cx))),
             )
             .when(!compact, |el| el.child(self.render_status_bar(cx)))
+            .when(self.phone_modal_open, |el| {
+                el.child(self.render_phone_modal(cx))
+            })
             .when(self.close_prompt_open, |el| {
                 el.child(self.render_close_guard_overlay(cx))
             })

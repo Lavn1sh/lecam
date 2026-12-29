@@ -312,11 +312,18 @@ impl LeCamApp {
                             .h_flex()
                             .items_center()
                             .gap_1p5()
-                            .when(!is_default, |d| d.child(modified_dot()))
-                            .child(div().text_xs().font_medium().child(ctrl.name.clone()))
+                            .when(!is_default && writable, |d| d.child(modified_dot()))
                             .when(!writable, |d| {
-                                d.child(div().text_xs().text_color(muted).child("(auto)"))
-                            }),
+                                d.child(Icon::new(IconName::Lock).xsmall().text_color(muted))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .when(!writable, |d| d.text_color(muted))
+                                    .child(ctrl.name.clone()),
+                            )
+                            .when(!writable, |d| d.child(disabled_reason_pill(cx, "auto"))),
                     )
                     .child(
                         div()
@@ -340,6 +347,7 @@ impl LeCamApp {
                                         .xsmall()
                                         .ghost()
                                         .disabled(!writable || is_default)
+                                        .when(!writable || is_default, |b| b.opacity(0.32))
                                         .icon(IconName::RotateCcw)
                                         .tooltip("Reset to default")
                                         .on_click(cx.listener(move |this, _, _, _| {
@@ -452,12 +460,18 @@ impl LeCamApp {
                             .v_flex()
                             .gap_1()
                             .py_1()
+                            .when(!writable, |d| d.opacity(0.45))
                             .child(hdr)
                             .child(widget)
                             .into_any_element(),
                     );
                 } else {
-                    rows.push(widget);
+                    rows.push(
+                        div()
+                            .when(!writable, |d| d.opacity(0.45))
+                            .child(widget)
+                            .into_any_element(),
+                    );
                 }
             }
 
@@ -526,6 +540,8 @@ impl LeCamApp {
                 let transport = match dev.backend {
                     lecam_core::BackendKind::PipeWire => "PipeWire (multi-app shared)",
                     lecam_core::BackendKind::V4l2 => "Direct V4L2",
+                    lecam_core::BackendKind::Network => "Network stream (GStreamer)",
+                    lecam_core::BackendKind::PhoneLink => "Phone Camera (QR Link)",
                     lecam_core::BackendKind::Synthetic => "Synthetic test pattern",
                 };
                 let kv = [
@@ -821,7 +837,10 @@ impl LeCamApp {
                         .when(!has_params, |d| {
                             d.child(div().text_xs().font_semibold().child(title))
                         })
-                        .when(any_param_modified, |d| d.child(modified_dot())),
+                        .when(!node.enabled, |d| d.child(disabled_reason_pill(cx, "off")))
+                        .when(any_param_modified && node.enabled, |d| {
+                            d.child(modified_dot())
+                        }),
                 )
                 .child(
                     div()
@@ -940,6 +959,7 @@ impl LeCamApp {
                             .xsmall()
                             .ghost()
                             .disabled(!param_enabled || is_default)
+                            .when(!param_enabled || is_default, |b| b.opacity(0.32))
                             .icon(IconName::RotateCcw)
                             .tooltip("Reset setting to default")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -978,6 +998,7 @@ impl LeCamApp {
                                 div()
                                     .v_flex()
                                     .gap_0p5()
+                                    .when(!applicable, |d| d.opacity(0.45))
                                     .child(
                                         div()
                                             .h_flex()
@@ -990,17 +1011,19 @@ impl LeCamApp {
                                                     .items_center()
                                                     .gap_1p5()
                                                     .when(!param_enabled, |d| d.text_color(muted))
+                                                    .when(!applicable, |d| {
+                                                        d.child(
+                                                            Icon::new(IconName::Lock)
+                                                                .xsmall()
+                                                                .text_color(muted),
+                                                        )
+                                                    })
                                                     .when(!is_default && applicable, |d| {
                                                         d.child(modified_dot())
                                                     })
                                                     .child(p.label.clone())
                                                     .when_some(inactive_hint, |d, hint| {
-                                                        d.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(muted)
-                                                                .child(format!("({hint})")),
-                                                        )
+                                                        d.child(disabled_reason_pill(cx, hint))
                                                     }),
                                             )
                                             .child(
@@ -1028,6 +1051,7 @@ impl LeCamApp {
                                     .h_flex()
                                     .items_center()
                                     .justify_between()
+                                    .when(!applicable, |d| d.opacity(0.45))
                                     .child(
                                         div()
                                             .h_flex()
@@ -1035,17 +1059,19 @@ impl LeCamApp {
                                             .gap_1p5()
                                             .text_xs()
                                             .when(!param_enabled, |d| d.text_color(muted))
+                                            .when(!applicable, |d| {
+                                                d.child(
+                                                    Icon::new(IconName::Lock)
+                                                        .xsmall()
+                                                        .text_color(muted),
+                                                )
+                                            })
                                             .when(!is_default && applicable, |d| {
                                                 d.child(modified_dot())
                                             })
                                             .child(p.label.clone())
                                             .when_some(inactive_hint, |d, hint| {
-                                                d.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(muted)
-                                                        .child(format!("({hint})")),
-                                                )
+                                                d.child(disabled_reason_pill(cx, hint))
                                             }),
                                     )
                                     .child(
@@ -1120,6 +1146,7 @@ impl LeCamApp {
                                 div()
                                     .v_flex()
                                     .gap_1()
+                                    .when(!applicable, |d| d.opacity(0.45))
                                     .child(
                                         div()
                                             .h_flex()
@@ -1132,17 +1159,19 @@ impl LeCamApp {
                                                     .gap_1p5()
                                                     .text_xs()
                                                     .when(!param_enabled, |d| d.text_color(muted))
+                                                    .when(!applicable, |d| {
+                                                        d.child(
+                                                            Icon::new(IconName::Lock)
+                                                                .xsmall()
+                                                                .text_color(muted),
+                                                        )
+                                                    })
                                                     .when(!is_default && applicable, |d| {
                                                         d.child(modified_dot())
                                                     })
                                                     .child(p.label.clone())
                                                     .when_some(inactive_hint, |d, hint| {
-                                                        d.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(muted)
-                                                                .child(format!("({hint})")),
-                                                        )
+                                                        d.child(disabled_reason_pill(cx, hint))
                                                     }),
                                             )
                                             .child(reset_btn),
@@ -1157,14 +1186,14 @@ impl LeCamApp {
                             let placeholder = if is_cube {
                                 "Select a .cube LUT file"
                             } else if node.effect_id == "frame_overlay" {
-                                "Select transparent PNG/WebP frame"
+                                "Select PNG, WebP, or JPEG image"
                             } else {
-                                "Select PNG/WebP/JPEG logo"
+                                "Select PNG, WebP, or JPEG logo"
                             };
                             let prompt_title = if is_cube {
                                 "Select 3D LUT (.cube) File".to_owned()
                             } else if node.effect_id == "frame_overlay" {
-                                "Select Transparent Frame Overlay Image".to_owned()
+                                "Select Frame / Overlay Image".to_owned()
                             } else {
                                 "Select Watermark Image".to_owned()
                             };
@@ -1184,6 +1213,7 @@ impl LeCamApp {
                                 div()
                                     .v_flex()
                                     .gap_1()
+                                    .when(!applicable, |d| d.opacity(0.45))
                                     .child(
                                         div()
                                             .h_flex()
@@ -1196,17 +1226,19 @@ impl LeCamApp {
                                                     .gap_1p5()
                                                     .text_xs()
                                                     .when(!param_enabled, |d| d.text_color(muted))
+                                                    .when(!applicable, |d| {
+                                                        d.child(
+                                                            Icon::new(IconName::Lock)
+                                                                .xsmall()
+                                                                .text_color(muted),
+                                                        )
+                                                    })
                                                     .when(!is_default && applicable, |d| {
                                                         d.child(modified_dot())
                                                     })
                                                     .child(p.label.clone())
                                                     .when_some(inactive_hint, |d, hint| {
-                                                        d.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(muted)
-                                                                .child(format!("({hint})")),
-                                                        )
+                                                        d.child(disabled_reason_pill(cx, hint))
                                                     }),
                                             )
                                             .child(reset_btn),
@@ -1288,7 +1320,7 @@ impl LeCamApp {
                                             div()
                                                 .text_xs()
                                                 .text_color(muted)
-                                                .child("Use a PNG/WebP with a transparent center (opaque images cover the whole video)."),
+                                                .child("PNG/WebP supports transparent cutouts; JPEG blends across the full frame."),
                                         )
                                     })
                                     .into_any_element(),
@@ -1316,6 +1348,7 @@ impl LeCamApp {
                                 .border_color(border.opacity(0.55))
                                 .v_flex()
                                 .gap_2()
+                                .when(!node.enabled, |d| d.opacity(0.42))
                                 .children(param_rows),
                         )
                     })
@@ -1790,21 +1823,20 @@ impl LeCamApp {
                     .h_flex()
                     .items_center()
                     .justify_between()
+                    .when(!vcam_any_enabled, |d| d.opacity(0.48))
                     .child(
                         div()
                             .h_flex()
                             .items_center()
                             .gap_1p5()
                             .text_xs()
-                            .when(!vcam_any_enabled, |d| d.text_color(muted))
+                            .when(!vcam_any_enabled, |d| {
+                                d.text_color(muted)
+                                    .child(Icon::new(IconName::Lock).xsmall().text_color(muted))
+                            })
                             .child("Pause feed (privacy slate)")
                             .when(!vcam_any_enabled, |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("(start VCam first)"),
-                                )
+                                d.child(disabled_reason_pill(cx, "start VCam first"))
                             }),
                     )
                     .child(
@@ -2183,6 +2215,7 @@ impl LeCamApp {
                             let mut b = Button::new(("rec-codec", i))
                                 .xsmall()
                                 .disabled(is_rec || !compat)
+                                .when(!compat, |btn| btn.opacity(0.35))
                                 .selected(sel)
                                 .label(short);
                             if !compat {
@@ -3159,8 +3192,23 @@ impl LeCamApp {
 
 /// Wraps a GPUI `Input` in the `LeCamTextInput` key context so single-letter studio
 /// shortcuts (`r`, `v`, `m`, `b`, `f`, `h`, `g`, `space`, arrows) never intercept typing.
-fn text_input_box(input: Input) -> Div {
+pub(crate) fn text_input_box(input: Input) -> Div {
     div().flex_1().key_context("LeCamTextInput").child(input)
+}
+
+/// Crisp muted badge explaining why a control is disabled (makes disabled controls immediately
+/// distinguishable from enabled controls sitting at `0`).
+pub(crate) fn disabled_reason_pill<T>(cx: &Context<T>, reason: &str) -> Div {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(cx.theme().muted)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(reason.to_owned())
 }
 
 fn codec_supported_for_container(container: ContainerFormat, codec: VideoCodecPref) -> bool {

@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context, Result};
 use directories::{ProjectDirs, UserDirs};
 use lecam_core::{
-    DeviceId, EffectChainSpec, EffectNodeSpec, FrameFormat, ParamValue, RecordSpec, SnapshotSpec,
-    VcamSpec, slugify_control_name,
+    DeviceId, EffectChainSpec, EffectNodeSpec, FrameFormat, NetworkCameraSpec, ParamValue,
+    RecordSpec, SnapshotSpec, VcamSpec, slugify_control_name,
 };
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +60,8 @@ pub struct AppSettings {
     pub record: RecordSpec,
     #[serde(default)]
     pub vcam: VcamSpec,
+    #[serde(default)]
+    pub network_cameras: Vec<NetworkCameraSpec>,
 }
 
 impl Default for AppSettings {
@@ -78,6 +80,7 @@ impl Default for AppSettings {
             snapshot: SnapshotSpec::default(),
             record: RecordSpec::default(),
             vcam: VcamSpec::default(),
+            network_cameras: Vec::new(),
         }
     }
 }
@@ -420,6 +423,14 @@ impl ConfigStore {
             return proj.cache_dir().join("thumbs");
         }
         PathBuf::from(".lecam-cache/thumbs")
+    }
+
+    /// Persistent directory for Phone Link's self-signed local TLS certificate (`~/.local/share/lecam/tls`).
+    pub fn tls_dir() -> PathBuf {
+        if let Some(proj) = ProjectDirs::from("org", "lecam", "lecam") {
+            return proj.data_local_dir().join("tls");
+        }
+        PathBuf::from(".lecam-data/tls")
     }
 
     pub fn settings_path(&self) -> PathBuf {

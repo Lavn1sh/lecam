@@ -84,6 +84,8 @@ pub fn derive_device_id(
 pub enum BackendKind {
     V4l2,
     PipeWire,
+    Network,
+    PhoneLink,
     Synthetic,
 }
 
@@ -92,9 +94,63 @@ impl fmt::Display for BackendKind {
         match self {
             Self::V4l2 => f.write_str("V4L2"),
             Self::PipeWire => f.write_str("PipeWire"),
+            Self::Network => f.write_str("Network Stream"),
+            Self::PhoneLink => f.write_str("Phone Link"),
             Self::Synthetic => f.write_str("Synthetic"),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkScheme {
+    HttpMjpeg,
+    Rtsp,
+    Srt,
+}
+
+/// Persisted bookmark for a network / IP / phone camera stream (RTSP, HTTP-MJPEG, SRT).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkCameraSpec {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+}
+
+impl NetworkCameraSpec {
+    pub fn device_id(&self) -> DeviceId {
+        DeviceId(format!("net-{}", self.id))
+    }
+}
+
+pub fn validate_network_stream_url(url: &str) -> Result<NetworkScheme, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a stream URL (http://, rtsp://, or srt://)".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Ok(NetworkScheme::HttpMjpeg)
+    } else if lower.starts_with("rtsp://") || lower.starts_with("rtsps://") {
+        Ok(NetworkScheme::Rtsp)
+    } else if lower.starts_with("srt://") {
+        Ok(NetworkScheme::Srt)
+    } else {
+        Err("Unsupported scheme — use http://, https://, rtsp://, or srt://".to_owned())
+    }
+}
+
+/// Live status of the on-demand zero-app QR Phone Link server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneLinkState {
+    pub running: bool,
+    pub lan_url: Option<String>,
+    pub usb_url: Option<String>,
+    pub tls_enabled: bool,
+    pub port: u16,
+    pub connected_clients: u32,
+    pub adb_available: bool,
+    pub usb_reverse_active: bool,
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

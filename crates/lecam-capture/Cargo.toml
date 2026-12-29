@@ -11,11 +11,16 @@ udev = ["dep:udev"]
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 crossbeam-channel.workspace = true
+gstreamer.workspace = true
+gstreamer-app.workspace = true
 lecam-core.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
 pipewire = { workspace = true, optional = true }
+rustls.workspace = true
+rustls-pki-types.workspace = true
 tracing.workspace = true
 udev = { workspace = true, optional = true }
 

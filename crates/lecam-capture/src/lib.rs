@@ -1,17 +1,30 @@
 //! Camera capture backends and hotplug monitoring for LeCam.
 
+pub mod network;
+pub mod phone_link;
 pub mod pipewire;
+pub mod qr;
 pub mod synthetic;
 pub mod v4l2;
 pub mod v4l2_sys;
 
-use std::thread::JoinHandle;
+use std::{sync::Arc, thread::JoinHandle};
 
 use anyhow::Result;
 use crossbeam_channel::Receiver;
-use lecam_core::{ControlDesc, ControlFlags, DeviceId, DeviceInfo, FormatCaps, Frame, FrameFormat};
+use lecam_core::{
+    ControlDesc, ControlFlags, DeviceId, DeviceInfo, FormatCaps, Frame, FrameFormat,
+    NetworkCameraSpec,
+};
+use parking_lot::RwLock;
 
+pub use network::{NetworkCameraDevice, device_info_for_network};
+pub use phone_link::{
+    PHONE_LINK_DEVICE_ID, PhoneLinkDevice, PhoneLinkHub, PhoneLinkServer, is_adb_available,
+    phone_link_device_info,
+};
 pub use pipewire::{PipeWireNodeMatch, discover_pipewire_v4l2_nodes, find_pipewire_node_for_v4l2};
+pub use qr::QrMatrix;
 pub use synthetic::{SYNTHETIC_DEVICE_ID, SyntheticBackend, SyntheticDevice};
 pub use v4l2::{V4l2Backend, V4l2Device};
 
@@ -87,11 +100,14 @@ pub trait CaptureDevice: Send {
     fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle>;
 }
 
-/// Composite backend combining real V4L2 cameras with the optional synthetic test generator.
+/// Composite backend combining real V4L2 cameras, saved Network streams, optional Phone Link,
+/// and the optional synthetic test generator.
 pub struct CompositeCaptureBackend {
     v4l2: V4l2Backend,
     synthetic: SyntheticBackend,
     include_synthetic: bool,
+    network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
+    phone_hub: Option<PhoneLinkHub>,
 }
 
 impl CompositeCaptureBackend {
@@ -100,6 +116,22 @@ impl CompositeCaptureBackend {
             v4l2: V4l2Backend::new(),
             synthetic: SyntheticBackend,
             include_synthetic,
+            network_cameras: Arc::new(RwLock::new(Vec::new())),
+            phone_hub: None,
+        }
+    }
+
+    pub fn with_network_and_phone(
+        include_synthetic: bool,
+        network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
+        phone_hub: PhoneLinkHub,
+    ) -> Self {
+        Self {
+            v4l2: V4l2Backend::new(),
+            synthetic: SyntheticBackend,
+            include_synthetic,
+            network_cameras,
+            phone_hub: Some(phone_hub),
         }
     }
 }
@@ -107,6 +139,14 @@ impl CompositeCaptureBackend {
 impl CaptureBackend for CompositeCaptureBackend {
     fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
         let mut list = self.v4l2.enumerate()?;
+        for spec in self.network_cameras.read().iter() {
+            list.push(device_info_for_network(spec));
+        }
+        if let Some(hub) = &self.phone_hub
+            && (hub.connected_clients() > 0 || hub.frames_received() > 0)
+        {
+            list.push(phone_link_device_info(None));
+        }
         if self.include_synthetic || list.is_empty() {
             list.extend(self.synthetic.enumerate()?);
         }
@@ -116,6 +156,20 @@ impl CaptureBackend for CompositeCaptureBackend {
     fn open(&self, id: &DeviceId) -> Result<Box<dyn CaptureDevice>> {
         if id.as_str() == SYNTHETIC_DEVICE_ID || id.as_str() == "synthetic://0" {
             self.synthetic.open(id)
+        } else if id.as_str() == PHONE_LINK_DEVICE_ID {
+            let hub = self
+                .phone_hub
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Phone Link is not active"))?;
+            Ok(Box::new(hub.open_device()))
+        } else if let Some(spec) = self
+            .network_cameras
+            .read()
+            .iter()
+            .find(|s| &s.device_id() == id)
+            .cloned()
+        {
+            Ok(Box::new(NetworkCameraDevice::new(spec)))
         } else {
             self.v4l2.open(id)
         }

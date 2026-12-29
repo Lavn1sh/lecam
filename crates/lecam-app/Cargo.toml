@@ -18,6 +18,7 @@ clap.workspace = true
 gpui-kit.workspace = true
 gpui_renderer_wgpu = { workspace = true }
 image.workspace = true
+lecam-capture.workspace = true
 lecam-config.workspace = true
 lecam-core.workspace = true
 lecam-engine.workspace = true

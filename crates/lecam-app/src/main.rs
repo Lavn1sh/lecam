@@ -4,6 +4,7 @@ mod app;
 mod diagnostics;
 mod gallery;
 mod inspector;
+mod phone_modal;
 mod preview_sink;
 mod theme;
 

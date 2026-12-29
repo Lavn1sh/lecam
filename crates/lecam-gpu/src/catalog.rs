@@ -240,7 +240,7 @@ pub fn builtin_effects_catalog() -> Vec<EffectMeta> {
             params: vec![
                 ParamDesc {
                     key: "image_path".to_owned(),
-                    label: "Transparent Frame Image (PNG/WebP)".to_owned(),
+                    label: "Frame / Overlay Image".to_owned(),
                     kind: ParamKind::Path {
                         extension: "png".to_owned(),
                     },
