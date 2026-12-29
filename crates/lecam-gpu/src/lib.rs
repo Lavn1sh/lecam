@@ -5,7 +5,13 @@ pub mod decode;
 pub mod lut;
 pub mod user_shader;
 
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::Instant,
+};
 
 use anyhow::{Context, Result, bail};
 use bytemuck::{Pod, Zeroable};
@@ -349,13 +355,7 @@ pub struct GpuProcessor {
     lut_teal: (wgpu::TextureView, u32),
     lut_warm: (wgpu::TextureView, u32),
     custom_lut_cache: Option<(String, wgpu::TextureView, u32)>,
-    custom_overlay_cache: Option<(
-        String,
-        Option<std::time::SystemTime>,
-        wgpu::TextureView,
-        u32,
-        u32,
-    )>,
+    overlay_cache: HashMap<String, (Option<std::time::SystemTime>, wgpu::TextureView, u32, u32)>,
 
     planes: [Option<CachedPlaneTex>; 3],
     rgb_scratch: Vec<u8>,
@@ -596,7 +596,7 @@ impl GpuProcessor {
             lut_teal,
             lut_warm,
             custom_lut_cache: None,
-            custom_overlay_cache: None,
+            overlay_cache: HashMap::new(),
             planes: [None, None, None],
             rgb_scratch: Vec::new(),
             targets: None,
@@ -745,7 +745,8 @@ impl GpuProcessor {
             );
         }
 
-        // Pre-load any custom .cube LUT or PNG/WebP overlay referenced by active nodes before borrowing `self.targets`
+        // Pre-load any custom .cube LUT or PNG/WebP overlays referenced by active nodes before borrowing `self.targets`
+        let mut active_overlay_paths: HashSet<String> = HashSet::new();
         for node in &req.effects.nodes {
             if !node.enabled {
                 continue;
@@ -756,13 +757,18 @@ impl GpuProcessor {
                 && !path.is_empty()
             {
                 self.ensure_custom_lut(path);
-            } else if node.effect_id == "image_overlay"
-                && let Some(path) = node.params.get("image_path").and_then(|v| v.as_path())
+            } else if matches!(
+                node.effect_id.as_str(),
+                "watermark" | "frame_overlay" | "image_overlay"
+            ) && let Some(path) = node.params.get("image_path").and_then(|v| v.as_path())
                 && !path.is_empty()
             {
+                active_overlay_paths.insert(path.to_owned());
                 self.ensure_custom_overlay(path);
             }
         }
+        self.overlay_cache
+            .retain(|k, _| active_overlay_paths.contains(k));
 
         // 2. Effect chain ping-pong (plus software digital PTZ if active)
         let time_s = self.start_instant.elapsed().as_secs_f32();
@@ -1251,15 +1257,14 @@ impl GpuProcessor {
                     0.0,
                 ],
             ),
-            "image_overlay" => {
+            "watermark" | "frame_overlay" | "image_overlay" => {
                 let path = node
                     .params
                     .get("image_path")
                     .and_then(|v| v.as_path())
                     .unwrap_or("");
                 let (ov_ar, has_ov) = if !path.is_empty()
-                    && let Some((cached, _, view, ow, oh)) = &self.custom_overlay_cache
-                    && cached == path
+                    && let Some((_, view, ow, oh)) = self.overlay_cache.get(path)
                 {
                     overlay_view = view;
                     ((*ow as f32) / (*oh as f32).max(1.0), 1.0)
@@ -1267,15 +1272,15 @@ impl GpuProcessor {
                     (1.0, 0.0)
                 };
                 let frame_ar = (width as f32) / (height.max(1) as f32);
-                p1 = [f("opacity", 0.90), ov_ar, frame_ar, has_ov];
+                let (mode, default_opacity) = match node.effect_id.as_str() {
+                    "watermark" => (0.0, 0.90),
+                    "frame_overlay" => (1.0, 1.0),
+                    _ => (f("mode", 0.0), 0.90),
+                };
+                p1 = [f("opacity", default_opacity), ov_ar, frame_ar, has_ov];
                 (
                     15,
-                    [
-                        f("mode", 0.0),
-                        f("corner", 0.0),
-                        f("scale", 0.20),
-                        f("margin", 0.03),
-                    ],
+                    [mode, f("corner", 0.0), f("scale", 0.20), f("margin", 0.03)],
                 )
             }
             _ => return None,
@@ -1298,11 +1303,9 @@ impl GpuProcessor {
     fn ensure_custom_overlay(&mut self, path: &str) {
         let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
         if self
-            .custom_overlay_cache
-            .as_ref()
-            .is_some_and(|(cached_path, cached_mt, _, _, _)| {
-                cached_path == path && *cached_mt == mtime
-            })
+            .overlay_cache
+            .get(path)
+            .is_some_and(|(cached_mt, _, _, _)| *cached_mt == mtime)
         {
             return;
         }
@@ -1340,7 +1343,8 @@ impl GpuProcessor {
                 },
             );
             let view = tex.create_view(&Default::default());
-            self.custom_overlay_cache = Some((path.to_owned(), mtime, view, ow, oh));
+            self.overlay_cache
+                .insert(path.to_owned(), (mtime, view, ow, oh));
         }
     }
 

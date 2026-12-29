@@ -685,6 +685,10 @@ impl LeCamApp {
             )
             .when_some(details_body, |el, b| el.child(b));
 
+        let any_hw_modified = hw_controls
+            .iter()
+            .any(|c| c.flags.is_writable() && c.value != c.default);
+
         div()
             .v_flex()
             .gap_3()
@@ -706,6 +710,7 @@ impl LeCamApp {
                             Button::new("reset-all-ctrls")
                                 .xsmall()
                                 .ghost()
+                                .disabled(!any_hw_modified)
                                 .icon(IconName::RotateCcw)
                                 .label("Reset all")
                                 .on_click(cx.listener(|this, _, _, _| {
@@ -827,9 +832,10 @@ impl LeCamApp {
                                 Button::new(("fx-reset-node", inst_id as usize))
                                     .xsmall()
                                     .ghost()
+                                    .disabled(!node.enabled)
                                     .icon(IconName::RotateCcw)
                                     .tooltip("Reset effect parameters to defaults")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         if let (Some(n), Some(meta)) = (
                                             this.effects_chain
                                                 .nodes
@@ -838,8 +844,18 @@ impl LeCamApp {
                                             &meta_for_reset,
                                         ) {
                                             for p in &meta.params {
-                                                n.params
-                                                    .insert(p.key.clone(), p.kind.default_value());
+                                                let def = p.kind.default_value();
+                                                if let ParamValue::Path(ref def_p) = def
+                                                    && let Some(inp) = this
+                                                        .effect_path_inputs
+                                                        .get(&(inst_id, p.key.clone()))
+                                                {
+                                                    let s = def_p.clone();
+                                                    inp.update(cx, |st, cx| {
+                                                        st.set_value(s, window, cx);
+                                                    });
+                                                }
+                                                n.params.insert(p.key.clone(), def);
                                             }
                                             this.push_effects_chain(cx);
                                         }
@@ -882,6 +898,7 @@ impl LeCamApp {
                                 .tooltip("Remove effect")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.expanded_effects.remove(&inst_id);
+                                    this.effect_path_inputs.retain(|(id, _), _| *id != inst_id);
                                     this.effects_chain
                                         .nodes
                                         .retain(|n| n.instance_id != inst_id);
@@ -913,6 +930,8 @@ impl LeCamApp {
                         .cloned()
                         .unwrap_or_else(|| default_val.clone());
                     let is_default = param_is_default(&cur_val, &default_val);
+                    let (applicable, inactive_hint) = effect_param_applicable(node, &key);
+                    let param_enabled = node.enabled && applicable;
                     let key_reset = key.clone();
                     let def_reset = default_val.clone();
 
@@ -920,10 +939,19 @@ impl LeCamApp {
                         Button::new(("fx-p-reset", (inst_id as usize).wrapping_mul(53) + p_idx))
                             .xsmall()
                             .ghost()
-                            .disabled(!node.enabled || is_default)
+                            .disabled(!param_enabled || is_default)
                             .icon(IconName::RotateCcw)
                             .tooltip("Reset setting to default")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let ParamValue::Path(ref def_p) = def_reset
+                                    && let Some(inp) =
+                                        this.effect_path_inputs.get(&(inst_id, key_reset.clone()))
+                                {
+                                    let s = def_p.clone();
+                                    inp.update(cx, |st, cx| {
+                                        st.set_value(s, window, cx);
+                                    });
+                                }
                                 if let Some(n) = this
                                     .effects_chain
                                     .nodes
@@ -961,8 +989,19 @@ impl LeCamApp {
                                                     .h_flex()
                                                     .items_center()
                                                     .gap_1p5()
-                                                    .when(!is_default, |d| d.child(modified_dot()))
-                                                    .child(p.label.clone()),
+                                                    .when(!param_enabled, |d| d.text_color(muted))
+                                                    .when(!is_default && applicable, |d| {
+                                                        d.child(modified_dot())
+                                                    })
+                                                    .child(p.label.clone())
+                                                    .when_some(inactive_hint, |d, hint| {
+                                                        d.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(muted)
+                                                                .child(format!("({hint})")),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -977,7 +1016,7 @@ impl LeCamApp {
                                                     .child(reset_btn),
                                             ),
                                     )
-                                    .child(Slider::new(&sl).disabled(!node.enabled))
+                                    .child(Slider::new(&sl).disabled(!param_enabled))
                                     .into_any_element(),
                             );
                         }
@@ -995,8 +1034,19 @@ impl LeCamApp {
                                             .items_center()
                                             .gap_1p5()
                                             .text_xs()
-                                            .when(!is_default, |d| d.child(modified_dot()))
-                                            .child(p.label.clone()),
+                                            .when(!param_enabled, |d| d.text_color(muted))
+                                            .when(!is_default && applicable, |d| {
+                                                d.child(modified_dot())
+                                            })
+                                            .child(p.label.clone())
+                                            .when_some(inactive_hint, |d, hint| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(format!("({hint})")),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -1010,7 +1060,7 @@ impl LeCamApp {
                                                     (inst_id as usize).wrapping_mul(17) + key.len(),
                                                 ))
                                                 .checked(bv)
-                                                .disabled(!node.enabled)
+                                                .disabled(!param_enabled)
                                                 .accessibility_label(p.label.clone())
                                                 .on_click(cx.listener(
                                                     move |this, checked: &bool, _, cx| {
@@ -1043,10 +1093,12 @@ impl LeCamApp {
                                     let key_cb = key.clone();
                                     let b = Button::new((
                                         "fx-choice",
-                                        (inst_id as usize).wrapping_mul(97) + oi,
+                                        (inst_id as usize).wrapping_mul(97)
+                                            + p_idx.wrapping_mul(13)
+                                            + oi,
                                     ))
                                     .xsmall()
-                                    .disabled(!node.enabled)
+                                    .disabled(!param_enabled)
                                     .selected(sel)
                                     .label(opt_label.clone());
                                     let b = if sel { b.primary() } else { b.outline() };
@@ -1079,8 +1131,19 @@ impl LeCamApp {
                                                     .items_center()
                                                     .gap_1p5()
                                                     .text_xs()
-                                                    .when(!is_default, |d| d.child(modified_dot()))
-                                                    .child(p.label.clone()),
+                                                    .when(!param_enabled, |d| d.text_color(muted))
+                                                    .when(!is_default && applicable, |d| {
+                                                        d.child(modified_dot())
+                                                    })
+                                                    .child(p.label.clone())
+                                                    .when_some(inactive_hint, |d, hint| {
+                                                        d.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(muted)
+                                                                .child(format!("({hint})")),
+                                                        )
+                                                    }),
                                             )
                                             .child(reset_btn),
                                     )
@@ -1089,13 +1152,34 @@ impl LeCamApp {
                             );
                         }
                         ParamKind::Path { extension } => {
-                            let key_cb = key.clone();
+                            let cur_path = cur_val.as_path().unwrap_or("");
                             let is_cube = extension.eq_ignore_ascii_case("cube");
-                            let path_input = if is_cube {
-                                self.lut_path_input.clone()
+                            let placeholder = if is_cube {
+                                "Select a .cube LUT file"
+                            } else if node.effect_id == "frame_overlay" {
+                                "Select transparent PNG/WebP frame"
                             } else {
-                                self.overlay_path_input.clone()
+                                "Select PNG/WebP/JPEG logo"
                             };
+                            let prompt_title = if is_cube {
+                                "Select 3D LUT (.cube) File".to_owned()
+                            } else if node.effect_id == "frame_overlay" {
+                                "Select Transparent Frame Overlay Image".to_owned()
+                            } else {
+                                "Select Watermark Image".to_owned()
+                            };
+                            let path_input = self.ensure_effect_path_input(
+                                inst_id,
+                                &key,
+                                cur_path,
+                                placeholder,
+                                window,
+                                cx,
+                            );
+                            let key_browse = key.clone();
+                            let key_apply = key.clone();
+                            let input_for_apply = path_input.clone();
+                            let is_frame_overlay = node.effect_id == "frame_overlay";
                             param_rows.push(
                                 div()
                                     .v_flex()
@@ -1111,8 +1195,19 @@ impl LeCamApp {
                                                     .items_center()
                                                     .gap_1p5()
                                                     .text_xs()
-                                                    .when(!is_default, |d| d.child(modified_dot()))
-                                                    .child(p.label.clone()),
+                                                    .when(!param_enabled, |d| d.text_color(muted))
+                                                    .when(!is_default && applicable, |d| {
+                                                        d.child(modified_dot())
+                                                    })
+                                                    .child(p.label.clone())
+                                                    .when_some(inactive_hint, |d, hint| {
+                                                        d.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(muted)
+                                                                .child(format!("({hint})")),
+                                                        )
+                                                    }),
                                             )
                                             .child(reset_btn),
                                     )
@@ -1121,47 +1216,81 @@ impl LeCamApp {
                                             .h_flex()
                                             .items_center()
                                             .gap_1()
+                                            .child(text_input_box(
+                                                Input::new(&path_input)
+                                                    .small()
+                                                    .disabled(!param_enabled),
+                                            ))
                                             .child(
-                                                div()
-                                                    .flex_1()
-                                                    .child(Input::new(&path_input).small()),
+                                                Button::new((
+                                                    "browse-file-path",
+                                                    (inst_id as usize).wrapping_mul(31) + p_idx,
+                                                ))
+                                                .small()
+                                                .outline()
+                                                .disabled(!param_enabled)
+                                                .icon(IconName::FolderOpen)
+                                                .tooltip("Browse files")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.browse_effect_path(
+                                                            inst_id,
+                                                            key_browse.clone(),
+                                                            prompt_title.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                             )
                                             .child(
-                                                Button::new(("apply-file-path", inst_id as usize))
-                                                    .small()
-                                                    .outline()
-                                                    .label("Load")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            let p_str = if is_cube {
-                                                                this.lut_path_input
-                                                                    .read(cx)
-                                                                    .value()
-                                                                    .to_string()
-                                                            } else {
-                                                                this.overlay_path_input
-                                                                    .read(cx)
-                                                                    .value()
-                                                                    .to_string()
-                                                            };
-                                                            if let Some(n) = this
-                                                                .effects_chain
-                                                                .nodes
-                                                                .iter_mut()
-                                                                .find(|n| n.instance_id == inst_id)
-                                                            {
-                                                                n.params.insert(
-                                                                    key_cb.clone(),
-                                                                    ParamValue::Path(
-                                                                        p_str.trim().to_owned(),
-                                                                    ),
-                                                                );
-                                                                this.push_effects_chain(cx);
-                                                            }
-                                                        },
-                                                    )),
+                                                Button::new((
+                                                    "apply-file-path",
+                                                    (inst_id as usize).wrapping_mul(31) + p_idx,
+                                                ))
+                                                .small()
+                                                .outline()
+                                                .disabled(!param_enabled)
+                                                .label("Load")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let p_str = input_for_apply
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_owned();
+                                                    if !p_str.is_empty()
+                                                        && !std::path::Path::new(&p_str).is_file()
+                                                    {
+                                                        this.show_toast(
+                                                            format!("File not found: {p_str}"),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                        return;
+                                                    }
+                                                    if let Some(n) = this
+                                                        .effects_chain
+                                                        .nodes
+                                                        .iter_mut()
+                                                        .find(|n| n.instance_id == inst_id)
+                                                    {
+                                                        n.params.insert(
+                                                            key_apply.clone(),
+                                                            ParamValue::Path(p_str),
+                                                        );
+                                                        this.push_effects_chain(cx);
+                                                    }
+                                                })),
                                             ),
                                     )
+                                    .when(is_frame_overlay, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("Use a PNG/WebP with a transparent center (opaque images cover the whole video)."),
+                                        )
+                                    })
                                     .into_any_element(),
                             );
                         }
@@ -1295,6 +1424,7 @@ impl LeCamApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.effects_chain.nodes.clear();
                                             this.expanded_effects.clear();
+                                            this.effect_path_inputs.clear();
                                             this.show_effect_library = true;
                                             this.push_effects_chain(cx);
                                         })),
@@ -1391,6 +1521,7 @@ impl LeCamApp {
         let pw_on = self.vcam_spec.enable_pipewire;
         let pw_live = self.vcam_state.pipewire_active;
         let lb_on = self.vcam_spec.enable_v4l2loopback;
+        let vcam_any_enabled = pw_on || lb_on;
         let vcam_paused = self.vcam_spec.paused;
         let loopbacks = self.vcam_state.available_loopbacks.clone();
         let lb_mod_installed = self.vcam_state.loopback_module_installed;
@@ -1659,10 +1790,27 @@ impl LeCamApp {
                     .h_flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().child("Pause feed (privacy slate)"))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .when(!vcam_any_enabled, |d| d.text_color(muted))
+                            .child("Pause feed (privacy slate)")
+                            .when(!vcam_any_enabled, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("(start VCam first)"),
+                                )
+                            }),
+                    )
                     .child(
                         Switch::new("vcam-pause-sw")
                             .checked(vcam_paused)
+                            .disabled(!vcam_any_enabled)
                             .accessibility_label("Pause virtual camera feed")
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.vcam_spec.paused = *checked;
@@ -1716,7 +1864,19 @@ impl LeCamApp {
                             .h_flex()
                             .items_center()
                             .gap_1()
-                            .child(div().flex_1().child(Input::new(&self.paused_slate_input).small()))
+                            .child(text_input_box(
+                                Input::new(&self.paused_slate_input).small(),
+                            ))
+                            .child(
+                                Button::new("browse-slate-img")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::FolderOpen)
+                                    .tooltip("Browse for image file")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_privacy_slate_image(window, cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("apply-slate-img")
                                     .small()
@@ -1918,6 +2078,9 @@ impl LeCamApp {
                             let b = if sel { b.primary() } else { b.outline() };
                             b.on_click(cx.listener(move |this, _, _, cx| {
                                 this.record_spec.container = c;
+                                if !codec_supported_for_container(c, this.record_spec.codec) {
+                                    this.record_spec.codec = VideoCodecPref::Auto;
+                                }
                                 this.push_record_spec(cx);
                             }))
                         }),
@@ -2008,6 +2171,8 @@ impl LeCamApp {
                     .child(div().h_flex().flex_wrap().gap_1().children(
                         codecs.into_iter().enumerate().map(|(i, c)| {
                             let sel = self.record_spec.codec == c;
+                            let compat =
+                                codec_supported_for_container(self.record_spec.container, c);
                             let short = match c {
                                 VideoCodecPref::Auto => "Auto HW",
                                 VideoCodecPref::H264 => "H.264",
@@ -2015,11 +2180,14 @@ impl LeCamApp {
                                 VideoCodecPref::Av1 => "AV1",
                                 VideoCodecPref::Vp9 => "VP9",
                             };
-                            let b = Button::new(("rec-codec", i))
+                            let mut b = Button::new(("rec-codec", i))
                                 .xsmall()
-                                .disabled(is_rec)
+                                .disabled(is_rec || !compat)
                                 .selected(sel)
                                 .label(short);
+                            if !compat {
+                                b = b.tooltip("Not supported in WebM container");
+                            }
                             let b = if sel { b.primary() } else { b.outline() };
                             b.on_click(cx.listener(move |this, _, _, cx| {
                                 this.record_spec.codec = c;
@@ -2070,7 +2238,39 @@ impl LeCamApp {
                     .collect();
                 el.child(div().h_flex().flex_wrap().gap_1().children(pills))
                     // Quick one-click studio audio presets
-                    .child(
+                    .child({
+                        let rs = &self.record_spec;
+                        let is_natural = rs.noise_filter_enabled
+                            && rs.noise_highpass_hz == 85
+                            && rs.noise_threshold_db == -42
+                            && rs.noise_reduction_ratio == 3
+                            && !rs.vocal_compressor_enabled
+                            && rs.limiter_enabled;
+                        let is_broadcast = rs.noise_filter_enabled
+                            && rs.noise_highpass_hz == 85
+                            && rs.noise_threshold_db == -38
+                            && rs.noise_reduction_ratio == 6
+                            && rs.vocal_compressor_enabled
+                            && rs.limiter_enabled;
+                        let is_noisy = rs.noise_filter_enabled
+                            && rs.noise_highpass_hz == 100
+                            && rs.noise_threshold_db == -34
+                            && rs.noise_reduction_ratio == 12
+                            && rs.vocal_compressor_enabled
+                            && rs.limiter_enabled;
+                        let is_raw = !rs.noise_filter_enabled
+                            && !rs.vocal_compressor_enabled
+                            && !rs.limiter_enabled;
+
+                        let mk_preset_btn = |id: &'static str, lbl: &'static str, sel: bool| {
+                            let b = Button::new(id)
+                                .xsmall()
+                                .disabled(is_rec)
+                                .selected(sel)
+                                .label(lbl);
+                            if sel { b.primary() } else { b.outline() }
+                        };
+
                         div()
                             .v_flex()
                             .gap_1()
@@ -2081,11 +2281,7 @@ impl LeCamApp {
                                     .flex_wrap()
                                     .gap_1()
                                     .child(
-                                        Button::new("aud-preset-natural")
-                                            .xsmall()
-                                            .outline()
-                                            .disabled(is_rec)
-                                            .label("Natural")
+                                        mk_preset_btn("aud-preset-natural", "Natural", is_natural)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.record_spec.noise_filter_enabled = true;
                                                 this.record_spec.noise_highpass_hz = 85;
@@ -2097,12 +2293,13 @@ impl LeCamApp {
                                             })),
                                     )
                                     .child(
-                                        Button::new("aud-preset-broadcast")
-                                            .xsmall()
-                                            .outline()
-                                            .disabled(is_rec)
-                                            .label("Broadcast")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        mk_preset_btn(
+                                            "aud-preset-broadcast",
+                                            "Broadcast",
+                                            is_broadcast,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 this.record_spec.noise_filter_enabled = true;
                                                 this.record_spec.noise_highpass_hz = 85;
                                                 this.record_spec.noise_threshold_db = -38;
@@ -2110,14 +2307,11 @@ impl LeCamApp {
                                                 this.record_spec.vocal_compressor_enabled = true;
                                                 this.record_spec.limiter_enabled = true;
                                                 this.push_record_spec(cx);
-                                            })),
+                                            }),
+                                        ),
                                     )
                                     .child(
-                                        Button::new("aud-preset-noisy")
-                                            .xsmall()
-                                            .outline()
-                                            .disabled(is_rec)
-                                            .label("Noisy room")
+                                        mk_preset_btn("aud-preset-noisy", "Noisy room", is_noisy)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.record_spec.noise_filter_enabled = true;
                                                 this.record_spec.noise_highpass_hz = 100;
@@ -2129,20 +2323,17 @@ impl LeCamApp {
                                             })),
                                     )
                                     .child(
-                                        Button::new("aud-preset-raw")
-                                            .xsmall()
-                                            .outline()
-                                            .disabled(is_rec)
-                                            .label("Raw")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        mk_preset_btn("aud-preset-raw", "Raw", is_raw).on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 this.record_spec.noise_filter_enabled = false;
                                                 this.record_spec.vocal_compressor_enabled = false;
                                                 this.record_spec.limiter_enabled = false;
                                                 this.push_record_spec(cx);
-                                            })),
+                                            }),
+                                        ),
                                     ),
-                            ),
-                    )
+                            )
+                    })
                     // Noise filter / denoiser section
                     .child(
                         div()
@@ -2863,7 +3054,11 @@ impl LeCamApp {
                             .h_flex()
                             .items_center()
                             .gap_1p5()
-                            .child(div().flex_1().child(Input::new(&preset_input).small()))
+                            .child(text_input_box(
+                                Input::new(&preset_input)
+                                    .small()
+                                    .disabled(self.active_device.is_none()),
+                            ))
                             .child(
                                 Button::new("save-preset-btn")
                                     .small()
@@ -2962,6 +3157,86 @@ impl LeCamApp {
     }
 }
 
+/// Wraps a GPUI `Input` in the `LeCamTextInput` key context so single-letter studio
+/// shortcuts (`r`, `v`, `m`, `b`, `f`, `h`, `g`, `space`, arrows) never intercept typing.
+fn text_input_box(input: Input) -> Div {
+    div().flex_1().key_context("LeCamTextInput").child(input)
+}
+
+fn codec_supported_for_container(container: ContainerFormat, codec: VideoCodecPref) -> bool {
+    match container {
+        ContainerFormat::Webm => matches!(
+            codec,
+            VideoCodecPref::Auto | VideoCodecPref::Av1 | VideoCodecPref::Vp9
+        ),
+        ContainerFormat::Mkv | ContainerFormat::Mp4 => true,
+    }
+}
+
+/// Determines whether a parameter on an effect node currently affects the output,
+/// returning `(is_applicable, optional_short_reason_when_inactive)`.
+fn effect_param_applicable(node: &EffectNodeSpec, key: &str) -> (bool, Option<&'static str>) {
+    let f = |k: &str, def: f32| node.params.get(k).and_then(|v| v.as_f32()).unwrap_or(def);
+    let has_image = node
+        .params
+        .get("image_path")
+        .and_then(|v| v.as_path())
+        .is_some_and(|p| !p.trim().is_empty());
+
+    match (node.effect_id.as_str(), key) {
+        ("lut_3d", "cube_path") => {
+            let is_custom = node
+                .params
+                .get("preset")
+                .and_then(|v| v.as_choice())
+                .unwrap_or(0)
+                == 2;
+            (is_custom, (!is_custom).then_some("custom preset only"))
+        }
+        ("watermark", "corner" | "scale" | "margin" | "opacity") => {
+            (has_image, (!has_image).then_some("select image first"))
+        }
+        ("frame_overlay", "opacity") => (has_image, (!has_image).then_some("select image first")),
+        ("image_overlay", "corner" | "scale" | "margin") => {
+            if !has_image {
+                (false, Some("select image first"))
+            } else {
+                let is_corner = node
+                    .params
+                    .get("mode")
+                    .and_then(|v| v.as_choice())
+                    .unwrap_or(0)
+                    == 0;
+                (is_corner, (!is_corner).then_some("corner mode only"))
+            }
+        }
+        ("image_overlay", "mode" | "opacity") => {
+            (has_image, (!has_image).then_some("select image first"))
+        }
+        ("geometry_ptz", "pan" | "tilt") => {
+            let zoomed = f("zoom", 1.0) > 1.001;
+            (zoomed, (!zoomed).then_some("zoom > 1×"))
+        }
+        ("vignette", "softness") => {
+            let active = f("intensity", 0.45) > 0.001;
+            (active, (!active).then_some("intensity > 0"))
+        }
+        ("sharpen", "radius") => {
+            let active = f("amount", 0.8) > 0.001;
+            (active, (!active).then_some("amount > 0"))
+        }
+        ("denoise", "edge_threshold") => {
+            let active = f("strength", 0.65) > 0.001;
+            (active, (!active).then_some("strength > 0"))
+        }
+        ("monochrome", "style") => {
+            let active = f("strength", 1.0) > 0.001;
+            (active, (!active).then_some("blend > 0"))
+        }
+        _ => (true, None),
+    }
+}
+
 /// Subtle warm gold indicator dot showing that a setting has been modified from its default.
 pub(crate) fn modified_dot() -> Div {
     div().size(px(6.0)).rounded_full().bg(rgb(0xe9c16c))
@@ -2996,4 +3271,96 @@ pub(crate) fn section_card<T>(cx: &Context<T>, title: &str) -> Div {
                 .text_color(fg)
                 .child(title.to_owned()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use lecam_core::{ContainerFormat, EffectNodeSpec, ParamValue, VideoCodecPref};
+
+    use super::{codec_supported_for_container, effect_param_applicable};
+
+    fn make_node(effect_id: &str, params: Vec<(&str, ParamValue)>) -> EffectNodeSpec {
+        let mut map = BTreeMap::new();
+        for (k, v) in params {
+            map.insert(k.to_owned(), v);
+        }
+        EffectNodeSpec {
+            instance_id: 1,
+            effect_id: effect_id.to_owned(),
+            enabled: true,
+            params: map,
+        }
+    }
+
+    #[test]
+    fn watermark_disables_controls_until_image_selected() {
+        let empty = make_node(
+            "watermark",
+            vec![("image_path", ParamValue::Path("".into()))],
+        );
+        assert!(!effect_param_applicable(&empty, "corner").0);
+        assert!(!effect_param_applicable(&empty, "scale").0);
+        assert!(!effect_param_applicable(&empty, "margin").0);
+        assert!(!effect_param_applicable(&empty, "opacity").0);
+        assert!(effect_param_applicable(&empty, "image_path").0);
+
+        let loaded = make_node(
+            "watermark",
+            vec![("image_path", ParamValue::Path("/tmp/logo.png".into()))],
+        );
+        assert!(effect_param_applicable(&loaded, "corner").0);
+        assert!(effect_param_applicable(&loaded, "scale").0);
+        assert!(effect_param_applicable(&loaded, "margin").0);
+        assert!(effect_param_applicable(&loaded, "opacity").0);
+    }
+
+    #[test]
+    fn lut_disables_cube_path_unless_custom_preset() {
+        let built_in = make_node("lut_3d", vec![("preset", ParamValue::Choice(0))]);
+        assert!(!effect_param_applicable(&built_in, "cube_path").0);
+
+        let custom = make_node("lut_3d", vec![("preset", ParamValue::Choice(2))]);
+        assert!(effect_param_applicable(&custom, "cube_path").0);
+    }
+
+    #[test]
+    fn geometry_ptz_disables_pan_tilt_at_1x_zoom() {
+        let z1 = make_node("geometry_ptz", vec![("zoom", ParamValue::Float(1.0))]);
+        assert!(!effect_param_applicable(&z1, "pan").0);
+        assert!(!effect_param_applicable(&z1, "tilt").0);
+
+        let z2 = make_node("geometry_ptz", vec![("zoom", ParamValue::Float(1.5))]);
+        assert!(effect_param_applicable(&z2, "pan").0);
+        assert!(effect_param_applicable(&z2, "tilt").0);
+    }
+
+    #[test]
+    fn webm_disallows_h264_and_hevc() {
+        assert!(codec_supported_for_container(
+            ContainerFormat::Webm,
+            VideoCodecPref::Auto
+        ));
+        assert!(codec_supported_for_container(
+            ContainerFormat::Webm,
+            VideoCodecPref::Vp9
+        ));
+        assert!(codec_supported_for_container(
+            ContainerFormat::Webm,
+            VideoCodecPref::Av1
+        ));
+        assert!(!codec_supported_for_container(
+            ContainerFormat::Webm,
+            VideoCodecPref::H264
+        ));
+        assert!(!codec_supported_for_container(
+            ContainerFormat::Webm,
+            VideoCodecPref::Hevc
+        ));
+        assert!(codec_supported_for_container(
+            ContainerFormat::Mkv,
+            VideoCodecPref::H264
+        ));
+    }
 }

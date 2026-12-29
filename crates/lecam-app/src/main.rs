@@ -59,17 +59,49 @@ fn main() {
             gpui_kit::init(cx);
 
             cx.bind_keys([
-                KeyBinding::new("space", TakeSnapshotAction, Some("LeCamRoot")),
-                KeyBinding::new("r", ToggleRecordAction, Some("LeCamRoot")),
-                KeyBinding::new("v", ToggleVcamAction, Some("LeCamRoot")),
-                KeyBinding::new("m", ToggleMirrorAction, Some("LeCamRoot")),
-                KeyBinding::new("b", ToggleSplitCompareAction, Some("LeCamRoot")),
-                KeyBinding::new("f", ToggleCompactAction, Some("LeCamRoot")),
-                KeyBinding::new("h", ToggleHudAction, Some("LeCamRoot")),
-                KeyBinding::new("g", ToggleGalleryAction, Some("LeCamRoot")),
+                KeyBinding::new(
+                    "space",
+                    TakeSnapshotAction,
+                    Some("LeCamRoot && !LeCamTextInput"),
+                ),
+                KeyBinding::new(
+                    "r",
+                    ToggleRecordAction,
+                    Some("LeCamRoot && !LeCamTextInput"),
+                ),
+                KeyBinding::new("v", ToggleVcamAction, Some("LeCamRoot && !LeCamTextInput")),
+                KeyBinding::new(
+                    "m",
+                    ToggleMirrorAction,
+                    Some("LeCamRoot && !LeCamTextInput"),
+                ),
+                KeyBinding::new(
+                    "b",
+                    ToggleSplitCompareAction,
+                    Some("LeCamRoot && !LeCamTextInput"),
+                ),
+                KeyBinding::new(
+                    "f",
+                    ToggleCompactAction,
+                    Some("LeCamRoot && !LeCamTextInput"),
+                ),
+                KeyBinding::new("h", ToggleHudAction, Some("LeCamRoot && !LeCamTextInput")),
+                KeyBinding::new(
+                    "g",
+                    ToggleGalleryAction,
+                    Some("LeCamRoot && !LeCamTextInput"),
+                ),
                 KeyBinding::new("escape", CloseOverlayAction, Some("LeCamRoot")),
-                KeyBinding::new("left", GalleryPrevAction, Some("LeCamRoot")),
-                KeyBinding::new("right", GalleryNextAction, Some("LeCamRoot")),
+                KeyBinding::new(
+                    "left",
+                    GalleryPrevAction,
+                    Some("LeCamRoot && !LeCamTextInput"),
+                ),
+                KeyBinding::new(
+                    "right",
+                    GalleryNextAction,
+                    Some("LeCamRoot && !LeCamTextInput"),
+                ),
                 KeyBinding::new("ctrl-q", QuitAction, None),
             ]);
 

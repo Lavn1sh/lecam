@@ -127,12 +127,35 @@ pub struct LeCamApp {
     _window_bounds_sub: Subscription,
 
     pub(crate) preset_name_input: Entity<InputState>,
-    pub(crate) lut_path_input: Entity<InputState>,
-    pub(crate) overlay_path_input: Entity<InputState>,
     pub(crate) paused_slate_input: Entity<InputState>,
+    pub(crate) effect_path_inputs: HashMap<(u64, String), Entity<InputState>>,
     control_sliders: HashMap<u32, (Entity<SliderState>, Subscription)>,
     effect_sliders: HashMap<(u64, String), (Entity<SliderState>, Subscription)>,
     noise_threshold_slider: Option<(Entity<SliderState>, Subscription)>,
+}
+
+/// Migrates legacy combined `"image_overlay"` nodes from older presets into the
+/// separate `"watermark"` or `"frame_overlay"` effects based on their saved `mode`.
+fn migrate_legacy_overlay_nodes(chain: &mut EffectChainSpec) {
+    for node in &mut chain.nodes {
+        if node.effect_id == "image_overlay" {
+            let is_full = node
+                .params
+                .get("mode")
+                .and_then(|v| v.as_choice())
+                .unwrap_or(0)
+                == 1;
+            node.params.remove("mode");
+            if is_full {
+                node.effect_id = "frame_overlay".to_owned();
+                node.params.remove("corner");
+                node.params.remove("scale");
+                node.params.remove("margin");
+            } else {
+                node.effect_id = "watermark".to_owned();
+            }
+        }
+    }
 }
 
 /// Trims redundant UVC card suffixes such as `"HP TrueVision HD Camera: HP Tru"` -> `"HP TrueVision HD Camera"`.
@@ -176,10 +199,7 @@ impl LeCamApp {
         sink.sync_gpu_context(&engine);
 
         let logo_image = Arc::new(Image::from_bytes(ImageFormat::Png, LECAM_MARK_PNG.to_vec()));
-        let preset_name_input = cx.new(|cx| InputState::new(window, cx));
-        let lut_path_input = cx.new(|cx| InputState::new(window, cx));
-        let overlay_path_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/logo.png"));
+        let preset_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
         let initial_slate = settings
             .vcam
             .paused_image_path
@@ -328,9 +348,8 @@ impl LeCamApp {
             window_size: initial_window_size,
             _window_bounds_sub: window_bounds_sub,
             preset_name_input,
-            lut_path_input,
-            overlay_path_input,
             paused_slate_input,
+            effect_path_inputs: HashMap::new(),
             control_sliders: HashMap::new(),
             effect_sliders: HashMap::new(),
             noise_threshold_slider: None,
@@ -448,6 +467,8 @@ impl LeCamApp {
                 self.controls = controls;
                 self.presets = presets;
                 self.active_preset = active_preset;
+                let mut effects = effects;
+                migrate_legacy_overlay_nodes(&mut effects);
                 self.next_effect_instance_id = effects
                     .nodes
                     .iter()
@@ -459,6 +480,7 @@ impl LeCamApp {
                 self.effects_chain = effects;
                 self.control_sliders.clear();
                 self.effect_sliders.clear();
+                self.effect_path_inputs.clear();
                 self.last_measured_fps = None;
             }
             Event::Closed => {
@@ -507,8 +529,15 @@ impl LeCamApp {
             Event::EffectsCatalogChanged(cat) => {
                 self.effects_catalog = cat;
             }
-            Event::EffectsChainChanged(chain) => {
+            Event::EffectsChainChanged(mut chain) => {
+                migrate_legacy_overlay_nodes(&mut chain);
                 self.effects_chain = chain;
+                self.effect_path_inputs.retain(|(id, _), _| {
+                    self.effects_chain
+                        .nodes
+                        .iter()
+                        .any(|n| n.instance_id == *id)
+                });
             }
             Event::SnapshotCountdown(sec) => {
                 self.snapshot_countdown = Some(sec);
@@ -721,6 +750,144 @@ impl LeCamApp {
         });
         self.noise_threshold_slider = Some((entity.clone(), sub));
         entity
+    }
+
+    pub(crate) fn ensure_effect_path_input(
+        &mut self,
+        instance_id: u64,
+        key: &str,
+        current_path: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let map_key = (instance_id, key.to_owned());
+        if let Some(entity) = self.effect_path_inputs.get(&map_key) {
+            return entity.clone();
+        }
+        let init_val = current_path.to_owned();
+        let ph = placeholder.to_owned();
+        let entity = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(ph);
+            if !init_val.is_empty() {
+                st.set_value(init_val, window, cx);
+            }
+            st
+        });
+        self.effect_path_inputs.insert(map_key, entity.clone());
+        entity
+    }
+
+    pub(crate) fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        if self
+            .preset_name_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .paused_slate_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return true;
+        }
+        self.effect_path_inputs
+            .values()
+            .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(crate) fn browse_privacy_slate_image(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Privacy Slate Image".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        let path_str = path.display().to_string();
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_owned();
+                        app.vcam_spec.paused_image_path = Some(path);
+                        app.paused_slate_input.update(cx, |st, cx| {
+                            st.set_value(path_str, window, cx);
+                        });
+                        app.engine
+                            .send(Command::SetVirtualCam(app.vcam_spec.clone()));
+                        app.show_toast(format!("Privacy slate image set: {name}"), false, cx);
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = this.update_in(cx, |app, _, cx| {
+                    app.show_toast(format!("Could not open file picker: {err}"), true, cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    pub(crate) fn browse_effect_path(
+        &mut self,
+        instance_id: u64,
+        key: String,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        let path_str = path.display().to_string();
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                            .to_owned();
+                        if let Some(inp) = app.effect_path_inputs.get(&(instance_id, key.clone())) {
+                            inp.update(cx, |st, cx| {
+                                st.set_value(path_str.clone(), window, cx);
+                            });
+                        }
+                        if let Some(node) = app
+                            .effects_chain
+                            .nodes
+                            .iter_mut()
+                            .find(|n| n.instance_id == instance_id)
+                        {
+                            node.params.insert(key, ParamValue::Path(path_str));
+                            app.push_effects_chain(cx);
+                            app.show_toast(format!("Loaded: {name}"), false, cx);
+                        }
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = this.update_in(cx, |app, _, cx| {
+                    app.show_toast(format!("Could not open file picker: {err}"), true, cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
     }
 
     fn trigger_snapshot(&self) {
@@ -2077,35 +2244,61 @@ impl Render for LeCamApp {
         div()
             .key_context("LeCamRoot")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &TakeSnapshotAction, _, _| {
+            .on_action(cx.listener(|this, _: &TakeSnapshotAction, window, cx| {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
                 this.trigger_snapshot();
             }))
-            .on_action(cx.listener(|this, _: &ToggleRecordAction, _, _| {
+            .on_action(cx.listener(|this, _: &ToggleRecordAction, window, cx| {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
                 this.toggle_recording();
             }))
-            .on_action(cx.listener(|this, _: &ToggleVcamAction, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleVcamAction, window, cx| {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
                 this.toggle_quick_vcam(cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleMirrorAction, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleMirrorAction, window, cx| {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
                 this.effects_chain.mirror_horizontal = !this.effects_chain.mirror_horizontal;
                 this.push_effects_chain(cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleSplitCompareAction, _, cx| {
-                this.effects_chain.split_compare = !this.effects_chain.split_compare;
-                this.push_effects_chain(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleCompactAction, _, cx| {
+            .on_action(
+                cx.listener(|this, _: &ToggleSplitCompareAction, window, cx| {
+                    if this.is_text_input_focused(window, cx) {
+                        return;
+                    }
+                    this.effects_chain.split_compare = !this.effects_chain.split_compare;
+                    this.push_effects_chain(cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ToggleCompactAction, window, cx| {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
                 this.compact_mode = !this.compact_mode;
                 this.persist_ui_prefs();
                 this.sync_mic_monitor();
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleHudAction, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleHudAction, window, cx| {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
                 this.show_hud = !this.show_hud;
                 this.persist_ui_prefs();
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleGalleryAction, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleGalleryAction, window, cx| {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
                 this.gallery_open = !this.gallery_open;
                 if this.gallery_open {
                     this.refresh_recent_captures();
@@ -2113,7 +2306,11 @@ impl Render for LeCamApp {
                 }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &CloseOverlayAction, _, cx| {
+            .on_action(cx.listener(|this, _: &CloseOverlayAction, window, cx| {
+                if this.is_text_input_focused(window, cx) {
+                    window.focus(&this.focus_handle, cx);
+                    return;
+                }
                 if this.close_prompt_open {
                     this.close_prompt_open = false;
                     cx.notify();
@@ -2122,10 +2319,16 @@ impl Render for LeCamApp {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &GalleryPrevAction, _, cx| {
+            .on_action(cx.listener(|this, _: &GalleryPrevAction, window, cx| {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
                 this.gallery_step(-1, cx);
             }))
-            .on_action(cx.listener(|this, _: &GalleryNextAction, _, cx| {
+            .on_action(cx.listener(|this, _: &GalleryNextAction, window, cx| {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
                 this.gallery_step(1, cx);
             }))
             .on_action(cx.listener(|this, _: &QuitAction, _, cx| {
