@@ -12,7 +12,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lecam_config::PanelSide;
+use lecam_config::{ColorSchemeId, PanelSide};
 use lecam_core::{ControlGroup, EffectNodeSpec};
 use lecam_engine::Command;
 
@@ -23,7 +23,7 @@ use crate::{
     keybinds::format_keycap_display,
     phone_modal::PhoneModalTab,
     settings_modal::{SettingsSection, SettingsTab},
-    theme::{apply_studio_theme, apply_ui_font_scale},
+    theme::apply_ui_font_scale,
 };
 
 #[derive(Clone, Debug)]
@@ -63,6 +63,8 @@ enum SearchTarget {
     ActionToggleCompact,
     ActionToggleGallery,
     ActionToggleTheme,
+    ActionSetColorScheme(ColorSchemeId),
+    ActionCycleColorScheme,
     ActionTogglePanelSide,
     ActionAdjustFontScale(f32),
     ActionToggleCameraConn,
@@ -465,19 +467,57 @@ impl LeCamApp {
         });
         items.push(SearchItem {
             title: "Switch Dark / Light Theme".to_owned(),
-            subtitle: "Toggle between pure-black dark mode and warm off-white light mode"
-                .to_owned(),
+            subtitle: "Toggle between Dark and Light mode for the active color scheme".to_owned(),
             category: "Action",
-            keywords: "theme appearance dark light mode gold color".to_owned(),
+            keywords: "theme appearance dark light mode switch toggle".to_owned(),
             icon: if self.dark_mode {
                 IconName::Sun
             } else {
                 IconName::Moon
             },
-            shortcut_action: None,
+            shortcut_action: Some("toggle_theme"),
             active_badge: None,
             target: SearchTarget::ActionToggleTheme,
         });
+        items.push(SearchItem {
+            title: "Cycle Color Scheme".to_owned(),
+            subtitle: format!(
+                "Step to the next palette (currently {})",
+                self.color_scheme.label()
+            ),
+            category: "Action",
+            keywords: "color scheme palette theme cycle gruvbox catppuccin nord custom".to_owned(),
+            icon: IconName::Sparkles,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::ActionCycleColorScheme,
+        });
+        for &scheme in ColorSchemeId::ALL {
+            let active = self.color_scheme == scheme;
+            let extra_kw = if scheme == ColorSchemeId::Custom {
+                "custom theme.toml matugen noctalia pywal wallpaper dynamic colors"
+            } else {
+                "color scheme theme palette dark light"
+            };
+            items.push(SearchItem {
+                title: format!("Color Scheme: {}", scheme.label()),
+                subtitle: if scheme == ColorSchemeId::Custom {
+                    "Apply live-reloaded custom colors from ~/.config/lecam/theme.toml".to_owned()
+                } else {
+                    format!(
+                        "Switch to {} ({} mode)",
+                        scheme.label(),
+                        if self.dark_mode { "Dark" } else { "Light" }
+                    )
+                },
+                category: "Theme",
+                keywords: format!("{} {}", scheme.label().to_ascii_lowercase(), extra_kw),
+                icon: IconName::Sparkles,
+                shortcut_action: None,
+                active_badge: active.then_some("Active"),
+                target: SearchTarget::ActionSetColorScheme(scheme),
+            });
+        }
         items.push(SearchItem {
             title: "Performance Overlay (HUD)".to_owned(),
             subtitle: "Toggle live FPS, latency, and GPU timing telemetry".to_owned(),
@@ -989,9 +1029,13 @@ impl LeCamApp {
                 }
             }
             SearchTarget::ActionToggleTheme => {
-                self.dark_mode = !self.dark_mode;
-                apply_studio_theme(self.dark_mode, Some(window), cx);
-                self.persist_ui_prefs();
+                self.toggle_dark_light_theme(Some(window), cx);
+            }
+            SearchTarget::ActionSetColorScheme(scheme) => {
+                self.set_color_scheme(scheme, Some(window), cx);
+            }
+            SearchTarget::ActionCycleColorScheme => {
+                self.cycle_color_scheme(Some(window), cx);
             }
             SearchTarget::ActionTogglePanelSide => {
                 self.panel_side = match self.panel_side {

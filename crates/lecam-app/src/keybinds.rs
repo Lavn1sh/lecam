@@ -11,7 +11,8 @@ use lecam_config::CustomShortcut;
 use crate::app::{
     CloseOverlayAction, GalleryNextAction, GalleryPrevAction, OpenSearchAction, OpenSettingsAction,
     QuitAction, TakeSnapshotAction, ToggleCompactAction, ToggleGalleryAction, ToggleHudAction,
-    ToggleMirrorAction, ToggleRecordAction, ToggleSplitCompareAction, ToggleVcamAction,
+    ToggleMirrorAction, ToggleRecordAction, ToggleSplitCompareAction, ToggleThemeAction,
+    ToggleVcamAction,
 };
 
 /// Snapshot of GPUI Kit's internal keybindings captured right after `gpui_kit::init(cx)`
@@ -158,6 +159,14 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         context: GALLERY_NAV_CTX,
     },
     ShortcutMeta {
+        id: "toggle_theme",
+        label: "Toggle Dark / Light Mode",
+        description: "Switch between Dark and Light variants of the active color scheme",
+        category: ShortcutCategory::Navigation,
+        default_key: "alt-t",
+        context: GLOBAL_CTX,
+    },
+    ShortcutMeta {
         id: "quit",
         label: "Quit LeCam",
         description: "Save preferences and exit immediately",
@@ -181,6 +190,7 @@ fn boxed_action_for_id(id: &str) -> Option<Box<dyn Action>> {
         "gallery" => Box::new(ToggleGalleryAction),
         "gallery_prev" => Box::new(GalleryPrevAction),
         "gallery_next" => Box::new(GalleryNextAction),
+        "toggle_theme" => Box::new(ToggleThemeAction),
         "quit" => Box::new(QuitAction),
         _ => return None,
     })

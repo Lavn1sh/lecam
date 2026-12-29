@@ -4343,6 +4343,7 @@ dependencies = [
  "lecam-engine",
  "lecam-gpu",
  "lecam-output",
+ "notify 8.2.2",
  "serde_json",
  "smol",
  "tracing",

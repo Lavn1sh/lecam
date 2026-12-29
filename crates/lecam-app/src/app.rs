@@ -19,8 +19,8 @@ use gpui_kit::{
     *,
 };
 use lecam_config::{
-    CompositionGuide, ConfigStore, CustomShortcut, CustomShortcutTarget, DevicePreset, PanelSide,
-    Profile, ThemePreference,
+    ColorSchemeId, CompositionGuide, ConfigStore, CustomShortcut, CustomShortcutTarget,
+    CustomThemeFile, DevicePreset, PanelSide, Profile, ThemePreference,
 };
 use lecam_core::{
     AiModelKind, AiModelsStatus, AudioSourceInfo, AutoFrameConfig, BackendKind, ControlDesc,
@@ -30,6 +30,7 @@ use lecam_core::{
     VirtualSourceKind, VirtualSourceSpec,
 };
 use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
 use crate::{
     gallery::{
@@ -54,6 +55,7 @@ gpui_kit::actions!(
         ToggleCompactAction,
         ToggleHudAction,
         ToggleGalleryAction,
+        ToggleThemeAction,
         OpenSearchAction,
         OpenSettingsAction,
         CloseOverlayAction,
@@ -145,6 +147,10 @@ pub struct LeCamApp {
     pub(crate) pending_enable_auto_frame: bool,
     pub(crate) composition_guide: CompositionGuide,
     pub(crate) dark_mode: bool,
+    pub(crate) color_scheme: ColorSchemeId,
+    pub(crate) custom_theme: Option<CustomThemeFile>,
+    pub(crate) custom_theme_error: Option<String>,
+    _theme_watcher: Option<RecommendedWatcher>,
     pub(crate) show_camera_details: bool,
     pub(crate) show_vcam_advanced: bool,
     pub(crate) show_rec_format: bool,
@@ -258,10 +264,21 @@ impl LeCamApp {
         let settings = store.load_settings().unwrap_or_default();
 
         let dark_mode = settings.theme != ThemePreference::Light;
+        let color_scheme = settings.color_scheme;
+        let (custom_theme, custom_theme_error) = match store.load_custom_theme() {
+            Ok(opt) => (opt, None),
+            Err(err) => (None, Some(err.to_string())),
+        };
         let ui_font_scale = settings.ui_font_scale.clamp(0.85, 1.45);
         let panel_width = settings.panel_width.clamp(320.0, 640.0);
         let panel_side = settings.panel_side;
-        apply_studio_theme(dark_mode, Some(window), cx);
+        apply_studio_theme(
+            dark_mode,
+            color_scheme,
+            custom_theme.as_ref(),
+            Some(window),
+            cx,
+        );
         apply_ui_font_scale(ui_font_scale, window, cx);
 
         let engine = EngineHandle::spawn(EngineOptions {
@@ -359,6 +376,45 @@ impl LeCamApp {
                             app.apply_engine_event(ev, cx);
                         }
                         cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Live file watcher for `~/.config/lecam/theme.toml` (Matugen / Noctalia / Pywal sync)
+        let (theme_tx, theme_rx) = smol::channel::bounded::<()>(4);
+        let theme_path = store.custom_theme_path();
+        let theme_watcher = theme_path.parent().and_then(|parent| {
+            let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if let Ok(ev) = res
+                    && matches!(
+                        ev.kind,
+                        EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                    )
+                    && ev
+                        .paths
+                        .iter()
+                        .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("theme.toml"))
+                {
+                    let _ = theme_tx.try_send(());
+                }
+            })
+            .ok()?;
+            w.watch(parent, RecursiveMode::NonRecursive).ok()?;
+            Some(w)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while theme_rx.recv().await.is_ok() {
+                // Brief debounce so atomic rewrites by Matugen / Noctalia / editors settle cleanly
+                smol::Timer::after(Duration::from_millis(120)).await;
+                while theme_rx.try_recv().is_ok() {}
+                let alive = this
+                    .update_in(cx, |app, window, cx| {
+                        app.reload_custom_theme(Some(window), false, cx);
                     })
                     .is_ok();
                 if !alive {
@@ -466,6 +522,10 @@ impl LeCamApp {
             pending_enable_auto_frame: false,
             composition_guide: settings.composition_guide,
             dark_mode,
+            color_scheme,
+            custom_theme,
+            custom_theme_error,
+            _theme_watcher: theme_watcher,
             show_camera_details: false,
             show_vcam_advanced: false,
             show_rec_format: false,
@@ -1452,6 +1512,7 @@ impl LeCamApp {
             } else {
                 ThemePreference::Light
             };
+            s.color_scheme = self.color_scheme;
             s.compact_mode = self.compact_mode;
             s.show_hud = self.show_hud;
             s.show_zebras = self.show_zebras;
@@ -1469,6 +1530,125 @@ impl LeCamApp {
             s.window_height = Some(self.window_size.1.clamp(480.0, 2160.0));
             let _ = self.store.save_settings(&s);
         }
+    }
+
+    pub(crate) fn apply_active_theme(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        apply_studio_theme(
+            self.dark_mode,
+            self.color_scheme,
+            self.custom_theme.as_ref(),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn reload_custom_theme(
+        &mut self,
+        window: Option<&mut Window>,
+        notify_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match self.store.load_custom_theme() {
+            Ok(Some(file)) => {
+                let name = file
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "Custom theme.toml".to_owned());
+                self.custom_theme = Some(file);
+                self.custom_theme_error = None;
+                if self.color_scheme == ColorSchemeId::Custom {
+                    self.apply_active_theme(window, cx);
+                }
+                if notify_toast {
+                    self.show_toast(format!("Loaded custom theme: {name}"), false, cx);
+                }
+            }
+            Ok(None) => {
+                self.custom_theme = None;
+                self.custom_theme_error = None;
+                if self.color_scheme == ColorSchemeId::Custom {
+                    self.apply_active_theme(window, cx);
+                }
+                if notify_toast {
+                    self.show_toast(
+                        "No theme.toml found yet — click Open/Create to generate one.".to_owned(),
+                        false,
+                        cx,
+                    );
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.custom_theme_error = Some(msg.clone());
+                if notify_toast {
+                    self.show_toast(format!("theme.toml error: {msg}"), true, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_color_scheme(
+        &mut self,
+        scheme: ColorSchemeId,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.color_scheme = scheme;
+        if scheme == ColorSchemeId::Custom && self.custom_theme.is_none() {
+            let _ = self.store.ensure_custom_theme_file();
+            match self.store.load_custom_theme() {
+                Ok(opt) => {
+                    self.custom_theme = opt;
+                    self.custom_theme_error = None;
+                }
+                Err(err) => {
+                    self.custom_theme_error = Some(err.to_string());
+                }
+            }
+        }
+        self.apply_active_theme(window, cx);
+        self.persist_ui_prefs();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_dark_light_theme(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dark_mode = !self.dark_mode;
+        self.apply_active_theme(window, cx);
+        self.persist_ui_prefs();
+        let mode_lbl = if self.dark_mode { "Dark" } else { "Light" };
+        self.show_toast(
+            format!("{} ({mode_lbl})", self.color_scheme.label()),
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_color_scheme(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = self.color_scheme.next();
+        self.set_color_scheme(next, window, cx);
+        let name = if next == ColorSchemeId::Custom {
+            self.custom_theme
+                .as_ref()
+                .and_then(|t| t.name.clone())
+                .unwrap_or_else(|| "Custom (theme.toml)".to_owned())
+        } else {
+            next.label().to_owned()
+        };
+        self.show_toast(format!("Color scheme: {name}"), false, cx);
     }
 
     /// Returns true whenever a modal overlay, gallery lightbox, or shortcut recorder is open
@@ -1529,7 +1709,7 @@ impl LeCamApp {
     fn handle_custom_shortcut_key(
         &mut self,
         ev: &KeyDownEvent,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.is_overlay_or_gallery_open() || self.is_text_input_focused(window, cx) {
@@ -1627,6 +1807,12 @@ impl LeCamApp {
                     false,
                     cx,
                 );
+            }
+            CustomShortcutTarget::ToggleTheme => {
+                self.toggle_dark_light_theme(Some(window), cx);
+            }
+            CustomShortcutTarget::CycleColorScheme => {
+                self.cycle_color_scheme(Some(window), cx);
             }
         }
         cx.notify();
@@ -2080,16 +2266,17 @@ impl LeCamApp {
                             } else {
                                 IconName::Moon
                             })
-                            .tooltip(if self.dark_mode {
-                                "Switch to off-white light theme"
-                            } else {
-                                "Switch to black dark theme"
-                            })
+                            .tooltip_with_action(
+                                if self.dark_mode {
+                                    "Switch to light mode"
+                                } else {
+                                    "Switch to dark mode"
+                                },
+                                &ToggleThemeAction,
+                                Some("LeCamRoot"),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.dark_mode = !this.dark_mode;
-                                apply_studio_theme(this.dark_mode, Some(window), cx);
-                                this.persist_ui_prefs();
-                                cx.notify();
+                                this.toggle_dark_light_theme(Some(window), cx);
                             })),
                     )
                     .child(
@@ -2794,7 +2981,116 @@ impl LeCamApp {
                                         })),
                                 )
                             })
-                            .child(div().w(px(1.0)).h(px(26.0)).mx_1().bg(border))
+                            .child(div().w(px(1.0)).h(px(26.0)).mx_0p5().bg(border))
+                            // Self-Timer, Burst Count, and Framing Guide quick toggles
+                            .child({
+                                let secs = self.snapshot_spec.delay_secs;
+                                let active = secs > 0;
+                                let mut b = Button::new("tb-timer")
+                                    .large()
+                                    .icon(IconName::Timer)
+                                    .selected(active)
+                                    .accessibility_label("Cycle snapshot self-timer")
+                                    .tooltip(if active {
+                                        format!("Self-timer: {secs}s (click to cycle 0s / 3s / 5s / 10s)")
+                                    } else {
+                                        "Self-timer: Off (click to cycle 3s / 5s / 10s)".to_owned()
+                                    });
+                                if active {
+                                    b = b.label(format!("{secs}s")).primary();
+                                } else {
+                                    b = b.ghost();
+                                }
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    let next = match this.snapshot_spec.delay_secs {
+                                        0 => 3,
+                                        3 => 5,
+                                        5 => 10,
+                                        _ => 0,
+                                    };
+                                    this.snapshot_spec.delay_secs = next;
+                                    this.persist_ui_prefs();
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let count = self.snapshot_spec.burst_count.max(1);
+                                let active = count > 1;
+                                let mut b = Button::new("tb-burst")
+                                    .large()
+                                    .icon(IconName::Layers)
+                                    .selected(active)
+                                    .accessibility_label("Cycle snapshot burst count")
+                                    .tooltip(if active {
+                                        format!("Burst capture: {count}× shots (click to cycle 1× / 3× / 5× / 10×)")
+                                    } else {
+                                        "Burst capture: 1× single shot (click to cycle 3× / 5× / 10×)".to_owned()
+                                    });
+                                if active {
+                                    b = b.label(format!("{count}×")).primary();
+                                } else {
+                                    b = b.ghost();
+                                }
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    let next = match this.snapshot_spec.burst_count {
+                                        1 => 3,
+                                        3 => 5,
+                                        5 => 10,
+                                        _ => 1,
+                                    };
+                                    this.snapshot_spec.burst_count = next;
+                                    this.persist_ui_prefs();
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let guide = self.composition_guide;
+                                let active = guide != CompositionGuide::Off;
+                                let (badge, tip) = match guide {
+                                    CompositionGuide::Off => (
+                                        "",
+                                        "Framing guide: Off (click to cycle 3×3 / Center / 9:16)",
+                                    ),
+                                    CompositionGuide::RuleOfThirds => (
+                                        "3×3",
+                                        "Framing guide: Rule of Thirds (click to cycle)",
+                                    ),
+                                    CompositionGuide::Crosshair => (
+                                        "+",
+                                        "Framing guide: Center Crosshair (click to cycle)",
+                                    ),
+                                    CompositionGuide::Portrait9x16 => (
+                                        "9:16",
+                                        "Framing guide: Vertical 9:16 Safe Zone (click to cycle)",
+                                    ),
+                                };
+                                let mut b = Button::new("tb-guide")
+                                    .large()
+                                    .icon(IconName::Grid3x3)
+                                    .selected(active)
+                                    .accessibility_label("Cycle framing guide")
+                                    .tooltip(tip);
+                                if active {
+                                    b = b.label(badge).primary();
+                                } else {
+                                    b = b.ghost();
+                                }
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.composition_guide = match this.composition_guide {
+                                        CompositionGuide::Off => CompositionGuide::RuleOfThirds,
+                                        CompositionGuide::RuleOfThirds => {
+                                            CompositionGuide::Crosshair
+                                        }
+                                        CompositionGuide::Crosshair => {
+                                            CompositionGuide::Portrait9x16
+                                        }
+                                        CompositionGuide::Portrait9x16 => CompositionGuide::Off,
+                                    };
+                                    this.persist_ui_prefs();
+                                    cx.notify();
+                                }))
+                            })
+                            .child(div().w(px(1.0)).h(px(26.0)).mx_0p5().bg(border))
                             .child({
                                 let b = Button::new("tb-vcam")
                                     .large()
@@ -3130,6 +3426,12 @@ impl Render for LeCamApp {
                     this.open_settings_modal(SettingsTab::General, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleThemeAction, window, cx| {
+                if this.capturing_shortcut.is_some() || this.is_text_input_focused(window, cx) {
+                    return;
+                }
+                this.toggle_dark_light_theme(Some(window), cx);
+            }))
             .on_action(cx.listener(|this, _: &TakeSnapshotAction, window, cx| {
                 if this.is_overlay_or_gallery_open() || this.is_text_input_focused(window, cx) {
                     return;
@@ -3335,6 +3637,7 @@ impl Render for LeCamApp {
             .when(!compact, |el| el.child(self.render_top_bar(cx)))
             .child({
                 let resize_border = cx.theme().border;
+                let accent = cx.theme().primary;
                 let resize_active = self.resizing_panel;
                 let panel_on_left = self.panel_side == PanelSide::Left;
                 let resize_handle = div()
@@ -3347,11 +3650,11 @@ impl Render for LeCamApp {
                     .items_center()
                     .justify_center()
                     .bg(if resize_active {
-                        Hsla::from(rgb(0xe9c16c)).opacity(0.28)
+                        accent.opacity(0.28)
                     } else {
                         transparent_black()
                     })
-                    .hover(|s| s.bg(Hsla::from(rgb(0xe9c16c)).opacity(0.18)))
+                    .hover(move |s| s.bg(accent.opacity(0.18)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -3365,11 +3668,7 @@ impl Render for LeCamApp {
                             .w(px(1.5))
                             .h(px(40.0))
                             .rounded_full()
-                            .bg(if resize_active {
-                                Hsla::from(rgb(0xe9c16c))
-                            } else {
-                                resize_border
-                            }),
+                            .bg(if resize_active { accent } else { resize_border }),
                     );
 
                 let main_row = div().flex_1().w_full().h_flex().overflow_hidden();
@@ -3390,6 +3689,7 @@ impl Render for LeCamApp {
                 let target = self.panel_dock_target.unwrap_or(self.panel_side);
                 let is_left = target == PanelSide::Left;
                 let zone_w = self.panel_width.clamp(280.0, 380.0);
+                let accent = cx.theme().primary;
                 let label = if is_left {
                     "Drop to dock controls on Left"
                 } else {
@@ -3404,9 +3704,9 @@ impl Render for LeCamApp {
                         .when(!is_left, |d| d.right_2())
                         .w(px(zone_w))
                         .rounded_xl()
-                        .bg(Hsla::from(rgb(0xe9c16c)).opacity(0.14))
+                        .bg(accent.opacity(0.14))
                         .border_2()
-                        .border_color(Hsla::from(rgb(0xe9c16c)).opacity(0.85))
+                        .border_color(accent.opacity(0.85))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -3417,7 +3717,7 @@ impl Render for LeCamApp {
                                 .rounded_lg()
                                 .bg(cx.theme().popover)
                                 .border_1()
-                                .border_color(Hsla::from(rgb(0xe9c16c)))
+                                .border_color(accent)
                                 .shadow_md()
                                 .h_flex()
                                 .items_center()

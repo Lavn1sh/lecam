@@ -22,6 +22,194 @@ pub enum ThemePreference {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorSchemeId {
+    #[default]
+    LecamGold,
+    Catppuccin,
+    Gruvbox,
+    TokyoNight,
+    Nord,
+    RosePine,
+    Everforest,
+    Kanagawa,
+    Solarized,
+    Custom,
+}
+
+impl ColorSchemeId {
+    pub const BUILTINS: &[Self] = &[
+        Self::LecamGold,
+        Self::Catppuccin,
+        Self::Gruvbox,
+        Self::TokyoNight,
+        Self::Nord,
+        Self::RosePine,
+        Self::Everforest,
+        Self::Kanagawa,
+        Self::Solarized,
+    ];
+
+    pub const ALL: &[Self] = &[
+        Self::LecamGold,
+        Self::Catppuccin,
+        Self::Gruvbox,
+        Self::TokyoNight,
+        Self::Nord,
+        Self::RosePine,
+        Self::Everforest,
+        Self::Kanagawa,
+        Self::Solarized,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LecamGold => "LeCam Gold",
+            Self::Catppuccin => "Catppuccin",
+            Self::Gruvbox => "Gruvbox",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Nord => "Nord",
+            Self::RosePine => "Rosé Pine",
+            Self::Everforest => "Everforest",
+            Self::Kanagawa => "Kanagawa",
+            Self::Solarized => "Solarized",
+            Self::Custom => "Custom (theme.toml)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&c| c == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+}
+
+/// Optional hex color overrides for one mode (or flat top-level keys for Matugen / Noctalia).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomPaletteColors {
+    pub background: Option<String>,
+    pub surface: Option<String>,
+    pub elevated: Option<String>,
+    pub muted: Option<String>,
+    pub border: Option<String>,
+    pub foreground: Option<String>,
+    pub muted_foreground: Option<String>,
+    pub primary: Option<String>,
+    pub primary_foreground: Option<String>,
+    pub danger: Option<String>,
+    pub success: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// External `~/.config/lecam/theme.toml` custom color scheme schema.
+/// Supports both flat top-level colors (ideal for Matugen / Noctalia / Pywal templates)
+/// and optional `[dark]` / `[light]` sections.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomThemeFile {
+    pub name: Option<String>,
+    #[serde(flatten)]
+    pub base: CustomPaletteColors,
+    pub dark: Option<CustomPaletteColors>,
+    pub light: Option<CustomPaletteColors>,
+}
+
+/// Parses a hex RGB string (`"#e9c16c"`, `"e9c16c"`, `"0xe9c16c"`, `"#abc"`, or `"#rrggbbaa"`).
+pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    let s = raw
+        .trim()
+        .trim_start_matches('#')
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    match s.len() {
+        6 => u32::from_str_radix(s, 16).ok(),
+        8 => u32::from_str_radix(&s[..6], 16).ok(),
+        3 => {
+            let r = u32::from_str_radix(&s[0..1], 16).ok()?;
+            let g = u32::from_str_radix(&s[1..2], 16).ok()?;
+            let b = u32::from_str_radix(&s[2..3], 16).ok()?;
+            Some(((r * 17) << 16) | ((g * 17) << 8) | (b * 17))
+        }
+        _ => None,
+    }
+}
+
+/// Starter `~/.config/lecam/theme.toml` written when creating a custom color scheme.
+pub fn default_custom_theme_toml() -> &'static str {
+    r##"# LeCam Custom Color Scheme
+# Save changes to this file and LeCam reloads colors automatically!
+# Compatible with Matugen, Noctalia, Pywal, or hand-edited palettes.
+#
+# Tip: You can define separate [dark] and [light] sections below, OR write flat
+# top-level keys (background, surface, primary, foreground, ...) for Matugen/Noctalia.
+name = "My Custom Theme"
+
+[dark]
+background = "#141218"
+surface = "#1d1b20"
+elevated = "#27242c"
+muted = "#2f2c36"
+border = "#49454f"
+foreground = "#e6e0e9"
+muted_foreground = "#cac4d0"
+primary = "#d0bcff"
+primary_foreground = "#381e72"
+danger = "#f2b8b5"
+success = "#a7c080"
+warning = "#f6c177"
+
+[light]
+background = "#fef7ff"
+surface = "#f3edf7"
+elevated = "#ffffff"
+muted = "#e8e0ee"
+border = "#cac4d0"
+foreground = "#1d1b20"
+muted_foreground = "#49454f"
+primary = "#6750a4"
+primary_foreground = "#ffffff"
+danger = "#b3261e"
+success = "#2d7a48"
+warning = "#b07314"
+"##
+}
+
+/// Ready-to-paste Matugen / Noctalia template snippet targeting `~/.config/lecam/theme.toml`.
+pub fn matugen_template_snippet() -> &'static str {
+    r##"# Save this template as ~/.config/matugen/templates/lecam.toml
+# and add to ~/.config/matugen/config.toml:
+#   [templates.lecam]
+#   input_path = "~/.config/matugen/templates/lecam.toml"
+#   output_path = "~/.config/lecam/theme.toml"
+
+name = "Matugen Dynamic"
+
+[dark]
+background = "{{colors.background.dark.hex}}"
+surface = "{{colors.surface_container_low.dark.hex}}"
+elevated = "{{colors.surface_container_high.dark.hex}}"
+muted = "{{colors.surface_container_highest.dark.hex}}"
+border = "{{colors.outline_variant.dark.hex}}"
+foreground = "{{colors.on_surface.dark.hex}}"
+muted_foreground = "{{colors.on_surface_variant.dark.hex}}"
+primary = "{{colors.primary.dark.hex}}"
+primary_foreground = "{{colors.on_primary.dark.hex}}"
+danger = "{{colors.error.dark.hex}}"
+
+[light]
+background = "{{colors.background.light.hex}}"
+surface = "{{colors.surface_container_low.light.hex}}"
+elevated = "{{colors.surface_container_high.light.hex}}"
+muted = "{{colors.surface_container_highest.light.hex}}"
+border = "{{colors.outline_variant.light.hex}}"
+foreground = "{{colors.on_surface.light.hex}}"
+muted_foreground = "{{colors.on_surface_variant.light.hex}}"
+primary = "{{colors.primary.light.hex}}"
+primary_foreground = "{{colors.on_primary.light.hex}}"
+danger = "{{colors.error.light.hex}}"
+"##
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompositionGuide {
     #[default]
     Off,
@@ -69,6 +257,10 @@ pub enum CustomShortcutTarget {
     ToggleZebras,
     /// Toggle preview luminance histogram.
     ToggleHistogram,
+    /// Toggle Dark / Light theme mode.
+    ToggleTheme,
+    /// Cycle through available color schemes.
+    CycleColorScheme,
 }
 
 /// A user-defined custom shortcut binding (single key or modifier combo) for an effect,
@@ -86,6 +278,8 @@ pub struct AppSettings {
     pub active_profile: Option<String>,
     #[serde(default)]
     pub theme: ThemePreference,
+    #[serde(default)]
+    pub color_scheme: ColorSchemeId,
     #[serde(default)]
     pub compact_mode: bool,
     #[serde(default)]
@@ -146,6 +340,7 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         ("settings".to_owned(), "ctrl-,".to_owned()),
         ("gallery_prev".to_owned(), "left".to_owned()),
         ("gallery_next".to_owned(), "right".to_owned()),
+        ("toggle_theme".to_owned(), "alt-t".to_owned()),
         ("quit".to_owned(), "ctrl-q".to_owned()),
     ])
 }
@@ -167,6 +362,7 @@ impl Default for AppSettings {
             last_device_id: None,
             active_profile: None,
             theme: ThemePreference::Dark,
+            color_scheme: ColorSchemeId::LecamGold,
             compact_mode: false,
             show_hud: false,
             show_zebras: false,
@@ -567,6 +763,36 @@ impl ConfigStore {
         atomic_write(&path, serialized.as_bytes())
     }
 
+    pub fn custom_theme_path(&self) -> PathBuf {
+        self.root.join("theme.toml")
+    }
+
+    pub fn load_custom_theme(&self) -> Result<Option<CustomThemeFile>> {
+        let path = self.custom_theme_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        let parsed: CustomThemeFile =
+            toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))?;
+        Ok(Some(parsed))
+    }
+
+    pub fn ensure_custom_theme_file(&self) -> Result<PathBuf> {
+        let path = self.custom_theme_path();
+        if !path.exists() {
+            atomic_write(&path, default_custom_theme_toml().as_bytes())?;
+        }
+        Ok(path)
+    }
+
+    pub fn write_custom_theme_toml(&self, content: &str) -> Result<PathBuf> {
+        let path = self.custom_theme_path();
+        atomic_write(&path, content.as_bytes())?;
+        Ok(path)
+    }
+
     pub fn device_path(&self, id: &DeviceId) -> PathBuf {
         self.root
             .join("devices")
@@ -740,5 +966,33 @@ mod tests {
         assert_eq!(store.load_settings().expect("reload settings"), settings);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_theme_parses_both_sectioned_and_flat_matugen_formats() {
+        assert_eq!(parse_hex_rgb("#e9c16c"), Some(0x00e9_c16c));
+        assert_eq!(parse_hex_rgb("cba6f7"), Some(0x00cb_a6f7));
+        assert_eq!(parse_hex_rgb("#abc"), Some(0x00aa_bbcc));
+        assert_eq!(parse_hex_rgb("#1e1e2eff"), Some(0x001e_1e2e));
+        assert_eq!(parse_hex_rgb("invalid"), None);
+
+        let starter: CustomThemeFile =
+            toml::from_str(default_custom_theme_toml()).expect("parse default theme.toml");
+        assert_eq!(starter.name.as_deref(), Some("My Custom Theme"));
+        assert!(starter.dark.is_some());
+        assert!(starter.light.is_some());
+
+        // Flat single-mode template (e.g. minimal Noctalia / Pywal output)
+        let flat_raw = r##"
+            name = "Wallpaper Sync"
+            background = "#121318"
+            surface = "#1a1b22"
+            primary = "#a8c7fa"
+            foreground = "#e3e2e6"
+        "##;
+        let flat: CustomThemeFile = toml::from_str(flat_raw).expect("parse flat theme.toml");
+        assert_eq!(flat.name.as_deref(), Some("Wallpaper Sync"));
+        assert_eq!(flat.base.primary.as_deref(), Some("#a8c7fa"));
+        assert!(flat.dark.is_none());
     }
 }

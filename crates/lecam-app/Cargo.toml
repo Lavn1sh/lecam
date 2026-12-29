@@ -24,6 +24,7 @@ lecam-core.workspace = true
 lecam-engine.workspace = true
 lecam-gpu.workspace = true
 lecam-output.workspace = true
+notify.workspace = true
 serde_json.workspace = true
 smol.workspace = true
 tracing.workspace = true

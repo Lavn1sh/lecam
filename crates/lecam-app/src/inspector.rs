@@ -50,6 +50,7 @@ impl LeCamApp {
 
         let active_tab = self.active_tab;
         let dock_dragging = self.dragging_panel_dock;
+        let accent = cx.theme().primary;
         let dock_grip = div()
             .id("panel-dock-grip")
             .flex_shrink_0()
@@ -62,7 +63,7 @@ impl LeCamApp {
             .items_center()
             .justify_center()
             .bg(if dock_dragging {
-                Hsla::from(rgb(0xe9c16c)).opacity(0.24)
+                accent.opacity(0.24)
             } else {
                 transparent_black()
             })
@@ -83,7 +84,7 @@ impl LeCamApp {
                 Icon::new(IconName::GripVertical)
                     .xsmall()
                     .text_color(if dock_dragging {
-                        Hsla::from(rgb(0xe9c16c))
+                        accent
                     } else {
                         cx.theme().muted_foreground
                     }),
@@ -4817,7 +4818,7 @@ fn render_calibrated_scale<T>(
         10usize
     };
     let tick_color = border;
-    let gold_color = Hsla::from(rgb(0xe9c16c));
+    let gold_color = cx.theme().primary;
 
     let min_lbl = format!("{}{unit}", format_bound_compact(min, step));
     let max_lbl = format!("{}{unit}", format_bound_compact(max, step));

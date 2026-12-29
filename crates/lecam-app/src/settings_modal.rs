@@ -16,7 +16,8 @@ use gpui_kit::{
     *,
 };
 use lecam_config::{
-    ConfigStore, CustomShortcut, CustomShortcutTarget, PanelSide, default_keybindings,
+    ColorSchemeId, ConfigStore, CustomShortcut, CustomShortcutTarget, PanelSide,
+    default_keybindings, matugen_template_snippet,
 };
 use lecam_core::{AiModelKind, ModelDownloadState};
 use lecam_engine::{Command, SELFIE_SEG_SPEC, ULTRAFACE_SPEC, default_ipc_socket_path};
@@ -24,13 +25,13 @@ use lecam_engine::{Command, SELFIE_SEG_SPEC, ULTRAFACE_SPEC, default_ipc_socket_
 use crate::{
     app::{LeCamApp, clean_device_display_name},
     diagnostics::build_diagnostic_report,
-    gallery::reveal_in_file_manager,
+    gallery::{open_path_externally, reveal_in_file_manager},
     inspector::{info_tip, modified_dot},
     keybinds::{
         SHORTCUT_ACTIONS, ShortcutCategory, apply_lecam_keybindings, find_shortcut_conflicts,
         format_keycap_display, keystroke_to_binding_string,
     },
-    theme::{apply_studio_theme, apply_ui_font_scale},
+    theme::{apply_ui_font_scale, export_scheme_as_toml, scheme_preview_swatches},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +149,8 @@ impl LeCamApp {
             CustomShortcutTarget::ToggleHistogram => {
                 ("Feature", "Toggle Luminance Histogram".to_owned())
             }
+            CustomShortcutTarget::ToggleTheme => ("Feature", "Toggle Dark / Light Mode".to_owned()),
+            CustomShortcutTarget::CycleColorScheme => ("Feature", "Cycle Color Scheme".to_owned()),
         }
     }
 
@@ -414,7 +417,7 @@ impl LeCamApp {
                                                 };
                                                 b.on_click(cx.listener(|this, _, window, cx| {
                                                     this.dark_mode = true;
-                                                    apply_studio_theme(true, Some(window), cx);
+                                                    this.apply_active_theme(Some(window), cx);
                                                     this.persist_ui_prefs();
                                                     cx.notify();
                                                 }))
@@ -432,13 +435,319 @@ impl LeCamApp {
                                                 };
                                                 b.on_click(cx.listener(|this, _, window, cx| {
                                                     this.dark_mode = false;
-                                                    apply_studio_theme(false, Some(window), cx);
+                                                    this.apply_active_theme(Some(window), cx);
                                                     this.persist_ui_prefs();
                                                     cx.notify();
                                                 }))
                                             }),
                                     ),
                             )
+                            .child({
+                                let active_scheme = self.color_scheme;
+                                let dark_now = self.dark_mode;
+                                let custom_ref = self.custom_theme.as_ref();
+                                let theme_file_path = self.store.custom_theme_path();
+                                let custom_name = custom_ref
+                                    .and_then(|t| t.name.clone())
+                                    .unwrap_or_else(|| "Custom (theme.toml)".to_owned());
+                                let custom_err = self.custom_theme_error.clone();
+
+                                let scheme_pills: Vec<AnyElement> = ColorSchemeId::ALL
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &scheme)| {
+                                        let sel = scheme == active_scheme;
+                                        let (bg_hex, _surf_hex, acc_hex) =
+                                            scheme_preview_swatches(scheme, dark_now, custom_ref);
+                                        let label = if scheme == ColorSchemeId::Custom {
+                                            custom_name.clone()
+                                        } else {
+                                            scheme.label().to_owned()
+                                        };
+                                        div()
+                                            .id(("set-scheme", i))
+                                            .cursor_pointer()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(if sel { primary } else { border })
+                                            .bg(if sel {
+                                                primary.opacity(0.16)
+                                            } else {
+                                                well_bg.opacity(0.65)
+                                            })
+                                            .hover(|s| s.bg(well_bg))
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_color_scheme(scheme, Some(window), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .size(px(10.0))
+                                                            .rounded_full()
+                                                            .bg(rgb(bg_hex))
+                                                            .border_1()
+                                                            .border_color(border),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .size(px(10.0))
+                                                            .rounded_full()
+                                                            .bg(rgb(acc_hex)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(fg)
+                                                    .child(label),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .collect();
+
+                                div()
+                                    .p_2()
+                                    .rounded_lg()
+                                    .border_t_1()
+                                    .border_color(if hl_theme {
+                                        primary.opacity(0.65)
+                                    } else {
+                                        border.opacity(0.5)
+                                    })
+                                    .when(hl_theme, |d| {
+                                        d.bg(primary.opacity(0.08))
+                                            .border_1()
+                                            .border_color(primary.opacity(0.65))
+                                    })
+                                    .v_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .when(
+                                                        active_scheme != ColorSchemeId::LecamGold,
+                                                        |d| d.child(modified_dot()),
+                                                    )
+                                                    .child("Color scheme")
+                                                    .child(info_tip(
+                                                        "info-set-scheme",
+                                                        "Choose from 9 curated Dark + Light color schemes or use Custom (theme.toml) with live auto-reload for Matugen, Noctalia, or Pywal wallpaper colors.",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("Each scheme adapts to Dark & Light mode"),
+                                            ),
+                                    )
+                                    .child(div().h_flex().flex_wrap().gap_1p5().children(scheme_pills))
+                                    .child(
+                                        div()
+                                            .p_2()
+                                            .rounded_lg()
+                                            .bg(well_bg.opacity(0.7))
+                                            .border_1()
+                                            .border_color(if active_scheme == ColorSchemeId::Custom {
+                                                primary.opacity(0.55)
+                                            } else {
+                                                border
+                                            })
+                                            .v_flex()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .child("Custom theme config (Matugen / Noctalia / Pywal)"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .overflow_hidden()
+                                                            .child(format!(
+                                                                "Auto-reloads on save: {}",
+                                                                theme_file_path.display()
+                                                            )),
+                                                    ),
+                                            )
+                                            .when_some(custom_err, |d, err| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(warning)
+                                                        .child(format!("Parse error: {err}")),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .flex_wrap()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("theme-open-toml")
+                                                            .xsmall()
+                                                            .outline()
+                                                            .icon(IconName::FolderOpen)
+                                                            .label("Open theme.toml")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    match this
+                                                                        .store
+                                                                        .ensure_custom_theme_file()
+                                                                    {
+                                                                        Ok(path) => {
+                                                                            this.reload_custom_theme(
+                                                                                Some(window),
+                                                                                false,
+                                                                                cx,
+                                                                            );
+                                                                            if let Err(err) =
+                                                                                open_path_externally(
+                                                                                    &path,
+                                                                                )
+                                                                            {
+                                                                                let _ = reveal_in_file_manager(&path);
+                                                                                this.show_toast(
+                                                                                    format!(
+                                                                                        "Opened folder ({err})"
+                                                                                    ),
+                                                                                    false,
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                        Err(err) => {
+                                                                            this.show_toast(
+                                                                                format!(
+                                                                                    "Failed creating theme.toml: {err}"
+                                                                                ),
+                                                                                true,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("theme-clone-current")
+                                                            .xsmall()
+                                                            .outline()
+                                                            .icon(IconName::Copy)
+                                                            .label("Clone current to theme.toml")
+                                                            .tooltip("Export active palette to theme.toml as a starting point and switch to Custom")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    let toml_txt =
+                                                                        export_scheme_as_toml(
+                                                                            this.color_scheme,
+                                                                            this.custom_theme
+                                                                                .as_ref(),
+                                                                        );
+                                                                    match this
+                                                                        .store
+                                                                        .write_custom_theme_toml(
+                                                                            &toml_txt,
+                                                                        ) {
+                                                                        Ok(path) => {
+                                                                            this.color_scheme =
+                                                                                ColorSchemeId::Custom;
+                                                                            this.reload_custom_theme(
+                                                                                Some(window),
+                                                                                false,
+                                                                                cx,
+                                                                            );
+                                                                            this.persist_ui_prefs();
+                                                                            this.show_toast(
+                                                                                format!(
+                                                                                    "Wrote {} — edit & save to live-reload",
+                                                                                    path.display()
+                                                                                ),
+                                                                                false,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        Err(err) => {
+                                                                            this.show_toast(
+                                                                                format!(
+                                                                                    "Failed writing theme.toml: {err}"
+                                                                                ),
+                                                                                true,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("theme-reload-toml")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::RefreshCw)
+                                                            .label("Reload")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.reload_custom_theme(
+                                                                        Some(window),
+                                                                        true,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("theme-copy-matugen")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::Terminal)
+                                                            .label("Copy Matugen template")
+                                                            .tooltip("Copy ready-to-use Matugen / Noctalia template targeting ~/.config/lecam/theme.toml")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            matugen_template_snippet()
+                                                                                .to_owned(),
+                                                                        ),
+                                                                    );
+                                                                    this.show_toast(
+                                                                        "Copied Matugen / Noctalia template to clipboard".to_owned(),
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                            })
                             .child(
                                 div()
                                     .p_2()
@@ -1301,6 +1610,8 @@ impl LeCamApp {
                             ("mic_denoise", "Mic Noise Filter", CustomShortcutTarget::ToggleMicDenoise),
                             ("zebras", "Zebra Stripes", CustomShortcutTarget::ToggleZebras),
                             ("histogram", "Luminance Histogram", CustomShortcutTarget::ToggleHistogram),
+                            ("toggle_theme", "Toggle Dark / Light", CustomShortcutTarget::ToggleTheme),
+                            ("cycle_scheme", "Cycle Color Scheme", CustomShortcutTarget::CycleColorScheme),
                         ];
                         feats
                             .into_iter()
