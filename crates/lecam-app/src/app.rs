@@ -56,6 +56,7 @@ gpui_kit::actions!(
         ToggleHudAction,
         ToggleGalleryAction,
         ToggleThemeAction,
+        OpenColorSchemesAction,
         OpenSearchAction,
         OpenSettingsAction,
         CloseOverlayAction,
@@ -1651,6 +1652,99 @@ impl LeCamApp {
         self.show_toast(format!("Color scheme: {name}"), false, cx);
     }
 
+    pub(crate) fn cycle_snapshot_timer(&mut self, cx: &mut Context<Self>) {
+        let next = match self.snapshot_spec.delay_secs {
+            0 => 3,
+            3 => 5,
+            5 => 10,
+            _ => 0,
+        };
+        self.snapshot_spec.delay_secs = next;
+        self.persist_ui_prefs();
+        self.show_toast(
+            if next == 0 {
+                "Self-timer: Off".to_owned()
+            } else {
+                format!("Self-timer: {next}s")
+            },
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_snapshot_burst(&mut self, cx: &mut Context<Self>) {
+        let next = match self.snapshot_spec.burst_count {
+            1 => 3,
+            3 => 5,
+            5 => 10,
+            _ => 1,
+        };
+        self.snapshot_spec.burst_count = next;
+        self.persist_ui_prefs();
+        self.show_toast(format!("Burst capture: {next}×"), false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_framing_guide(&mut self, cx: &mut Context<Self>) {
+        let (next, label) = match self.composition_guide {
+            CompositionGuide::Off => (CompositionGuide::RuleOfThirds, "Rule of Thirds (3×3)"),
+            CompositionGuide::RuleOfThirds => (CompositionGuide::Crosshair, "Center Crosshair"),
+            CompositionGuide::Crosshair => {
+                (CompositionGuide::Portrait9x16, "Vertical 9:16 Safe Zone")
+            }
+            CompositionGuide::Portrait9x16 => (CompositionGuide::Off, "Off"),
+        };
+        self.composition_guide = next;
+        self.persist_ui_prefs();
+        self.show_toast(format!("Framing guide: {label}"), false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_record_pause(&mut self, cx: &mut Context<Self>) {
+        match self.recording_state {
+            RecordingState::Active { paused, .. } => {
+                self.engine.send(Command::PauseRecording(!paused));
+                self.show_toast(
+                    if paused {
+                        "Recording resumed".to_owned()
+                    } else {
+                        "Recording paused".to_owned()
+                    },
+                    false,
+                    cx,
+                );
+            }
+            _ => {
+                self.show_toast("No active recording to pause".to_owned(), true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_camera_source(&mut self, cx: &mut Context<Self>) {
+        let selectable: Vec<DeviceInfo> = self
+            .devices
+            .iter()
+            .filter(|d| !d.is_loopback)
+            .cloned()
+            .collect();
+        if selectable.is_empty() {
+            self.show_toast("No camera sources available".to_owned(), true, cx);
+            return;
+        }
+        let next_idx = self
+            .active_device
+            .as_ref()
+            .and_then(|cur| selectable.iter().position(|d| d.id == cur.id))
+            .map_or(0, |i| (i + 1) % selectable.len());
+        let dev = &selectable[next_idx];
+        let name = clean_device_display_name(&dev.name);
+        self.engine.send(Command::OpenDevice(dev.id.clone()));
+        self.show_toast(format!("Switched source: {name}"), false, cx);
+        cx.notify();
+    }
+
     /// Returns true whenever a modal overlay, gallery lightbox, or shortcut recorder is open
     /// so live camera shortcuts (`space`, `r`, `v`, `m`, custom shortcuts, etc.) never fire
     /// when the user isn't looking at the live camera screen.
@@ -1813,6 +1907,46 @@ impl LeCamApp {
             }
             CustomShortcutTarget::CycleColorScheme => {
                 self.cycle_color_scheme(Some(window), cx);
+            }
+            CustomShortcutTarget::OpenColorSchemes => {
+                self.open_settings_section(SettingsTab::General, SettingsSection::ColorSchemes, cx);
+            }
+            CustomShortcutTarget::ToggleRecordPause => {
+                self.toggle_record_pause(cx);
+            }
+            CustomShortcutTarget::CycleTimer => {
+                self.cycle_snapshot_timer(cx);
+            }
+            CustomShortcutTarget::CycleBurst => {
+                self.cycle_snapshot_burst(cx);
+            }
+            CustomShortcutTarget::CycleFramingGuide => {
+                self.cycle_framing_guide(cx);
+            }
+            CustomShortcutTarget::CycleCamera => {
+                self.cycle_camera_source(cx);
+            }
+            CustomShortcutTarget::ToggleCameraConnection => {
+                self.toggle_camera_connection(cx);
+            }
+            CustomShortcutTarget::ToggleSidebar => {
+                self.panel_open = !self.panel_open;
+                self.persist_ui_prefs();
+                self.sync_mic_monitor();
+            }
+            CustomShortcutTarget::ToggleSidebarSide => {
+                self.panel_side = match self.panel_side {
+                    PanelSide::Right => PanelSide::Left,
+                    PanelSide::Left => PanelSide::Right,
+                };
+                self.panel_open = true;
+                self.persist_ui_prefs();
+            }
+            CustomShortcutTarget::OpenPhoneModal => {
+                self.open_phone_modal(PhoneModalTab::QrLink, cx);
+            }
+            CustomShortcutTarget::OpenScreenCast => {
+                self.engine.send(Command::OpenScreenCast);
             }
         }
         cx.notify();
@@ -2340,6 +2474,8 @@ impl LeCamApp {
         let dock_bg = cx.theme().background.opacity(0.95);
         let border = cx.theme().border;
         let danger = cx.theme().danger;
+        let accent = cx.theme().primary;
+        let on_accent = cx.theme().primary_foreground;
         let viewport_surround = if self.dark_mode {
             rgb(0x09090b)
         } else {
@@ -2370,9 +2506,9 @@ impl LeCamApp {
                 let line_x = rel_x + rel_w * self.effects_chain.split_pos.clamp(0.05, 0.95);
                 let dragging = self.dragging_split;
                 let line_color = if dragging {
-                    rgb(0xe9c16c)
+                    accent
                 } else {
-                    rgb(0xf6f3ec)
+                    Hsla::from(rgb(0xf6f3ec))
                 };
                 (rel_x, rel_y, rel_w, rel_h, line_x, dragging, line_color)
             })
@@ -2419,7 +2555,7 @@ impl LeCamApp {
             // Non-recorded composition guides overlay (never baked into virtual cam or recordings)
             .when_some(guide_rect, |el, (rx, ry, rw, rh, mode)| {
                 let guide_line = rgba(0xf6f3ec55);
-                let gold_line = rgba(0xe9c16ccc);
+                let gold_line = accent.opacity(0.85);
                 let dim_mask = rgba(0x00000066);
                 let overlay: AnyElement = match mode {
                     CompositionGuide::Off => div().into_any_element(),
@@ -2573,7 +2709,7 @@ impl LeCamApp {
                                     .rounded_md()
                                     .bg(rgba(0x111111cc))
                                     .text_xs()
-                                    .text_color(rgb(0xe9c16c))
+                                    .text_color(accent)
                                     .child("Effects"),
                             ),
                     )
@@ -2615,24 +2751,16 @@ impl LeCamApp {
                                     .h(px(38.0))
                                     .rounded_full()
                                     .bg(if dragging {
-                                        rgb(0xe9c16c)
+                                        accent
                                     } else {
-                                        rgb(0x161616)
+                                        Hsla::from(rgb(0x161616))
                                     })
                                     .border_1()
-                                    .border_color(if dragging {
-                                        rgb(0x161616)
-                                    } else {
-                                        rgb(0xe9c16c)
-                                    })
+                                    .border_color(if dragging { on_accent } else { accent })
                                     .h_flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_color(if dragging {
-                                        rgb(0x161616)
-                                    } else {
-                                        rgb(0xe9c16c)
-                                    })
+                                    .text_color(if dragging { on_accent } else { accent })
                                     .child(Icon::new(IconName::MoveHorizontal).xsmall()),
                             ),
                     )
@@ -2737,9 +2865,9 @@ impl LeCamApp {
                                             let frac = (f32::from(val) / 255.0).clamp(0.0, 1.0);
                                             let bar_h = (frac * bh).max(1.0);
                                             let color = if i >= 30 && val > 32 {
-                                                Hsla::from(rgb(0xe05d44))
+                                                danger
                                             } else {
-                                                Hsla::from(rgb(0xe9c16c))
+                                                accent
                                             };
                                             let rect = Bounds {
                                                 origin: point(
@@ -3002,15 +3130,7 @@ impl LeCamApp {
                                     b = b.ghost();
                                 }
                                 b.on_click(cx.listener(|this, _, _, cx| {
-                                    let next = match this.snapshot_spec.delay_secs {
-                                        0 => 3,
-                                        3 => 5,
-                                        5 => 10,
-                                        _ => 0,
-                                    };
-                                    this.snapshot_spec.delay_secs = next;
-                                    this.persist_ui_prefs();
-                                    cx.notify();
+                                    this.cycle_snapshot_timer(cx);
                                 }))
                             })
                             .child({
@@ -3032,15 +3152,7 @@ impl LeCamApp {
                                     b = b.ghost();
                                 }
                                 b.on_click(cx.listener(|this, _, _, cx| {
-                                    let next = match this.snapshot_spec.burst_count {
-                                        1 => 3,
-                                        3 => 5,
-                                        5 => 10,
-                                        _ => 1,
-                                    };
-                                    this.snapshot_spec.burst_count = next;
-                                    this.persist_ui_prefs();
-                                    cx.notify();
+                                    this.cycle_snapshot_burst(cx);
                                 }))
                             })
                             .child({
@@ -3076,18 +3188,7 @@ impl LeCamApp {
                                     b = b.ghost();
                                 }
                                 b.on_click(cx.listener(|this, _, _, cx| {
-                                    this.composition_guide = match this.composition_guide {
-                                        CompositionGuide::Off => CompositionGuide::RuleOfThirds,
-                                        CompositionGuide::RuleOfThirds => {
-                                            CompositionGuide::Crosshair
-                                        }
-                                        CompositionGuide::Crosshair => {
-                                            CompositionGuide::Portrait9x16
-                                        }
-                                        CompositionGuide::Portrait9x16 => CompositionGuide::Off,
-                                    };
-                                    this.persist_ui_prefs();
-                                    cx.notify();
+                                    this.cycle_framing_guide(cx);
                                 }))
                             })
                             .child(div().w(px(1.0)).h(px(26.0)).mx_0p5().bg(border))
@@ -3339,7 +3440,7 @@ impl LeCamApp {
                                                 .bottom_0()
                                                 .left(relative(gate_pct))
                                                 .w(px(2.0))
-                                                .bg(rgb(0xe9c16c)),
+                                                .bg(cx.theme().primary),
                                         )
                                     }),
                             ),
@@ -3431,6 +3532,23 @@ impl Render for LeCamApp {
                     return;
                 }
                 this.toggle_dark_light_theme(Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenColorSchemesAction, window, cx| {
+                if this.capturing_shortcut.is_some() || this.is_text_input_focused(window, cx) {
+                    return;
+                }
+                if this.settings_modal_open
+                    && this.settings_modal_tab == SettingsTab::General
+                    && this.highlighted_setting == Some(SettingsSection::ColorSchemes)
+                {
+                    this.close_settings_modal(cx);
+                } else {
+                    this.open_settings_section(
+                        SettingsTab::General,
+                        SettingsSection::ColorSchemes,
+                        cx,
+                    );
+                }
             }))
             .on_action(cx.listener(|this, _: &TakeSnapshotAction, window, cx| {
                 if this.is_overlay_or_gallery_open() || this.is_text_input_focused(window, cx) {

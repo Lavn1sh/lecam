@@ -212,7 +212,7 @@ impl LeCamApp {
                                                     .bg(if connected {
                                                         success
                                                     } else if st.running {
-                                                        Hsla::from(rgb(0xe9c16c))
+                                                        cx.theme().primary
                                                     } else {
                                                         muted
                                                     }),
@@ -417,7 +417,7 @@ impl LeCamApp {
                                     .bg(if connected {
                                         success
                                     } else if st.running {
-                                        Hsla::from(rgb(0xe9c16c))
+                                        cx.theme().primary
                                     } else {
                                         muted
                                     }),

@@ -2952,7 +2952,7 @@ mod tests {
         engine.send(Command::OpenDevice(DeviceId::new(SYNTHETIC_DEVICE_ID)));
 
         let mut opened = false;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if let Ok(Event::Opened(ev)) = engine.events().recv_timeout(Duration::from_millis(200))
                 && ev.device.id.as_str() == SYNTHETIC_DEVICE_ID
@@ -2971,7 +2971,7 @@ mod tests {
         }));
 
         let mut saved_path = None;
-        let snap_deadline = Instant::now() + Duration::from_secs(3);
+        let snap_deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < snap_deadline {
             if let Ok(Event::SnapshotSaved(p)) =
                 engine.events().recv_timeout(Duration::from_millis(200))

@@ -1,6 +1,6 @@
 # Maintainer: LeCam Contributors
 pkgname=lecam
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Native GPU-accelerated Linux webcam studio built with Rust and GPUI Kit"
 arch=('x86_64' 'aarch64')
@@ -24,6 +24,7 @@ optdepends=(
   'gst-plugins-bad: Hardware VA-API and NVENC video encoders'
   'gst-plugins-ugly: x264 software video encoder fallback'
   'v4l2loopback-dkms: Kernel virtual webcam (/dev/video10) for Chrome, Google Meet, and Discord'
+  'android-tools: Low-latency wired USB Android Phone Link (adb reverse)'
 )
 makedepends=('cargo' 'clang' 'pkgconf')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/Lavn1sh/lecam/archive/refs/tags/v$pkgver.tar.gz")

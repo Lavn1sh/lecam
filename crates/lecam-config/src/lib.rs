@@ -261,6 +261,28 @@ pub enum CustomShortcutTarget {
     ToggleTheme,
     /// Cycle through available color schemes.
     CycleColorScheme,
+    /// Open the Color Schemes & Custom Theme selector in Settings.
+    OpenColorSchemes,
+    /// Pause or resume an active video recording.
+    ToggleRecordPause,
+    /// Cycle snapshot self-timer delay (0s / 3s / 5s / 10s).
+    CycleTimer,
+    /// Cycle snapshot burst count (1x / 3x / 5x / 10x).
+    CycleBurst,
+    /// Cycle preview framing guide (Off / 3x3 / Crosshair / 9:16).
+    CycleFramingGuide,
+    /// Switch to the next connected camera or virtual source.
+    CycleCamera,
+    /// Release or reconnect the active camera.
+    ToggleCameraConnection,
+    /// Show or hide the controls sidebar panel.
+    ToggleSidebar,
+    /// Swap the controls sidebar between Left and Right edges.
+    ToggleSidebarSide,
+    /// Open the Phone Link / Network Cameras / Virtual Sources dialog.
+    OpenPhoneModal,
+    /// Launch Screen / Window Share virtual source picker.
+    OpenScreenCast,
 }
 
 /// A user-defined custom shortcut binding (single key or modifier combo) for an effect,
@@ -341,6 +363,7 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         ("gallery_prev".to_owned(), "left".to_owned()),
         ("gallery_next".to_owned(), "right".to_owned()),
         ("toggle_theme".to_owned(), "alt-t".to_owned()),
+        ("color_schemes".to_owned(), "alt-c".to_owned()),
         ("quit".to_owned(), "ctrl-q".to_owned()),
     ])
 }

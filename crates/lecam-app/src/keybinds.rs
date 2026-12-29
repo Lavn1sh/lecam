@@ -9,10 +9,10 @@ use gpui_kit::*;
 use lecam_config::CustomShortcut;
 
 use crate::app::{
-    CloseOverlayAction, GalleryNextAction, GalleryPrevAction, OpenSearchAction, OpenSettingsAction,
-    QuitAction, TakeSnapshotAction, ToggleCompactAction, ToggleGalleryAction, ToggleHudAction,
-    ToggleMirrorAction, ToggleRecordAction, ToggleSplitCompareAction, ToggleThemeAction,
-    ToggleVcamAction,
+    CloseOverlayAction, GalleryNextAction, GalleryPrevAction, OpenColorSchemesAction,
+    OpenSearchAction, OpenSettingsAction, QuitAction, TakeSnapshotAction, ToggleCompactAction,
+    ToggleGalleryAction, ToggleHudAction, ToggleMirrorAction, ToggleRecordAction,
+    ToggleSplitCompareAction, ToggleThemeAction, ToggleVcamAction,
 };
 
 /// Snapshot of GPUI Kit's internal keybindings captured right after `gpui_kit::init(cx)`
@@ -167,6 +167,14 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         context: GLOBAL_CTX,
     },
     ShortcutMeta {
+        id: "color_schemes",
+        label: "Color Schemes & Custom Theme",
+        description: "Open the Color Schemes picker and theme.toml custom theme controls",
+        category: ShortcutCategory::Navigation,
+        default_key: "alt-c",
+        context: GLOBAL_CTX,
+    },
+    ShortcutMeta {
         id: "quit",
         label: "Quit LeCam",
         description: "Save preferences and exit immediately",
@@ -191,6 +199,7 @@ fn boxed_action_for_id(id: &str) -> Option<Box<dyn Action>> {
         "gallery_prev" => Box::new(GalleryPrevAction),
         "gallery_next" => Box::new(GalleryNextAction),
         "toggle_theme" => Box::new(ToggleThemeAction),
+        "color_schemes" => Box::new(OpenColorSchemesAction),
         "quit" => Box::new(QuitAction),
         _ => return None,
     })

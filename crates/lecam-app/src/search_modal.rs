@@ -12,12 +12,12 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lecam_config::{ColorSchemeId, PanelSide};
-use lecam_core::{ControlGroup, EffectNodeSpec};
+use lecam_config::{ColorSchemeId, CompositionGuide, PanelSide};
+use lecam_core::{ControlGroup, DeviceId, EffectNodeSpec, RecordingState};
 use lecam_engine::Command;
 
 use crate::{
-    app::{InspectorTab, LeCamApp},
+    app::{InspectorTab, LeCamApp, clean_device_display_name},
     help_copy::{control_description, effect_description},
     inspector::text_input_box,
     keybinds::format_keycap_display,
@@ -52,6 +52,12 @@ enum SearchTarget {
     OpenScreenCast,
     ActionSnapshot,
     ActionToggleRecord,
+    ActionToggleRecordPause,
+    ActionCycleTimer,
+    ActionCycleBurst,
+    ActionCycleFramingGuide,
+    ActionCycleCamera,
+    ActionSwitchCamera(DeviceId),
     ActionToggleVcam,
     ActionToggleMirror,
     ActionToggleSplit,
@@ -61,6 +67,7 @@ enum SearchTarget {
     ActionAutoWb,
     ActionToggleHud,
     ActionToggleCompact,
+    ActionToggleSidebar,
     ActionToggleGallery,
     ActionToggleTheme,
     ActionSetColorScheme(ColorSchemeId),
@@ -127,6 +134,95 @@ impl LeCamApp {
             shortcut_action: Some("record"),
             active_badge: None,
             target: SearchTarget::ActionToggleRecord,
+        });
+        items.push(SearchItem {
+            title: "Pause / Resume Recording".to_owned(),
+            subtitle: "Pause or resume the currently active video recording".to_owned(),
+            category: "Action",
+            keywords: "pause resume recording hold video".to_owned(),
+            icon: IconName::Pause,
+            shortcut_action: None,
+            active_badge: match self.recording_state {
+                RecordingState::Active { paused: true, .. } => Some("Paused"),
+                RecordingState::Active { paused: false, .. } => Some("Recording"),
+                _ => None,
+            },
+            target: SearchTarget::ActionToggleRecordPause,
+        });
+        items.push(SearchItem {
+            title: "Cycle Snapshot Self-Timer".to_owned(),
+            subtitle: format!(
+                "Cycle countdown timer 0s / 3s / 5s / 10s (currently {}s)",
+                self.snapshot_spec.delay_secs
+            ),
+            category: "Action",
+            keywords: "timer countdown delay self snapshot 3s 5s 10s".to_owned(),
+            icon: IconName::Timer,
+            shortcut_action: None,
+            active_badge: (self.snapshot_spec.delay_secs > 0).then_some("On"),
+            target: SearchTarget::ActionCycleTimer,
+        });
+        items.push(SearchItem {
+            title: "Cycle Snapshot Burst Count".to_owned(),
+            subtitle: format!(
+                "Cycle multi-shot burst 1× / 3× / 5× / 10× (currently {}×)",
+                self.snapshot_spec.burst_count.max(1)
+            ),
+            category: "Action",
+            keywords: "burst multi shot photos sequence 3x 5x 10x".to_owned(),
+            icon: IconName::Layers,
+            shortcut_action: None,
+            active_badge: (self.snapshot_spec.burst_count > 1).then_some("Burst"),
+            target: SearchTarget::ActionCycleBurst,
+        });
+        items.push(SearchItem {
+            title: "Cycle Framing Guide Overlay".to_owned(),
+            subtitle: format!(
+                "Step through Off / Rule of Thirds / Center Crosshair / 9:16 (now {})",
+                match self.composition_guide {
+                    CompositionGuide::Off => "Off",
+                    CompositionGuide::RuleOfThirds => "3×3 Thirds",
+                    CompositionGuide::Crosshair => "Center +",
+                    CompositionGuide::Portrait9x16 => "9:16 Safe Zone",
+                }
+            ),
+            category: "Action",
+            keywords: "framing guide grid thirds crosshair 9:16 portrait overlay cycle".to_owned(),
+            icon: IconName::Grid3x3,
+            shortcut_action: None,
+            active_badge: (self.composition_guide != CompositionGuide::Off).then_some("On"),
+            target: SearchTarget::ActionCycleFramingGuide,
+        });
+        items.push(SearchItem {
+            title: "Switch / Cycle Camera Source".to_owned(),
+            subtitle: "Jump to the next connected webcam, phone camera, or virtual source"
+                .to_owned(),
+            category: "Action",
+            keywords: "switch cycle next camera webcam phone source device".to_owned(),
+            icon: IconName::Camera,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::ActionCycleCamera,
+        });
+        items.push(SearchItem {
+            title: if self.panel_open {
+                "Hide Controls Sidebar"
+            } else {
+                "Show Controls Sidebar"
+            }
+            .to_owned(),
+            subtitle: "Toggle visibility of the Camera / Effects / Output / Presets sidebar"
+                .to_owned(),
+            category: "Action",
+            keywords: "sidebar panel show hide toggle inspector collapse expand".to_owned(),
+            icon: if self.panel_side == PanelSide::Left {
+                IconName::PanelLeft
+            } else {
+                IconName::PanelRight
+            },
+            shortcut_action: None,
+            active_badge: self.panel_open.then_some("Open"),
+            target: SearchTarget::ActionToggleSidebar,
         });
         items.push(SearchItem {
             title: "Toggle Virtual Camera".to_owned(),
@@ -347,6 +443,22 @@ impl LeCamApp {
             target: SearchTarget::OpenSettingsSection(
                 SettingsTab::General,
                 SettingsSection::SidebarLayout,
+            ),
+        });
+        items.push(SearchItem {
+            title: "Color Schemes & Custom Theme (theme.toml)".to_owned(),
+            subtitle: format!(
+                "Open Settings → General to browse all 9 Dark/Light schemes or configure Matugen / Noctalia theme.toml (now {})",
+                self.color_scheme.label()
+            ),
+            category: "Setting",
+            keywords: "color scheme schemes list palette theme custom theme.toml matugen noctalia pywal wallpaper gruvbox catppuccin nord tokyo rose everforest kanagawa solarized".to_owned(),
+            icon: IconName::Sparkles,
+            shortcut_action: Some("color_schemes"),
+            active_badge: None,
+            target: SearchTarget::OpenSettingsSection(
+                SettingsTab::General,
+                SettingsSection::ColorSchemes,
             ),
         });
         items.push(SearchItem {
@@ -756,6 +868,22 @@ impl LeCamApp {
             });
         }
 
+        // 7. Connected Cameras & Virtual Sources
+        for dev in self.devices.iter().filter(|d| !d.is_loopback) {
+            let active = self.active_device.as_ref().is_some_and(|a| a.id == dev.id);
+            let display = clean_device_display_name(&dev.name);
+            items.push(SearchItem {
+                title: format!("Switch Camera: {display}"),
+                subtitle: format!("Open {} ({})", dev.path, dev.driver),
+                category: "Camera",
+                keywords: format!("camera device source switch {} {}", display, dev.path),
+                icon: IconName::Camera,
+                shortcut_action: None,
+                active_badge: active.then_some("Active"),
+                target: SearchTarget::ActionSwitchCamera(dev.id.clone()),
+            });
+        }
+
         items
     }
 
@@ -979,6 +1107,29 @@ impl LeCamApp {
             }
             SearchTarget::ActionToggleRecord => {
                 self.toggle_recording_public();
+            }
+            SearchTarget::ActionToggleRecordPause => {
+                self.toggle_record_pause(cx);
+            }
+            SearchTarget::ActionCycleTimer => {
+                self.cycle_snapshot_timer(cx);
+            }
+            SearchTarget::ActionCycleBurst => {
+                self.cycle_snapshot_burst(cx);
+            }
+            SearchTarget::ActionCycleFramingGuide => {
+                self.cycle_framing_guide(cx);
+            }
+            SearchTarget::ActionCycleCamera => {
+                self.cycle_camera_source(cx);
+            }
+            SearchTarget::ActionSwitchCamera(dev_id) => {
+                self.engine.send(Command::OpenDevice(dev_id));
+            }
+            SearchTarget::ActionToggleSidebar => {
+                self.panel_open = !self.panel_open;
+                self.persist_ui_prefs();
+                self.sync_mic_monitor();
             }
             SearchTarget::ActionToggleVcam => {
                 self.toggle_quick_vcam_public(cx);

@@ -47,6 +47,7 @@ pub(crate) enum SettingsTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     Theme,
+    ColorSchemes,
     FontSize,
     SidebarLayout,
     WindowBehavior,
@@ -151,6 +152,37 @@ impl LeCamApp {
             }
             CustomShortcutTarget::ToggleTheme => ("Feature", "Toggle Dark / Light Mode".to_owned()),
             CustomShortcutTarget::CycleColorScheme => ("Feature", "Cycle Color Scheme".to_owned()),
+            CustomShortcutTarget::OpenColorSchemes => {
+                ("Feature", "Open Color Schemes List".to_owned())
+            }
+            CustomShortcutTarget::ToggleRecordPause => {
+                ("Feature", "Pause / Resume Recording".to_owned())
+            }
+            CustomShortcutTarget::CycleTimer => ("Feature", "Cycle Snapshot Self-Timer".to_owned()),
+            CustomShortcutTarget::CycleBurst => {
+                ("Feature", "Cycle Snapshot Burst Count".to_owned())
+            }
+            CustomShortcutTarget::CycleFramingGuide => {
+                ("Feature", "Cycle Framing Guide".to_owned())
+            }
+            CustomShortcutTarget::CycleCamera => {
+                ("Feature", "Switch / Cycle Camera Source".to_owned())
+            }
+            CustomShortcutTarget::ToggleCameraConnection => {
+                ("Feature", "Release / Reconnect Camera".to_owned())
+            }
+            CustomShortcutTarget::ToggleSidebar => {
+                ("Feature", "Show / Hide Controls Sidebar".to_owned())
+            }
+            CustomShortcutTarget::ToggleSidebarSide => {
+                ("Feature", "Move Sidebar Left / Right".to_owned())
+            }
+            CustomShortcutTarget::OpenPhoneModal => {
+                ("Feature", "Open Phone & Virtual Sources".to_owned())
+            }
+            CustomShortcutTarget::OpenScreenCast => {
+                ("Feature", "Start Screen / Window Share".to_owned())
+            }
         }
     }
 
@@ -350,6 +382,7 @@ impl LeCamApp {
                 let panel_side = self.panel_side;
                 let hl = self.highlighted_setting;
                 let hl_theme = hl == Some(SettingsSection::Theme);
+                let hl_schemes = hl == Some(SettingsSection::ColorSchemes);
                 let hl_font = hl == Some(SettingsSection::FontSize);
                 let hl_sidebar = hl == Some(SettingsSection::SidebarLayout);
                 let hl_window = hl == Some(SettingsSection::WindowBehavior);
@@ -519,13 +552,13 @@ impl LeCamApp {
                                     .p_2()
                                     .rounded_lg()
                                     .border_t_1()
-                                    .border_color(if hl_theme {
+                                    .border_color(if hl_schemes || hl_theme {
                                         primary.opacity(0.65)
                                     } else {
                                         border.opacity(0.5)
                                     })
-                                    .when(hl_theme, |d| {
-                                        d.bg(primary.opacity(0.08))
+                                    .when(hl_schemes || hl_theme, |d| {
+                                        d.bg(primary.opacity(0.10))
                                             .border_1()
                                             .border_color(primary.opacity(0.65))
                                     })
@@ -1612,6 +1645,17 @@ impl LeCamApp {
                             ("histogram", "Luminance Histogram", CustomShortcutTarget::ToggleHistogram),
                             ("toggle_theme", "Toggle Dark / Light", CustomShortcutTarget::ToggleTheme),
                             ("cycle_scheme", "Cycle Color Scheme", CustomShortcutTarget::CycleColorScheme),
+                            ("open_schemes", "Open Color Schemes", CustomShortcutTarget::OpenColorSchemes),
+                            ("rec_pause", "Pause / Resume Recording", CustomShortcutTarget::ToggleRecordPause),
+                            ("cycle_timer", "Cycle Self-Timer", CustomShortcutTarget::CycleTimer),
+                            ("cycle_burst", "Cycle Burst Count", CustomShortcutTarget::CycleBurst),
+                            ("cycle_guide", "Cycle Framing Guide", CustomShortcutTarget::CycleFramingGuide),
+                            ("cycle_cam", "Cycle Camera Source", CustomShortcutTarget::CycleCamera),
+                            ("toggle_cam", "Release / Reconnect Camera", CustomShortcutTarget::ToggleCameraConnection),
+                            ("toggle_sidebar", "Show / Hide Sidebar", CustomShortcutTarget::ToggleSidebar),
+                            ("sidebar_side", "Swap Sidebar Left / Right", CustomShortcutTarget::ToggleSidebarSide),
+                            ("open_phone", "Open Phone & Sources", CustomShortcutTarget::OpenPhoneModal),
+                            ("screen_share", "Screen / Window Share", CustomShortcutTarget::OpenScreenCast),
                         ];
                         feats
                             .into_iter()

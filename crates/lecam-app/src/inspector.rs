@@ -3446,7 +3446,7 @@ impl LeCamApp {
                                                 .bottom_0()
                                                 .left(relative(gate_pct))
                                                 .w(px(2.0))
-                                                .bg(rgb(0xe9c16c)),
+                                                .bg(cx.theme().primary),
                                         )
                                     }),
                             ),
@@ -4529,11 +4529,7 @@ impl LeCamApp {
                         .flex_shrink_0()
                         .rounded_md()
                         .border_1()
-                        .border_color(if is_sel {
-                            Hsla::from(rgb(0xe9c16c))
-                        } else {
-                            border
-                        })
+                        .border_color(if is_sel { cx.theme().primary } else { border })
                         .into_any_element()
                 } else {
                     div()
