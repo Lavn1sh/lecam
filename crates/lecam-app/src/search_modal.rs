@@ -1,0 +1,1056 @@
+//! Global Quick Search / Command Palette (`Ctrl+K`) for instantly finding and jumping to
+//! any effect, filter, camera control, setting, preset, profile, virtual source, or action.
+
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+        button::{Button, ButtonVariants as _},
+        input::Input,
+        scroll::ScrollableElement as _,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use lecam_core::EffectNodeSpec;
+use lecam_engine::Command;
+
+use crate::{
+    app::{InspectorTab, LeCamApp},
+    help_copy::{control_description, effect_description},
+    inspector::text_input_box,
+    keybinds::format_keycap_display,
+    phone_modal::PhoneModalTab,
+    settings_modal::SettingsTab,
+    theme::apply_studio_theme,
+};
+
+#[derive(Clone, Debug)]
+enum SearchTarget {
+    AddOrFocusEffect(String),
+    ApplyPreset(String),
+    ToggleProfile(String),
+    JumpCameraTab {
+        expand_advanced: bool,
+    },
+    JumpOutputVcam {
+        expand_advanced: bool,
+    },
+    JumpOutputRecording {
+        expand_format: bool,
+        expand_dsp: bool,
+    },
+    JumpOutputSnapshots {
+        expand_advanced: bool,
+    },
+    JumpPresetsTab,
+    OpenSettings(SettingsTab),
+    OpenPhoneModal(PhoneModalTab),
+    OpenScreenCast,
+    ActionSnapshot,
+    ActionToggleRecord,
+    ActionToggleVcam,
+    ActionToggleMirror,
+    ActionToggleSplit,
+    ActionToggleZebras,
+    ActionToggleHistogram,
+    ActionAutoWb,
+    ActionToggleHud,
+    ActionToggleCompact,
+    ActionToggleGallery,
+    ActionToggleTheme,
+    ActionToggleCameraConn,
+    ActionRefreshDevices,
+    ActionReloadShaders,
+}
+
+#[derive(Clone)]
+struct SearchItem {
+    title: String,
+    subtitle: String,
+    category: &'static str,
+    keywords: String,
+    icon: IconName,
+    shortcut_action: Option<&'static str>,
+    active_badge: Option<&'static str>,
+    target: SearchTarget,
+}
+
+impl LeCamApp {
+    pub(crate) fn open_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_modal_open = false;
+        self.phone_modal_open = false;
+        self.search_modal_open = true;
+        self.search_selected_index = 0;
+        self.search_query_input.update(cx, |st, cx| {
+            st.set_value("", window, cx);
+            st.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_modal_open = false;
+        self.search_selected_index = 0;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn build_search_items(&self) -> Vec<SearchItem> {
+        let mut items: Vec<SearchItem> = Vec::with_capacity(72);
+
+        // 1. Core Studio Actions
+        items.push(SearchItem {
+            title: "Take Snapshot".to_owned(),
+            subtitle: "Capture a still photo with current format, timer, and burst".to_owned(),
+            category: "Action",
+            keywords: "photo picture screenshot still capture shutter".to_owned(),
+            icon: IconName::Camera,
+            shortcut_action: Some("snapshot"),
+            active_badge: None,
+            target: SearchTarget::ActionSnapshot,
+        });
+        items.push(SearchItem {
+            title: "Start / Stop Video Recording".to_owned(),
+            subtitle: "Record video clip with optional RNNoise-filtered microphone".to_owned(),
+            category: "Action",
+            keywords: "record video movie clip mkv mp4 webm".to_owned(),
+            icon: IconName::Video,
+            shortcut_action: Some("record"),
+            active_badge: None,
+            target: SearchTarget::ActionToggleRecord,
+        });
+        items.push(SearchItem {
+            title: "Toggle Virtual Camera".to_owned(),
+            subtitle: "Start or stop PipeWire / V4L2 virtual camera for OBS, Meet, Discord"
+                .to_owned(),
+            category: "Action",
+            keywords: "vcam virtual webcam obs meet zoom discord pipewire loopback".to_owned(),
+            icon: IconName::Radio,
+            shortcut_action: Some("vcam"),
+            active_badge: (self.vcam_state.pipewire_active
+                || self.vcam_state.loopback_active.is_some())
+            .then_some("Live"),
+            target: SearchTarget::ActionToggleVcam,
+        });
+        items.push(SearchItem {
+            title: "Auto White Balance (1-Click)".to_owned(),
+            subtitle: "Sample current frame midtones to neutralize warm or cool casts".to_owned(),
+            category: "Action",
+            keywords: "wb color balance temperature tint gray world fix".to_owned(),
+            icon: IconName::Sparkles,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::ActionAutoWb,
+        });
+        items.push(SearchItem {
+            title: "Mirror Horizontal".to_owned(),
+            subtitle: "Flip preview and output left-to-right".to_owned(),
+            category: "Action",
+            keywords: "flip horizontal reverse selfie mirror".to_owned(),
+            icon: IconName::FlipHorizontal2,
+            shortcut_action: Some("mirror"),
+            active_badge: self.effects_chain.mirror_horizontal.then_some("On"),
+            target: SearchTarget::ActionToggleMirror,
+        });
+        items.push(SearchItem {
+            title: "A/B Split Compare".to_owned(),
+            subtitle: "Draggable before/after divider comparing Original vs Effects".to_owned(),
+            category: "Action",
+            keywords: "compare before after divider split preview".to_owned(),
+            icon: IconName::Columns2,
+            shortcut_action: Some("split_compare"),
+            active_badge: self.effects_chain.split_compare.then_some("On"),
+            target: SearchTarget::ActionToggleSplit,
+        });
+        items.push(SearchItem {
+            title: "Overexposure Zebra Stripes".to_owned(),
+            subtitle: "Preview-only animated stripes highlighting clipped highlights (>94% luma)"
+                .to_owned(),
+            category: "Assist",
+            keywords: "exposure zebras clipping bright highlights assist".to_owned(),
+            icon: IconName::Contrast,
+            shortcut_action: None,
+            active_badge: self.show_zebras.then_some("On"),
+            target: SearchTarget::ActionToggleZebras,
+        });
+        items.push(SearchItem {
+            title: "Luminance Histogram".to_owned(),
+            subtitle: "Live 10 Hz brightness distribution chart in preview".to_owned(),
+            category: "Assist",
+            keywords: "histogram luma exposure graph levels assist".to_owned(),
+            icon: IconName::ChartBar,
+            shortcut_action: None,
+            active_badge: self.show_histogram.then_some("On"),
+            target: SearchTarget::ActionToggleHistogram,
+        });
+        items.push(SearchItem {
+            title: "Keyboard Shortcuts".to_owned(),
+            subtitle: "View, customize, or reset studio keybinds".to_owned(),
+            category: "Settings",
+            keywords: "keybinds hotkeys shortcuts keys bindings".to_owned(),
+            icon: IconName::Keyboard,
+            shortcut_action: Some("settings"),
+            active_badge: None,
+            target: SearchTarget::OpenSettings(SettingsTab::Shortcuts),
+        });
+        items.push(SearchItem {
+            title: "Remote Control & IPC Socket".to_owned(),
+            subtitle:
+                "Inspect Unix socket and copy `lecam-cli ctl` commands for Stream Deck / Hyprland"
+                    .to_owned(),
+            category: "Settings",
+            keywords: "ipc socket cli ctl hyprland sway stream deck waybar remote automation"
+                .to_owned(),
+            icon: IconName::Terminal,
+            shortcut_action: None,
+            active_badge: self.engine.ipc_socket_path().is_some().then_some("Active"),
+            target: SearchTarget::OpenSettings(SettingsTab::RemoteIpc),
+        });
+        items.push(SearchItem {
+            title: "Studio Settings & Capture Folders".to_owned(),
+            subtitle: "Theme, close behavior, snapshots folder, and recordings folder".to_owned(),
+            category: "Settings",
+            keywords: "preferences config folders directory path dark light theme".to_owned(),
+            icon: IconName::Settings,
+            shortcut_action: Some("settings"),
+            active_badge: None,
+            target: SearchTarget::OpenSettings(SettingsTab::General),
+        });
+        items.push(SearchItem {
+            title: "Hardware Info, FPS Verifier & Diagnostics".to_owned(),
+            subtitle: "Camera driver details, 3s FPS test, logs, JSON report, custom WGSL shaders"
+                .to_owned(),
+            category: "Settings",
+            keywords: "diagnostics logs debug json driver usb fps measure shaders".to_owned(),
+            icon: IconName::Activity,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenSettings(SettingsTab::Diagnostics),
+        });
+        items.push(SearchItem {
+            title: "Phone Link (Zero-App QR & USB)".to_owned(),
+            subtitle: "Use your Android or iPhone as a low-latency webcam via QR or USB".to_owned(),
+            category: "Source",
+            keywords: "smartphone phone qr android iphone usb adb mobile camera".to_owned(),
+            icon: IconName::Smartphone,
+            shortcut_action: None,
+            active_badge: self.phone_link_state.running.then_some("Live"),
+            target: SearchTarget::OpenPhoneModal(PhoneModalTab::QrLink),
+        });
+        items.push(SearchItem {
+            title: "Larix Broadcaster / RTMP Push Ingest".to_owned(),
+            subtitle: "Hardware-decoded RTMP server for Larix or OBS mobile streams".to_owned(),
+            category: "Source",
+            keywords: "larix rtmp push ingest h264 stream mobile".to_owned(),
+            icon: IconName::Radio,
+            shortcut_action: None,
+            active_badge: self.rtmp_ingest_state.running.then_some("Live"),
+            target: SearchTarget::OpenPhoneModal(PhoneModalTab::LarixRtmp),
+        });
+        items.push(SearchItem {
+            title: "Pull Network Stream (HTTP / RTSP / SRT)".to_owned(),
+            subtitle: "Connect IP Webcam, DroidCam, or network cameras by URL".to_owned(),
+            category: "Source",
+            keywords: "ip webcam droidcam rtsp http mjpeg srt url network stream".to_owned(),
+            icon: IconName::Globe,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenPhoneModal(PhoneModalTab::NetworkStream),
+        });
+        items.push(SearchItem {
+            title: "Screen / Window Share (Virtual Source)".to_owned(),
+            subtitle: "Share a desktop monitor or window through LeCam's GPU pipeline".to_owned(),
+            category: "Source",
+            keywords: "screen share window monitor desktop portal pipewire capture".to_owned(),
+            icon: IconName::Monitor,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenScreenCast,
+        });
+        items.push(SearchItem {
+            title: "Image / Video File Virtual Source".to_owned(),
+            subtitle: "Feed a static image or looping video clip into your virtual camera"
+                .to_owned(),
+            category: "Source",
+            keywords: "image video file slide presentation virtual source loop".to_owned(),
+            icon: IconName::Image,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenPhoneModal(PhoneModalTab::VirtualSources),
+        });
+        items.push(SearchItem {
+            title: "Captures Gallery".to_owned(),
+            subtitle: "Browse recent snapshots and recordings in the lightbox".to_owned(),
+            category: "Action",
+            keywords: "gallery photos videos recent captures viewer lightbox".to_owned(),
+            icon: IconName::Images,
+            shortcut_action: Some("gallery"),
+            active_badge: None,
+            target: SearchTarget::ActionToggleGallery,
+        });
+        items.push(SearchItem {
+            title: "Switch Dark / Light Theme".to_owned(),
+            subtitle: "Toggle between pure-black dark mode and warm off-white light mode"
+                .to_owned(),
+            category: "Action",
+            keywords: "theme appearance dark light mode gold color".to_owned(),
+            icon: if self.dark_mode {
+                IconName::Sun
+            } else {
+                IconName::Moon
+            },
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::ActionToggleTheme,
+        });
+        items.push(SearchItem {
+            title: "Performance Overlay (HUD)".to_owned(),
+            subtitle: "Toggle live FPS, latency, and GPU timing telemetry".to_owned(),
+            category: "Action",
+            keywords: "hud fps stats latency telemetry performance".to_owned(),
+            icon: IconName::CircleGauge,
+            shortcut_action: Some("hud"),
+            active_badge: self.show_hud.then_some("On"),
+            target: SearchTarget::ActionToggleHud,
+        });
+        items.push(SearchItem {
+            title: "Focus Mode (Hide Chrome)".to_owned(),
+            subtitle: "Show full-bleed camera preview with minimal floating dock".to_owned(),
+            category: "Action",
+            keywords: "focus compact fullscreen minimal hide sidebar".to_owned(),
+            icon: IconName::Maximize2,
+            shortcut_action: Some("compact"),
+            active_badge: self.compact_mode.then_some("On"),
+            target: SearchTarget::ActionToggleCompact,
+        });
+        items.push(SearchItem {
+            title: if self.active_device.is_some() {
+                "Release Camera (Disconnect)"
+            } else {
+                "Reconnect Camera"
+            }
+            .to_owned(),
+            subtitle: "Free camera for OBS/browser or reconnect last device".to_owned(),
+            category: "Action",
+            keywords: "release disconnect reconnect camera obs free".to_owned(),
+            icon: IconName::CameraOff,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::ActionToggleCameraConn,
+        });
+        items.push(SearchItem {
+            title: "Rescan Cameras".to_owned(),
+            subtitle: "Re-enumerate connected USB, PipeWire, and virtual video devices".to_owned(),
+            category: "Action",
+            keywords: "refresh rescan detect cameras usb devices".to_owned(),
+            icon: IconName::RefreshCw,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::ActionRefreshDevices,
+        });
+        items.push(SearchItem {
+            title: "Reload Custom WGSL Shaders".to_owned(),
+            subtitle: "Recompile user `.wgsl` shader files from your shaders folder".to_owned(),
+            category: "Action",
+            keywords: "wgsl custom shader reload compile".to_owned(),
+            icon: IconName::RefreshCw,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::ActionReloadShaders,
+        });
+
+        // 2. Settings & Config jump targets (auto-expand the right section!)
+        let setting_jumps: &[(&str, &str, &str, IconName, SearchTarget)] = &[
+            (
+                "Resolution & Frame Rate",
+                "Change camera capture size (720p, 1080p) and FPS",
+                "resolution fps size capture mode 1080p 720p",
+                IconName::Camera,
+                SearchTarget::JumpCameraTab {
+                    expand_advanced: false,
+                },
+            ),
+            (
+                "Framing Guides (Thirds / Center / 9:16)",
+                "Preview-only composition lines and vertical 9:16 safe zone",
+                "guides grid rule of thirds crosshair 9:16 portrait framing",
+                IconName::Camera,
+                SearchTarget::JumpCameraTab {
+                    expand_advanced: false,
+                },
+            ),
+            (
+                "Pixel Format (MJPG / YUYV / NV12)",
+                "Select raw sensor encoding format in Camera → Advanced",
+                "fourcc pixel format mjpg yuyv nv12 raw encoding",
+                IconName::SlidersHorizontal,
+                SearchTarget::JumpCameraTab {
+                    expand_advanced: true,
+                },
+            ),
+            (
+                "Privacy Slate & Custom Image",
+                "Pause virtual camera feed or set a custom fallback image",
+                "privacy slate pause fallback image vcam",
+                IconName::Radio,
+                SearchTarget::JumpOutputVcam {
+                    expand_advanced: true,
+                },
+            ),
+            (
+                "Virtual Camera Output Size (720p / 1080p / 9:16)",
+                "Scale or center-crop virtual camera output dimensions",
+                "vcam output size resolution 9:16 vertical portrait",
+                IconName::Radio,
+                SearchTarget::JumpOutputVcam {
+                    expand_advanced: true,
+                },
+            ),
+            (
+                "Recording Container, Bitrate & Codec",
+                "Choose MKV / MP4 / WebM, bitrate (3M–20M), and H.264 / HEVC / AV1 / VP9",
+                "container mkv mp4 webm bitrate codec h264 hevc av1 vp9 encoder",
+                IconName::Video,
+                SearchTarget::JumpOutputRecording {
+                    expand_format: true,
+                    expand_dsp: false,
+                },
+            ),
+            (
+                "Microphone Noise Filter (RNNoise), Gate & Vocal Compressor",
+                "Tune RNNoise suppression, gate threshold, rumble filter, compressor, and limiter",
+                "microphone mic audio denoise rnnoise noise gate compressor limiter rumble preset",
+                IconName::Mic,
+                SearchTarget::JumpOutputRecording {
+                    expand_format: false,
+                    expand_dsp: true,
+                },
+            ),
+            (
+                "Snapshot Format (PNG / JPEG / WebP / AVIF), Timer & Burst",
+                "Configure still image format, self-timer delay, burst count, and clipboard copy",
+                "snapshot photo png jpeg webp avif timer burst clipboard",
+                IconName::Camera,
+                SearchTarget::JumpOutputSnapshots {
+                    expand_advanced: true,
+                },
+            ),
+            (
+                "Camera Presets & Scene Profiles",
+                "Switch camera looks with live preview swatches or bind scene profiles",
+                "presets profiles swatches looks save",
+                IconName::Bookmark,
+                SearchTarget::JumpPresetsTab,
+            ),
+        ];
+        for (title, sub, kw, icon, target) in setting_jumps {
+            items.push(SearchItem {
+                title: (*title).to_owned(),
+                subtitle: (*sub).to_owned(),
+                category: "Setting",
+                keywords: (*kw).to_owned(),
+                icon: *icon,
+                shortcut_action: None,
+                active_badge: None,
+                target: target.clone(),
+            });
+        }
+
+        // 3. All Shader Effects & Filters
+        for meta in &self.effects_catalog {
+            let active = self
+                .effects_chain
+                .nodes
+                .iter()
+                .any(|n| n.effect_id == meta.id && n.enabled);
+            let param_names = meta
+                .params
+                .iter()
+                .map(|p| p.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            items.push(SearchItem {
+                title: meta.name.clone(),
+                subtitle: effect_description(&meta.id).to_owned(),
+                category: "Effect",
+                keywords: format!(
+                    "{} {} {} filter shader",
+                    meta.id,
+                    meta.category.label(),
+                    param_names
+                ),
+                icon: IconName::Sparkles,
+                shortcut_action: None,
+                active_badge: active.then_some("Active"),
+                target: SearchTarget::AddOrFocusEffect(meta.id.clone()),
+            });
+        }
+
+        // 4. Hardware Camera Controls on active device
+        for ctrl in self.controls.iter().filter(|c| !c.is_software) {
+            items.push(SearchItem {
+                title: ctrl.name.clone(),
+                subtitle: control_description(&ctrl.slug, ctrl.group).to_owned(),
+                category: "Control",
+                keywords: format!("{} {} hardware v4l2 camera", ctrl.slug, ctrl.group.label()),
+                icon: IconName::SlidersHorizontal,
+                shortcut_action: None,
+                active_badge: (ctrl.value != ctrl.default && ctrl.flags.is_writable())
+                    .then_some("Modified"),
+                target: SearchTarget::JumpCameraTab {
+                    expand_advanced: false,
+                },
+            });
+        }
+
+        // 5. Camera Presets
+        for preset in &self.presets {
+            let active = self.active_preset.as_deref() == Some(preset.id.as_str());
+            items.push(SearchItem {
+                title: preset.name.clone(),
+                subtitle: format!(
+                    "Apply camera preset ({} effects)",
+                    preset.effects.nodes.len()
+                ),
+                category: "Preset",
+                keywords: format!("preset look style {}", preset.id),
+                icon: IconName::Bookmark,
+                shortcut_action: None,
+                active_badge: active.then_some("Active"),
+                target: SearchTarget::ApplyPreset(preset.id.clone()),
+            });
+        }
+
+        // 6. Scene Profiles
+        for prof in &self.profiles {
+            let active = self.active_profile.as_deref() == Some(prof.id.as_str());
+            items.push(SearchItem {
+                title: format!("{} Profile", prof.name),
+                subtitle: "Activate or toggle global scene profile".to_owned(),
+                category: "Profile",
+                keywords: format!("profile scene {}", prof.id),
+                icon: IconName::Bookmark,
+                shortcut_action: None,
+                active_badge: active.then_some("Active"),
+                target: SearchTarget::ToggleProfile(prof.id.clone()),
+            });
+        }
+
+        items
+    }
+
+    fn filtered_search_items(&self, cx: &App) -> Vec<SearchItem> {
+        let query = self
+            .search_query_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let all = self.build_search_items();
+        if query.is_empty() {
+            return all.into_iter().take(24).collect();
+        }
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        let mut scored: Vec<(i32, SearchItem)> = all
+            .into_iter()
+            .filter_map(|item| {
+                let title_l = item.title.to_ascii_lowercase();
+                let sub_l = item.subtitle.to_ascii_lowercase();
+                let kw_l = item.keywords.to_ascii_lowercase();
+                let cat_l = item.category.to_ascii_lowercase();
+                let mut score = 0i32;
+                for tok in &tokens {
+                    if title_l == *tok {
+                        score += 120;
+                    } else if title_l.starts_with(tok) {
+                        score += 80;
+                    } else if title_l.contains(tok) {
+                        score += 55;
+                    } else if cat_l.contains(tok) {
+                        score += 30;
+                    } else if kw_l.contains(tok) {
+                        score += 24;
+                    } else if sub_l.contains(tok) {
+                        score += 14;
+                    } else {
+                        return None;
+                    }
+                }
+                if item.active_badge.is_some() {
+                    score += 5;
+                }
+                Some((score, item))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        scored.into_iter().take(28).map(|(_, it)| it).collect()
+    }
+
+    pub(crate) fn handle_search_key_nav(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.search_modal_open {
+            return false;
+        }
+        let key = ev.keystroke.key.trim().to_ascii_lowercase();
+        let results = self.filtered_search_items(cx);
+        match key.as_str() {
+            "escape" => {
+                self.close_search_modal(window, cx);
+                true
+            }
+            "down" => {
+                if !results.is_empty() {
+                    self.search_selected_index = (self.search_selected_index + 1) % results.len();
+                    cx.notify();
+                }
+                true
+            }
+            "up" => {
+                if !results.is_empty() {
+                    self.search_selected_index = if self.search_selected_index == 0 {
+                        results.len() - 1
+                    } else {
+                        self.search_selected_index - 1
+                    };
+                    cx.notify();
+                }
+                true
+            }
+            "enter" | "return" => {
+                if let Some(item) = results.get(self.search_selected_index).cloned() {
+                    self.execute_search_target(item.target, window, cx);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn execute_search_target(
+        &mut self,
+        target: SearchTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_search_modal(window, cx);
+        match target {
+            SearchTarget::AddOrFocusEffect(effect_id) => {
+                self.panel_open = true;
+                self.compact_mode = false;
+                self.active_tab = InspectorTab::Effects;
+                if let Some(existing) = self
+                    .effects_chain
+                    .nodes
+                    .iter_mut()
+                    .find(|n| n.effect_id == effect_id)
+                {
+                    existing.enabled = true;
+                    let inst = existing.instance_id;
+                    self.expanded_effects.insert(inst);
+                    self.push_effects_chain(cx);
+                } else if let Some(meta) = self
+                    .effects_catalog
+                    .iter()
+                    .find(|m| m.id == effect_id)
+                    .cloned()
+                {
+                    let id = self.next_effect_instance_id;
+                    self.next_effect_instance_id += 1;
+                    self.effects_chain
+                        .nodes
+                        .push(EffectNodeSpec::new(id, &meta));
+                    self.expanded_effects.insert(id);
+                    self.show_effect_library = false;
+                    self.push_effects_chain(cx);
+                }
+                self.sync_mic_monitor();
+            }
+            SearchTarget::ApplyPreset(preset_id) => {
+                self.panel_open = true;
+                self.compact_mode = false;
+                self.active_tab = InspectorTab::Presets;
+                self.engine.send(Command::ApplyPreset { preset_id });
+            }
+            SearchTarget::ToggleProfile(profile_id) => {
+                let next = if self.active_profile.as_deref() == Some(profile_id.as_str()) {
+                    None
+                } else {
+                    Some(profile_id)
+                };
+                self.engine.send(Command::ActivateProfile(next));
+            }
+            SearchTarget::JumpCameraTab { expand_advanced } => {
+                self.panel_open = true;
+                self.compact_mode = false;
+                self.active_tab = InspectorTab::Camera;
+                if expand_advanced {
+                    self.show_camera_details = true;
+                }
+                self.sync_mic_monitor();
+            }
+            SearchTarget::JumpOutputVcam { expand_advanced } => {
+                self.panel_open = true;
+                self.compact_mode = false;
+                self.active_tab = InspectorTab::Output;
+                if expand_advanced {
+                    self.show_vcam_advanced = true;
+                }
+                self.sync_mic_monitor();
+            }
+            SearchTarget::JumpOutputRecording {
+                expand_format,
+                expand_dsp,
+            } => {
+                self.panel_open = true;
+                self.compact_mode = false;
+                self.active_tab = InspectorTab::Output;
+                if expand_format {
+                    self.show_rec_format = true;
+                }
+                if expand_dsp {
+                    self.show_audio_dsp = true;
+                }
+                self.sync_mic_monitor();
+            }
+            SearchTarget::JumpOutputSnapshots { expand_advanced } => {
+                self.panel_open = true;
+                self.compact_mode = false;
+                self.active_tab = InspectorTab::Output;
+                if expand_advanced {
+                    self.show_snap_advanced = true;
+                }
+                self.sync_mic_monitor();
+            }
+            SearchTarget::JumpPresetsTab => {
+                self.panel_open = true;
+                self.compact_mode = false;
+                self.active_tab = InspectorTab::Presets;
+                if self.preset_swatches.is_empty() {
+                    self.engine.send(Command::GeneratePresetSwatches);
+                }
+                self.sync_mic_monitor();
+            }
+            SearchTarget::OpenSettings(tab) => {
+                self.open_settings_modal(tab, cx);
+            }
+            SearchTarget::OpenPhoneModal(tab) => {
+                self.open_phone_modal(tab, cx);
+            }
+            SearchTarget::OpenScreenCast => {
+                self.engine.send(Command::OpenScreenCast);
+            }
+            SearchTarget::ActionSnapshot => {
+                self.engine
+                    .send(Command::TakeSnapshot(self.snapshot_spec.clone()));
+            }
+            SearchTarget::ActionToggleRecord => {
+                self.toggle_recording_public();
+            }
+            SearchTarget::ActionToggleVcam => {
+                self.toggle_quick_vcam_public(cx);
+            }
+            SearchTarget::ActionToggleMirror => {
+                self.effects_chain.mirror_horizontal = !self.effects_chain.mirror_horizontal;
+                self.push_effects_chain(cx);
+            }
+            SearchTarget::ActionToggleSplit => {
+                self.effects_chain.split_compare = !self.effects_chain.split_compare;
+                self.push_effects_chain(cx);
+            }
+            SearchTarget::ActionToggleZebras => {
+                self.show_zebras = !self.show_zebras;
+                self.engine.send(Command::SetZebraEnabled(self.show_zebras));
+                self.persist_ui_prefs();
+            }
+            SearchTarget::ActionToggleHistogram => {
+                self.show_histogram = !self.show_histogram;
+                self.engine
+                    .send(Command::SetHistogramEnabled(self.show_histogram));
+                self.persist_ui_prefs();
+            }
+            SearchTarget::ActionAutoWb => {
+                self.engine.send(Command::AutoWhiteBalance);
+            }
+            SearchTarget::ActionToggleHud => {
+                self.show_hud = !self.show_hud;
+                self.persist_ui_prefs();
+            }
+            SearchTarget::ActionToggleCompact => {
+                self.compact_mode = !self.compact_mode;
+                self.persist_ui_prefs();
+                self.sync_mic_monitor();
+            }
+            SearchTarget::ActionToggleGallery => {
+                self.gallery_open = !self.gallery_open;
+                if self.gallery_open {
+                    self.refresh_recent_captures();
+                    self.ensure_thumbnails_queued(cx);
+                }
+            }
+            SearchTarget::ActionToggleTheme => {
+                self.dark_mode = !self.dark_mode;
+                apply_studio_theme(self.dark_mode, Some(window), cx);
+                self.persist_ui_prefs();
+            }
+            SearchTarget::ActionToggleCameraConn => {
+                self.toggle_camera_connection(cx);
+            }
+            SearchTarget::ActionRefreshDevices => {
+                self.engine.send(Command::RefreshDevices);
+                self.show_toast("Rescanned video devices".to_owned(), false, cx);
+            }
+            SearchTarget::ActionReloadShaders => {
+                self.engine.send(Command::ReloadShaders);
+                self.show_toast("Reloaded custom WGSL shaders".to_owned(), false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn render_search_modal(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let card_bg = cx.theme().popover;
+        let well_bg = cx.theme().muted;
+        let border = cx.theme().border;
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let success = cx.theme().success;
+
+        let results = self.filtered_search_items(cx);
+        if self.search_selected_index >= results.len() {
+            self.search_selected_index = 0;
+        }
+        let selected_idx = self.search_selected_index;
+        let resolved_kb = self.resolved_keybindings();
+
+        let result_rows: Vec<AnyElement> = results
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let is_sel = idx == selected_idx;
+                let target = item.target.clone();
+                let shortcut_hint = item.shortcut_action.and_then(|aid| {
+                    let k = resolved_kb.get(aid).map(String::as_str).unwrap_or("");
+                    (!k.trim().is_empty()).then(|| format_keycap_display(k))
+                });
+
+                div()
+                    .id(("search-res", idx))
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .bg(if is_sel {
+                        primary.opacity(0.16)
+                    } else {
+                        transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if is_sel {
+                        primary.opacity(0.55)
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(|s| s.bg(well_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.execute_search_target(target.clone(), window, cx);
+                        }),
+                    )
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(26.0))
+                                    .rounded_md()
+                                    .bg(well_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if is_sel { primary } else { muted })
+                                    .child(Icon::new(item.icon).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(fg)
+                                                    .child(item.title),
+                                            )
+                                            .when_some(item.active_badge, |d, badge| {
+                                                d.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(success.opacity(0.16))
+                                                        .text_xs()
+                                                        .text_color(success)
+                                                        .child(badge),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .overflow_hidden()
+                                            .child(item.subtitle),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when_some(shortcut_hint, |d, keycap| {
+                                d.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(well_bg)
+                                        .border_1()
+                                        .border_color(border)
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .child(keycap),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(well_bg)
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(item.category),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let search_input = self.search_query_input.clone();
+
+        div()
+            .id("search-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0.0, 0.0, 0.0, 0.58))
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(76.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_search_modal(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("search-modal-card")
+                    .w(px(580.0))
+                    .max_h(px(500.0))
+                    .p_3p5()
+                    .rounded_2xl()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_color(fg)
+                    .shadow_lg()
+                    .v_flex()
+                    .gap_2p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(Icon::new(IconName::Search).small().text_color(muted))
+                            .child(text_input_box(Input::new(&search_input).small()))
+                            .child(
+                                Button::new("search-close-btn")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .tooltip("Close (Esc)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_search_modal(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("search-results-scroll")
+                            .flex_1()
+                            .max_h(px(370.0))
+                            .v_flex()
+                            .gap_1()
+                            .overflow_y_scrollbar()
+                            .when(result_rows.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .py_8()
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("No matching feature, effect, setting, or preset."),
+                                )
+                            })
+                            .children(result_rows),
+                    )
+                    .child(
+                        div()
+                            .pt_1p5()
+                            .border_t_1()
+                            .border_color(border.opacity(0.6))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Type any effect, control, preset, or setting name")
+                            .child("↑↓ Navigate  ·  Enter Open  ·  Esc Close"),
+                    ),
+            )
+    }
+}

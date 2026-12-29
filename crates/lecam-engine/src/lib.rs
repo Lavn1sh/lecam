@@ -1,5 +1,7 @@
 //! Headless multimedia & GPU engine for LeCam.
 
+pub mod ipc;
+
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -13,6 +15,10 @@ use std::{
 
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+pub use ipc::{
+    EffectToggleMode, IpcEffectSummary, IpcRequest, IpcResponse, IpcServer, IpcStatus,
+    default_ipc_socket_path, send_ipc_request,
+};
 use lecam_capture::{
     CaptureBackend, CaptureDevice, CaptureEvent, CompositeCaptureBackend, PHONE_LINK_DEVICE_ID,
     PhoneLinkHub, PhoneLinkServer, RTMP_INGEST_DEVICE_ID, RtmpIngestHub, RtmpIngestServer,
@@ -172,6 +178,10 @@ pub enum Command {
     SetHistogramEnabled(bool),
     AutoWhiteBalance,
     GeneratePresetSwatches,
+    IpcRequest {
+        req: IpcRequest,
+        reply_tx: Sender<IpcResponse>,
+    },
     GpuReset(GpuInit),
     Shutdown,
 }
@@ -218,6 +228,7 @@ pub enum Event {
     RecordingStateChanged(RecordingState),
     RecordingFinished(PathBuf),
     VcamStateChanged(VcamState),
+    VcamSpecSynced(VcamSpec),
     AudioSourcesChanged(Vec<AudioSourceInfo>),
     NetworkCamerasChanged(Vec<NetworkCameraSpec>),
     VirtualSourcesChanged(Vec<VirtualSourceSpec>),
@@ -236,6 +247,8 @@ pub struct EngineOptions {
     pub initial_gpu: Option<GpuInit>,
     pub auto_open_first_device: bool,
     pub persist_settings: bool,
+    pub enable_ipc: bool,
+    pub ipc_socket_path: Option<PathBuf>,
 }
 
 impl Default for EngineOptions {
@@ -246,6 +259,8 @@ impl Default for EngineOptions {
             initial_gpu: None,
             auto_open_first_device: true,
             persist_settings: true,
+            enable_ipc: false,
+            ipc_socket_path: None,
         }
     }
 }
@@ -254,6 +269,8 @@ pub struct EngineHandle {
     cmd_tx: Sender<Command>,
     evt_rx: Receiver<Event>,
     preview: PreviewMailbox,
+    ipc_socket_path: Option<PathBuf>,
+    _ipc_server: Option<IpcServer>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -267,6 +284,23 @@ impl EngineHandle {
         let (evt_tx, evt_rx) = unbounded::<Event>();
         let preview = PreviewMailbox::new();
         let preview_worker = preview.clone();
+
+        let (ipc_server, active_ipc_path) = if opts.enable_ipc {
+            let sock_path = opts
+                .ipc_socket_path
+                .clone()
+                .unwrap_or_else(default_ipc_socket_path);
+            match IpcServer::start(sock_path.clone(), cmd_tx.clone()) {
+                Ok(srv) => (Some(srv), Some(sock_path)),
+                Err(err) => {
+                    tracing::warn!("IPC remote control disabled: {err}");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+        let worker_ipc_path = active_ipc_path.clone();
 
         let join = thread::Builder::new()
             .name("lecam-engine".to_owned())
@@ -289,6 +323,7 @@ impl EngineHandle {
                     opts.initial_gpu,
                     opts.auto_open_first_device,
                     opts.persist_settings,
+                    worker_ipc_path,
                     cmd_rx,
                     evt_tx,
                     preview_worker,
@@ -304,8 +339,14 @@ impl EngineHandle {
             cmd_tx,
             evt_rx,
             preview,
+            ipc_socket_path: active_ipc_path,
+            _ipc_server: ipc_server,
             join: Some(join),
         })
+    }
+
+    pub fn ipc_socket_path(&self) -> Option<&std::path::Path> {
+        self.ipc_socket_path.as_deref()
     }
 
     pub fn send(&self, cmd: Command) {
@@ -371,6 +412,7 @@ struct EngineWorker {
     backend: Box<dyn CaptureBackend>,
     store: ConfigStore,
     persist_settings: bool,
+    ipc_socket_path: Option<PathBuf>,
     settings: AppSettings,
     profiles: Vec<Profile>,
     shader_watcher: Option<UserShaderWatcher>,
@@ -435,6 +477,7 @@ impl EngineWorker {
         initial_gpu: Option<GpuInit>,
         auto_open_first: bool,
         persist_settings: bool,
+        ipc_socket_path: Option<PathBuf>,
         cmd_rx: Receiver<Command>,
         evt_tx: Sender<Event>,
         preview: PreviewMailbox,
@@ -467,6 +510,7 @@ impl EngineWorker {
             backend,
             store,
             persist_settings,
+            ipc_socket_path,
             settings,
             profiles,
             shader_watcher,
@@ -816,6 +860,10 @@ impl EngineWorker {
                 self.pending_auto_wb = true;
             }
             Command::GeneratePresetSwatches => self.generate_preset_swatches(),
+            Command::IpcRequest { req, reply_tx } => {
+                let resp = self.handle_ipc_request(req);
+                let _ = reply_tx.send(resp);
+            }
             Command::GpuReset(init) => match GpuProcessor::new(init) {
                 Ok(mut proc) => {
                     if let Some(w) = &self.shader_watcher {
@@ -2247,6 +2295,301 @@ impl EngineWorker {
             }));
         }
     }
+
+    fn build_ipc_status(&self) -> IpcStatus {
+        let user_list = self
+            .shader_watcher
+            .as_ref()
+            .map(|w| w.snapshot().1)
+            .unwrap_or_default();
+        let catalog = full_effects_catalog(&user_list);
+        let (rec_active, rec_paused, rec_elapsed) = match self.recorder.as_ref().map(|r| r.state())
+        {
+            Some(RecordingState::Active {
+                elapsed_ms, paused, ..
+            }) => (true, paused, elapsed_ms),
+            _ => (false, false, 0),
+        };
+        let (device_id, device_name, device_backend, active_format, active_preset, effects) =
+            if let Some(sess) = &self.session {
+                let info = sess.device.info();
+                let fx = sess
+                    .config
+                    .last_effects
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        let name = catalog
+                            .iter()
+                            .find(|m| m.id == n.effect_id)
+                            .map_or_else(|| n.effect_id.clone(), |m| m.name.clone());
+                        IpcEffectSummary {
+                            id: n.effect_id.clone(),
+                            name,
+                            enabled: n.enabled,
+                        }
+                    })
+                    .collect();
+                (
+                    Some(info.id.to_string()),
+                    Some(info.name.clone()),
+                    Some(format!("{:?}", info.backend)),
+                    Some(sess.active_format.to_string()),
+                    sess.config.active_preset.clone(),
+                    fx,
+                )
+            } else {
+                (None, None, None, None, None, Vec::new())
+            };
+
+        let elapsed = self.stats_window_start.elapsed().as_secs_f32().max(0.05);
+        IpcStatus {
+            socket_path: self
+                .ipc_socket_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            camera_connected: self.session.is_some(),
+            device_id,
+            device_name,
+            device_backend,
+            active_format,
+            capture_fps: self.captured_in_window as f32 / elapsed,
+            output_fps: self.output_in_window as f32 / elapsed,
+            latency_ms: self.ema_latency_ms,
+            gpu_ms: self.ema_gpu_ms,
+            recording_active: rec_active,
+            recording_paused: rec_paused,
+            recording_elapsed_ms: rec_elapsed,
+            vcam_pipewire_active: self.pw_vcam.is_some(),
+            vcam_loopback_active: self
+                .loopback_sink
+                .as_ref()
+                .map(|s| s.device_path().to_owned()),
+            vcam_paused: self.vcam_spec.paused,
+            active_preset,
+            active_profile: self.settings.active_profile.clone(),
+            effects,
+        }
+    }
+
+    fn handle_ipc_request(&mut self, req: IpcRequest) -> IpcResponse {
+        match req {
+            IpcRequest::Status => IpcResponse::ok_status(self.build_ipc_status()),
+            IpcRequest::Snapshot => {
+                if self.session.is_none() {
+                    return IpcResponse::err("No active camera to take a snapshot");
+                }
+                let spec = self.settings.snapshot.clone();
+                self.handle_command(Command::TakeSnapshot(spec));
+                IpcResponse::ok_msg("Snapshot triggered")
+            }
+            IpcRequest::ToggleRecord => {
+                if self.recorder.is_some() {
+                    self.handle_command(Command::StopRecording);
+                    IpcResponse::ok_msg("Recording stopped")
+                } else if self.session.is_none() {
+                    IpcResponse::err("No active camera to record")
+                } else {
+                    let spec = self.settings.record.clone();
+                    self.handle_command(Command::StartRecording(spec));
+                    IpcResponse::ok_msg("Recording started")
+                }
+            }
+            IpcRequest::RecordStart => {
+                if self.recorder.is_some() {
+                    return IpcResponse::ok_msg("Recording already active");
+                }
+                if self.session.is_none() {
+                    return IpcResponse::err("No active camera to record");
+                }
+                let spec = self.settings.record.clone();
+                self.handle_command(Command::StartRecording(spec));
+                IpcResponse::ok_msg("Recording started")
+            }
+            IpcRequest::RecordStop => {
+                if self.recorder.is_none() {
+                    return IpcResponse::ok_msg("No active recording");
+                }
+                self.handle_command(Command::StopRecording);
+                IpcResponse::ok_msg("Recording stopped")
+            }
+            IpcRequest::RecordPause { paused } => {
+                if self.recorder.is_none() {
+                    return IpcResponse::err("No active recording to pause or resume");
+                }
+                self.handle_command(Command::PauseRecording(paused));
+                IpcResponse::ok_msg(if paused {
+                    "Recording paused"
+                } else {
+                    "Recording resumed"
+                })
+            }
+            IpcRequest::ToggleVcam => {
+                let any_on = self.vcam_spec.enable_pipewire || self.vcam_spec.enable_v4l2loopback;
+                let mut next = self.vcam_spec.clone();
+                if any_on {
+                    next.enable_pipewire = false;
+                    next.enable_v4l2loopback = false;
+                } else {
+                    next.enable_pipewire = true;
+                    if !discover_v4l2loopback_devices().is_empty() {
+                        next.enable_v4l2loopback = true;
+                    }
+                }
+                self.configure_virtual_cam(next.clone());
+                self.emit(Event::VcamSpecSynced(next));
+                IpcResponse::ok_msg(if any_on {
+                    "Virtual camera stopped"
+                } else {
+                    "Virtual camera started"
+                })
+            }
+            IpcRequest::VcamPause { paused } => {
+                let any_on = self.vcam_spec.enable_pipewire || self.vcam_spec.enable_v4l2loopback;
+                if !any_on {
+                    return IpcResponse::err("Virtual camera is not running");
+                }
+                let mut next = self.vcam_spec.clone();
+                next.paused = paused;
+                self.configure_virtual_cam(next.clone());
+                self.emit(Event::VcamSpecSynced(next));
+                IpcResponse::ok_msg(if paused {
+                    "Virtual camera paused (privacy slate)"
+                } else {
+                    "Virtual camera resumed"
+                })
+            }
+            IpcRequest::ApplyPreset { preset_id } => {
+                let Some(sess) = &self.session else {
+                    return IpcResponse::err("No active camera");
+                };
+                let target_id = sess
+                    .config
+                    .presets
+                    .values()
+                    .find(|p| {
+                        p.id.eq_ignore_ascii_case(&preset_id)
+                            || p.name.eq_ignore_ascii_case(&preset_id)
+                    })
+                    .map(|p| p.id.clone());
+                let Some(resolved) = target_id else {
+                    return IpcResponse::err(format!("Preset '{preset_id}' not found"));
+                };
+                self.apply_preset(&resolved);
+                IpcResponse::ok_msg(format!("Applied preset '{resolved}'"))
+            }
+            IpcRequest::ActivateProfile { profile_id } => {
+                let resolved = match profile_id {
+                    None => None,
+                    Some(req_id) => {
+                        let found = self
+                            .profiles
+                            .iter()
+                            .find(|p| {
+                                p.id.eq_ignore_ascii_case(&req_id)
+                                    || p.name.eq_ignore_ascii_case(&req_id)
+                            })
+                            .map(|p| p.id.clone());
+                        if found.is_none() {
+                            return IpcResponse::err(format!("Profile '{req_id}' not found"));
+                        }
+                        found
+                    }
+                };
+                self.handle_command(Command::ActivateProfile(resolved.clone()));
+                IpcResponse::ok_msg(match resolved {
+                    Some(id) => format!("Activated profile '{id}'"),
+                    None => "Cleared active profile".to_owned(),
+                })
+            }
+            IpcRequest::EffectState { effect_id, mode } => {
+                let user_list = self
+                    .shader_watcher
+                    .as_ref()
+                    .map(|w| w.snapshot().1)
+                    .unwrap_or_default();
+                let catalog = full_effects_catalog(&user_list);
+                let Some(sess) = self.session.as_mut() else {
+                    return IpcResponse::err("No active camera");
+                };
+                if let Some(node) = sess
+                    .config
+                    .last_effects
+                    .nodes
+                    .iter_mut()
+                    .find(|n| n.effect_id.eq_ignore_ascii_case(&effect_id))
+                {
+                    let next_enabled = match mode {
+                        EffectToggleMode::On => true,
+                        EffectToggleMode::Off => false,
+                        EffectToggleMode::Toggle => !node.enabled,
+                    };
+                    node.enabled = next_enabled;
+                    let chain = sess.config.last_effects.clone();
+                    let _ = self.store.save_device(&sess.config);
+                    self.emit(Event::EffectsChainChanged(chain));
+                    IpcResponse::ok_msg(format!(
+                        "Effect '{}' {}",
+                        effect_id,
+                        if next_enabled { "enabled" } else { "disabled" }
+                    ))
+                } else if matches!(mode, EffectToggleMode::On | EffectToggleMode::Toggle) {
+                    let Some(meta) = catalog.iter().find(|m| {
+                        m.id.eq_ignore_ascii_case(&effect_id)
+                            || m.name.eq_ignore_ascii_case(&effect_id)
+                    }) else {
+                        return IpcResponse::err(format!(
+                            "Unknown effect '{effect_id}' (not in catalog)"
+                        ));
+                    };
+                    let next_id = sess
+                        .config
+                        .last_effects
+                        .nodes
+                        .iter()
+                        .map(|n| n.instance_id)
+                        .max()
+                        .unwrap_or(100)
+                        + 1;
+                    sess.config
+                        .last_effects
+                        .nodes
+                        .push(EffectNodeSpec::new(next_id, meta));
+                    let chain = sess.config.last_effects.clone();
+                    let _ = self.store.save_device(&sess.config);
+                    self.emit(Event::EffectsChainChanged(chain));
+                    IpcResponse::ok_msg(format!("Added and enabled effect '{}'", meta.id))
+                } else {
+                    IpcResponse::ok_msg(format!("Effect '{effect_id}' is already off"))
+                }
+            }
+            IpcRequest::CameraRelease => {
+                if self.session.is_none() {
+                    return IpcResponse::ok_msg("Camera already released");
+                }
+                self.close_current_device(false);
+                IpcResponse::ok_msg("Camera released")
+            }
+            IpcRequest::CameraReconnect => {
+                if self.session.is_some() {
+                    return IpcResponse::ok_msg("Camera already connected");
+                }
+                let target = self.settings.last_device_id.clone().or_else(|| {
+                    self.devices
+                        .iter()
+                        .find(|d| !d.is_loopback)
+                        .or_else(|| self.devices.first())
+                        .map(|d| d.id.clone())
+                });
+                let Some(id) = target else {
+                    return IpcResponse::err("No camera available to reconnect");
+                };
+                self.open_device(id.clone());
+                IpcResponse::ok_msg(format!("Reconnected camera '{id}'"))
+            }
+        }
+    }
 }
 
 fn apply_sw_control(sw: &mut SoftwareControls, id: u32, val: i64) -> i64 {
@@ -2302,6 +2645,8 @@ mod tests {
             initial_gpu: None,
             auto_open_first_device: false,
             persist_settings: false,
+            enable_ipc: false,
+            ipc_socket_path: None,
         })
         .expect("spawn engine");
 
@@ -2340,6 +2685,78 @@ mod tests {
         assert!(path.exists());
 
         engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_socket_round_trip_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("lecam-ipc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::at_dir(&dir).expect("config store");
+        let sock_path = dir.join("lecam-test.sock");
+
+        let engine = EngineHandle::spawn(EngineOptions {
+            include_synthetic_camera: true,
+            config_store: Some(store),
+            initial_gpu: None,
+            auto_open_first_device: false,
+            persist_settings: false,
+            enable_ipc: true,
+            ipc_socket_path: Some(sock_path.clone()),
+        })
+        .expect("spawn engine with IPC");
+
+        // Verify socket exists with 0600 user-private mode
+        let meta = std::fs::metadata(&sock_path).expect("socket file created");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        engine.send(Command::OpenDevice(DeviceId::new(SYNTHETIC_DEVICE_ID)));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(Event::Opened(_)) = engine.events().recv_timeout(Duration::from_millis(150)) {
+                break;
+            }
+        }
+
+        // Status query over Unix socket
+        let st_resp = send_ipc_request(&sock_path, &IpcRequest::Status).expect("status ipc");
+        assert!(st_resp.ok);
+        let st = st_resp.status.expect("status payload");
+        assert!(st.camera_connected);
+        assert_eq!(st.device_id.as_deref(), Some(SYNTHETIC_DEVICE_ID));
+
+        // Toggle an effect on and off via IPC
+        let fx_on = send_ipc_request(
+            &sock_path,
+            &IpcRequest::EffectState {
+                effect_id: "vignette".to_owned(),
+                mode: EffectToggleMode::On,
+            },
+        )
+        .expect("effect on ipc");
+        assert!(fx_on.ok);
+
+        let st2 = send_ipc_request(&sock_path, &IpcRequest::Status)
+            .expect("status2")
+            .status
+            .expect("status payload");
+        assert!(st2.effects.iter().any(|e| e.id == "vignette" && e.enabled));
+
+        let fx_off = send_ipc_request(
+            &sock_path,
+            &IpcRequest::EffectState {
+                effect_id: "vignette".to_owned(),
+                mode: EffectToggleMode::Off,
+            },
+        )
+        .expect("effect off ipc");
+        assert!(fx_off.ok);
+
+        // Clean shutdown removes the socket file
+        drop(engine);
+        assert!(!sock_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

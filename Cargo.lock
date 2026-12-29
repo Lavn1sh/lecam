@@ -4336,6 +4336,8 @@ dependencies = [
  "lecam-output",
  "libc",
  "parking_lot",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 

@@ -10,7 +10,10 @@ use lecam_core::{
     ContainerFormat, ControlDesc, DeviceId, RecordSpec, SnapshotFormat, SnapshotSpec, VcamSpec,
     VideoCodecPref, choose_preferred_format,
 };
-use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
+use lecam_engine::{
+    Command, EffectToggleMode, EngineHandle, EngineOptions, Event, IpcRequest,
+    default_ipc_socket_path, send_ipc_request,
+};
 use lecam_gpu::GpuInit;
 use lecam_output::{
     check_v4l2loopback_module, discover_v4l2loopback_devices, enumerate_audio_sources,
@@ -98,6 +101,78 @@ enum Commands {
         #[arg(long)]
         cpu_only: bool,
     },
+    /// Remote-control a running LeCam GUI instance over its Unix IPC socket
+    Ctl {
+        /// Override the IPC socket path (defaults to $XDG_RUNTIME_DIR/lecam.sock)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: CtlCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum CtlCommand {
+    /// Query live camera, FPS, recording, virtual camera, and effect status
+    Status,
+    /// Trigger a snapshot using the current snapshot settings
+    Snapshot,
+    /// Toggle video recording on or off
+    ToggleRecord,
+    /// Control video recording explicitly (`start`, `stop`, `pause`, `resume`)
+    Record {
+        #[command(subcommand)]
+        action: RecordCtlAction,
+    },
+    /// Toggle the virtual camera on or off
+    ToggleVcam,
+    /// Pause or resume the virtual camera privacy slate (`pause`, `resume`)
+    Vcam {
+        #[command(subcommand)]
+        action: VcamCtlAction,
+    },
+    /// Apply a camera preset by ID or name
+    Preset { preset_id: String },
+    /// Activate a scene profile by ID or name (pass `none` or `off` to clear)
+    Profile { profile_id: String },
+    /// Enable, disable, or toggle a shader effect (`on`, `off`, `toggle`)
+    Effect {
+        effect_id: String,
+        #[arg(value_enum)]
+        mode: CliEffectMode,
+    },
+    /// Release or reconnect the active camera (`release`, `reconnect`)
+    Camera {
+        #[command(subcommand)]
+        action: CameraCtlAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecordCtlAction {
+    Start,
+    Stop,
+    Pause,
+    Resume,
+}
+
+#[derive(Subcommand)]
+enum VcamCtlAction {
+    Pause,
+    Resume,
+}
+
+#[derive(Subcommand)]
+enum CameraCtlAction {
+    Release,
+    Reconnect,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum CliEffectMode {
+    On,
+    Off,
+    Toggle,
 }
 
 fn main() -> Result<()> {
@@ -155,6 +230,7 @@ fn main() -> Result<()> {
             seconds,
             cpu_only,
         } => cmd_bench(cli.synthetic, device.as_deref(), seconds, cpu_only),
+        Commands::Ctl { socket, action } => cmd_ctl(socket, action, cli.json),
     }
 }
 
@@ -335,6 +411,7 @@ fn cmd_snapshot(synthetic: bool, device: Option<&str>, out_dir: Option<PathBuf>)
         initial_gpu: Some(GpuInit::Owned),
         auto_open_first_device: false,
         persist_settings: false,
+        ..Default::default()
     })?;
     engine.send(Command::OpenDevice(dev_id));
 
@@ -385,6 +462,7 @@ fn cmd_record(
         initial_gpu: Some(GpuInit::Owned),
         auto_open_first_device: false,
         persist_settings: false,
+        ..Default::default()
     })?;
     engine.send(Command::OpenDevice(dev_id));
 
@@ -454,6 +532,7 @@ fn cmd_vcam(
         initial_gpu: Some(GpuInit::Owned),
         auto_open_first_device: false,
         persist_settings: false,
+        ..Default::default()
     })?;
     engine.send(Command::OpenDevice(dev_id));
 
@@ -547,6 +626,7 @@ fn cmd_bench(synthetic: bool, device: Option<&str>, seconds: u64, cpu_only: bool
         initial_gpu: if cpu_only { None } else { Some(GpuInit::Owned) },
         auto_open_first_device: false,
         persist_settings: false,
+        ..Default::default()
     })?;
     engine.send(Command::OpenDevice(dev_id));
 
@@ -604,6 +684,136 @@ fn cmd_bench(synthetic: bool, device: Option<&str>, seconds: u64, cpu_only: bool
             "Done — final throughput {:.1} fps ({} drops).",
             st.output_fps, st.dropped_frames
         );
+    }
+    Ok(())
+}
+
+fn cmd_ctl(socket: Option<PathBuf>, action: CtlCommand, json: bool) -> Result<()> {
+    let sock_path = socket.unwrap_or_else(default_ipc_socket_path);
+    let req = match action {
+        CtlCommand::Status => IpcRequest::Status,
+        CtlCommand::Snapshot => IpcRequest::Snapshot,
+        CtlCommand::ToggleRecord => IpcRequest::ToggleRecord,
+        CtlCommand::Record { action } => match action {
+            RecordCtlAction::Start => IpcRequest::RecordStart,
+            RecordCtlAction::Stop => IpcRequest::RecordStop,
+            RecordCtlAction::Pause => IpcRequest::RecordPause { paused: true },
+            RecordCtlAction::Resume => IpcRequest::RecordPause { paused: false },
+        },
+        CtlCommand::ToggleVcam => IpcRequest::ToggleVcam,
+        CtlCommand::Vcam { action } => match action {
+            VcamCtlAction::Pause => IpcRequest::VcamPause { paused: true },
+            VcamCtlAction::Resume => IpcRequest::VcamPause { paused: false },
+        },
+        CtlCommand::Preset { preset_id } => IpcRequest::ApplyPreset { preset_id },
+        CtlCommand::Profile { profile_id } => {
+            let trimmed = profile_id.trim();
+            let opt = if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+            IpcRequest::ActivateProfile { profile_id: opt }
+        }
+        CtlCommand::Effect { effect_id, mode } => IpcRequest::EffectState {
+            effect_id,
+            mode: match mode {
+                CliEffectMode::On => EffectToggleMode::On,
+                CliEffectMode::Off => EffectToggleMode::Off,
+                CliEffectMode::Toggle => EffectToggleMode::Toggle,
+            },
+        },
+        CtlCommand::Camera { action } => match action {
+            CameraCtlAction::Release => IpcRequest::CameraRelease,
+            CameraCtlAction::Reconnect => IpcRequest::CameraReconnect,
+        },
+    };
+
+    let resp = send_ipc_request(&sock_path, &req)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        if !resp.ok {
+            bail!(
+                "{}",
+                resp.message
+                    .unwrap_or_else(|| "IPC command failed".to_owned())
+            );
+        }
+        return Ok(());
+    }
+
+    if !resp.ok {
+        bail!(
+            "{}",
+            resp.message
+                .unwrap_or_else(|| "IPC command failed".to_owned())
+        );
+    }
+
+    if let Some(st) = resp.status {
+        println!(
+            "Camera:    {}",
+            if st.camera_connected {
+                format!(
+                    "{} ({})",
+                    st.device_name.as_deref().unwrap_or("Active"),
+                    st.active_format.as_deref().unwrap_or("?")
+                )
+            } else {
+                "Disconnected / Released".to_owned()
+            }
+        );
+        println!(
+            "Pipeline:  {:.1} fps | latency {:.1} ms | GPU {:.1} ms",
+            st.output_fps, st.latency_ms, st.gpu_ms
+        );
+        println!(
+            "Recording: {}",
+            if st.recording_active {
+                let s = st.recording_elapsed_ms / 1000;
+                format!(
+                    "{} {:02}:{:02}",
+                    if st.recording_paused {
+                        "Paused"
+                    } else {
+                        "Active"
+                    },
+                    s / 60,
+                    s % 60
+                )
+            } else {
+                "Idle".to_owned()
+            }
+        );
+        println!(
+            "Virtual:   PipeWire={} | Loopback={} | Paused={}",
+            if st.vcam_pipewire_active {
+                "Live"
+            } else {
+                "Off"
+            },
+            st.vcam_loopback_active.as_deref().unwrap_or("Off"),
+            st.vcam_paused
+        );
+        if let Some(pr) = &st.active_preset {
+            println!("Preset:    {pr}");
+        }
+        if let Some(prof) = &st.active_profile {
+            println!("Profile:   {prof}");
+        }
+        if !st.effects.is_empty() {
+            let list: Vec<String> = st
+                .effects
+                .iter()
+                .map(|e| format!("{} [{}]", e.id, if e.enabled { "on" } else { "off" }))
+                .collect();
+            println!("Effects:   {}", list.join(", "));
+        }
+    } else if let Some(msg) = resp.message {
+        println!("{msg}");
     }
     Ok(())
 }

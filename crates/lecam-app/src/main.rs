@@ -3,9 +3,13 @@ extern crate gpui_kit as gpui;
 mod app;
 mod diagnostics;
 mod gallery;
+mod help_copy;
 mod inspector;
+mod keybinds;
 mod phone_modal;
 mod preview_sink;
+mod search_modal;
+mod settings_modal;
 mod theme;
 
 use std::time::Duration;
@@ -14,10 +18,9 @@ use clap::Parser;
 use gpui_kit::*;
 use lecam_config::ConfigStore;
 
-use crate::app::{
-    CloseOverlayAction, GalleryNextAction, GalleryPrevAction, LeCamApp, QuitAction,
-    TakeSnapshotAction, ToggleCompactAction, ToggleGalleryAction, ToggleHudAction,
-    ToggleMirrorAction, ToggleRecordAction, ToggleSplitCompareAction, ToggleVcamAction,
+use crate::{
+    app::LeCamApp,
+    keybinds::{apply_lecam_keybindings, snapshot_base_keybindings},
 };
 
 #[derive(Parser)]
@@ -43,68 +46,24 @@ fn main() {
     let include_synthetic = args.synthetic;
     let smoke_exit_ms = args.smoke_exit_ms;
 
-    let saved_size = ConfigStore::open()
+    let saved_settings = ConfigStore::open()
         .and_then(|store| store.load_settings())
-        .ok()
-        .and_then(|s| match (s.window_width, s.window_height) {
-            (Some(w), Some(h)) if w.is_finite() && h.is_finite() => {
-                Some((w.clamp(760.0, 3840.0), h.clamp(480.0, 2160.0)))
-            }
-            _ => None,
-        })
-        .unwrap_or((1340.0, 820.0));
+        .unwrap_or_default();
+
+    let saved_size = match (saved_settings.window_width, saved_settings.window_height) {
+        (Some(w), Some(h)) if w.is_finite() && h.is_finite() => {
+            (w.clamp(760.0, 3840.0), h.clamp(480.0, 2160.0))
+        }
+        _ => (1340.0, 820.0),
+    };
+    let initial_keybindings = saved_settings.resolved_keybindings();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-
-            cx.bind_keys([
-                KeyBinding::new(
-                    "space",
-                    TakeSnapshotAction,
-                    Some("LeCamRoot && !LeCamTextInput"),
-                ),
-                KeyBinding::new(
-                    "r",
-                    ToggleRecordAction,
-                    Some("LeCamRoot && !LeCamTextInput"),
-                ),
-                KeyBinding::new("v", ToggleVcamAction, Some("LeCamRoot && !LeCamTextInput")),
-                KeyBinding::new(
-                    "m",
-                    ToggleMirrorAction,
-                    Some("LeCamRoot && !LeCamTextInput"),
-                ),
-                KeyBinding::new(
-                    "b",
-                    ToggleSplitCompareAction,
-                    Some("LeCamRoot && !LeCamTextInput"),
-                ),
-                KeyBinding::new(
-                    "f",
-                    ToggleCompactAction,
-                    Some("LeCamRoot && !LeCamTextInput"),
-                ),
-                KeyBinding::new("h", ToggleHudAction, Some("LeCamRoot && !LeCamTextInput")),
-                KeyBinding::new(
-                    "g",
-                    ToggleGalleryAction,
-                    Some("LeCamRoot && !LeCamTextInput"),
-                ),
-                KeyBinding::new("escape", CloseOverlayAction, Some("LeCamRoot")),
-                KeyBinding::new(
-                    "left",
-                    GalleryPrevAction,
-                    Some("LeCamRoot && !LeCamTextInput"),
-                ),
-                KeyBinding::new(
-                    "right",
-                    GalleryNextAction,
-                    Some("LeCamRoot && !LeCamTextInput"),
-                ),
-                KeyBinding::new("ctrl-q", QuitAction, None),
-            ]);
+            snapshot_base_keybindings(cx);
+            apply_lecam_keybindings(&initial_keybindings, cx);
 
             let window_opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

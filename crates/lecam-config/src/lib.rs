@@ -68,6 +68,40 @@ pub struct AppSettings {
     pub network_cameras: Vec<NetworkCameraSpec>,
     #[serde(default)]
     pub virtual_sources: Vec<VirtualSourceSpec>,
+    /// User-customized keyboard shortcuts (`action_id` -> GPUI keystroke string, e.g. `"ctrl-shift-s"`).
+    /// Entries absent from this map fall back to [`default_keybindings`].
+    #[serde(default)]
+    pub keybindings: BTreeMap<String, String>,
+}
+
+/// Canonical default keyboard shortcuts for LeCam studio actions.
+pub fn default_keybindings() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("snapshot".to_owned(), "space".to_owned()),
+        ("record".to_owned(), "r".to_owned()),
+        ("vcam".to_owned(), "v".to_owned()),
+        ("mirror".to_owned(), "m".to_owned()),
+        ("split_compare".to_owned(), "b".to_owned()),
+        ("compact".to_owned(), "f".to_owned()),
+        ("hud".to_owned(), "h".to_owned()),
+        ("gallery".to_owned(), "g".to_owned()),
+        ("search".to_owned(), "ctrl-k".to_owned()),
+        ("settings".to_owned(), "ctrl-,".to_owned()),
+        ("gallery_prev".to_owned(), "left".to_owned()),
+        ("gallery_next".to_owned(), "right".to_owned()),
+        ("quit".to_owned(), "ctrl-q".to_owned()),
+    ])
+}
+
+impl AppSettings {
+    /// Returns the effective keybinding map: [`default_keybindings`] merged with user overrides.
+    pub fn resolved_keybindings(&self) -> BTreeMap<String, String> {
+        let mut map = default_keybindings();
+        for (k, v) in &self.keybindings {
+            map.insert(k.clone(), v.clone());
+        }
+        map
+    }
 }
 
 impl Default for AppSettings {
@@ -90,6 +124,7 @@ impl Default for AppSettings {
             vcam: VcamSpec::default(),
             network_cameras: Vec::new(),
             virtual_sources: Vec::new(),
+            keybindings: BTreeMap::new(),
         }
     }
 }

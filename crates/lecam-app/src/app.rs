@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -12,7 +12,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
-        input::InputState,
+        input::{InputEvent, InputState},
         slider::{SliderEvent, SliderState},
     },
     prelude::FluentBuilder as _,
@@ -20,9 +20,9 @@ use gpui_kit::{
 };
 use lecam_config::{CompositionGuide, ConfigStore, DevicePreset, Profile, ThemePreference};
 use lecam_core::{
-    AudioSourceInfo, BackendKind, ControlDesc, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta,
-    FormatCaps, FrameFormat, NetworkCameraSpec, ParamValue, PhoneLinkState, PipelineStats,
-    RecordSpec, RecordingState, RtmpIngestState, SnapshotSpec, VcamSpec, VcamState,
+    AudioSourceInfo, BackendKind, ControlDesc, ControlKind, DeviceId, DeviceInfo, EffectChainSpec,
+    EffectMeta, FormatCaps, FrameFormat, NetworkCameraSpec, ParamKind, ParamValue, PhoneLinkState,
+    PipelineStats, RecordSpec, RecordingState, RtmpIngestState, SnapshotSpec, VcamSpec, VcamState,
     VirtualSourceKind, VirtualSourceSpec,
 };
 use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
@@ -32,8 +32,10 @@ use crate::{
         CapturedMedia, MediaKind, ThumbnailCache, open_path_externally, reveal_in_file_manager,
         scan_recent_captures,
     },
+    keybinds::format_keycap_display,
     phone_modal::PhoneModalTab,
     preview_sink::{AdaptivePreviewSink, aspect_fit_bounds},
+    settings_modal::SettingsTab,
     theme::apply_studio_theme,
 };
 
@@ -48,12 +50,22 @@ gpui_kit::actions!(
         ToggleCompactAction,
         ToggleHudAction,
         ToggleGalleryAction,
+        OpenSearchAction,
+        OpenSettingsAction,
         CloseOverlayAction,
         GalleryPrevAction,
         GalleryNextAction,
         QuitAction,
     ]
 );
+
+/// Identifies which slider currently has its inline manual numeric text editor active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NumericEditTarget {
+    Control(u32),
+    EffectParam(u64, String),
+    NoiseThreshold,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ToastBanner {
@@ -120,8 +132,19 @@ pub struct LeCamApp {
     pub(crate) composition_guide: CompositionGuide,
     pub(crate) dark_mode: bool,
     pub(crate) show_camera_details: bool,
+    pub(crate) show_vcam_advanced: bool,
+    pub(crate) show_rec_format: bool,
+    pub(crate) show_audio_dsp: bool,
+    pub(crate) show_snap_advanced: bool,
     pub(crate) show_effect_library: bool,
     pub(crate) expanded_effects: HashSet<u64>,
+    pub(crate) keybindings: BTreeMap<String, String>,
+    pub(crate) settings_modal_open: bool,
+    pub(crate) settings_modal_tab: SettingsTab,
+    pub(crate) capturing_shortcut: Option<String>,
+    pub(crate) search_modal_open: bool,
+    pub(crate) search_selected_index: usize,
+    pub(crate) active_numeric_edit: Option<NumericEditTarget>,
     pub(crate) gallery_open: bool,
     pub(crate) gallery_index: usize,
     pub(crate) recent_captures: Vec<CapturedMedia>,
@@ -142,6 +165,12 @@ pub struct LeCamApp {
     pub(crate) paused_slate_input: Entity<InputState>,
     pub(crate) net_cam_name_input: Entity<InputState>,
     pub(crate) net_cam_url_input: Entity<InputState>,
+    pub(crate) search_query_input: Entity<InputState>,
+    _search_input_sub: Subscription,
+    pub(crate) effect_filter_input: Entity<InputState>,
+    _effect_filter_sub: Subscription,
+    pub(crate) numeric_edit_input: Entity<InputState>,
+    _numeric_edit_sub: Subscription,
     pub(crate) effect_path_inputs: HashMap<(u64, String), Entity<InputState>>,
     control_sliders: HashMap<u32, (Entity<SliderState>, Subscription)>,
     effect_sliders: HashMap<(u64, String), (Entity<SliderState>, Subscription)>,
@@ -218,6 +247,8 @@ impl LeCamApp {
             initial_gpu: None,
             auto_open_first_device: true,
             persist_settings: true,
+            enable_ipc: true,
+            ipc_socket_path: None,
         })?;
 
         let mut sink = AdaptivePreviewSink::new();
@@ -243,6 +274,37 @@ impl LeCamApp {
             }
             st
         });
+        let search_query_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search effects, settings, controls, presets, shortcuts…")
+        });
+        let _search_input_sub =
+            cx.subscribe(&search_query_input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.search_selected_index = 0;
+                    cx.notify();
+                }
+            });
+        let effect_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter effects…"));
+        let _effect_filter_sub = cx.subscribe(&effect_filter_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let numeric_edit_input = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
+        let _numeric_edit_sub = cx.subscribe_in(
+            &numeric_edit_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } | InputEvent::Blur
+                    if this.active_numeric_edit.is_some() =>
+                {
+                    this.commit_numeric_edit(window, cx);
+                }
+                _ => {}
+            },
+        );
 
         let evt_rx = engine.events().clone();
         let wake_rx = engine.preview_mailbox().wake_receiver();
@@ -370,8 +432,19 @@ impl LeCamApp {
             composition_guide: settings.composition_guide,
             dark_mode,
             show_camera_details: false,
+            show_vcam_advanced: false,
+            show_rec_format: false,
+            show_audio_dsp: false,
+            show_snap_advanced: false,
             show_effect_library: true,
             expanded_effects: HashSet::new(),
+            keybindings: settings.keybindings,
+            settings_modal_open: false,
+            settings_modal_tab: SettingsTab::General,
+            capturing_shortcut: None,
+            search_modal_open: false,
+            search_selected_index: 0,
+            active_numeric_edit: None,
             gallery_open: false,
             gallery_index: 0,
             recent_captures,
@@ -391,6 +464,12 @@ impl LeCamApp {
             paused_slate_input,
             net_cam_name_input,
             net_cam_url_input,
+            search_query_input,
+            _search_input_sub,
+            effect_filter_input,
+            _effect_filter_sub,
+            numeric_edit_input,
+            _numeric_edit_sub,
             effect_path_inputs: HashMap::new(),
             control_sliders: HashMap::new(),
             effect_sliders: HashMap::new(),
@@ -638,6 +717,9 @@ impl LeCamApp {
             Event::VcamStateChanged(st) => {
                 self.vcam_state = st;
             }
+            Event::VcamSpecSynced(spec) => {
+                self.vcam_spec = spec;
+            }
             Event::AudioSourcesChanged(sources) => {
                 self.audio_sources = sources;
             }
@@ -869,12 +951,124 @@ impl LeCamApp {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .search_query_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .effect_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .numeric_edit_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
         self.effect_path_inputs
             .values()
             .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(crate) fn begin_numeric_edit(
+        &mut self,
+        target: NumericEditTarget,
+        initial_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_numeric_edit = Some(target);
+        self.numeric_edit_input.update(cx, |st, cx| {
+            st.set_value(initial_text, window, cx);
+            st.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_numeric_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_numeric_edit = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn commit_numeric_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.active_numeric_edit.take() else {
+            return;
+        };
+        let raw = self.numeric_edit_input.read(cx).value().trim().to_owned();
+        // Allow optional units like "dB", "×", "x", "px", "%"
+        let cleaned = raw
+            .trim_end_matches("dB")
+            .trim_end_matches("db")
+            .trim_end_matches("px")
+            .trim_end_matches('×')
+            .trim_end_matches('x')
+            .trim_end_matches('%')
+            .trim();
+
+        match target {
+            NumericEditTarget::Control(id) => {
+                if let Ok(parsed) = cleaned.parse::<f64>()
+                    && let Some(ctrl) = self.controls.iter().find(|c| c.id == id)
+                    && let ControlKind::Integer { min, max, step } = ctrl.kind
+                {
+                    let step = step.max(1);
+                    let raw_v = (parsed.round() as i64).clamp(min, max);
+                    let snapped = min + ((raw_v - min) / step) * step;
+                    let final_v = snapped.clamp(min, max);
+                    self.engine.send(Command::SetControl { id, value: final_v });
+                }
+            }
+            NumericEditTarget::EffectParam(inst_id, key) => {
+                if let Ok(parsed) = cleaned.parse::<f32>()
+                    && parsed.is_finite()
+                {
+                    let bounds = self
+                        .effects_chain
+                        .nodes
+                        .iter()
+                        .find(|n| n.instance_id == inst_id)
+                        .and_then(|n| {
+                            self.effects_catalog
+                                .iter()
+                                .find(|m| m.id == n.effect_id)
+                                .and_then(|m| m.params.iter().find(|p| p.key == key))
+                        })
+                        .and_then(|p| match p.kind {
+                            ParamKind::Float { min, max, .. } => Some((min, max)),
+                            _ => None,
+                        });
+                    if let Some((min, max)) = bounds
+                        && let Some(node) = self
+                            .effects_chain
+                            .nodes
+                            .iter_mut()
+                            .find(|n| n.instance_id == inst_id)
+                    {
+                        node.params
+                            .insert(key, ParamValue::Float(parsed.clamp(min, max)));
+                        self.push_effects_chain(cx);
+                    }
+                }
+            }
+            NumericEditTarget::NoiseThreshold => {
+                if let Ok(parsed) = cleaned.parse::<f32>()
+                    && parsed.is_finite()
+                {
+                    let db = (parsed.round() as i32).clamp(-60, -10);
+                    if self.record_spec.noise_threshold_db != db {
+                        self.record_spec.noise_threshold_db = db;
+                        self.push_record_spec(cx);
+                    }
+                }
+            }
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
     }
 
     pub(crate) fn browse_privacy_slate_image(
@@ -1057,6 +1251,10 @@ impl LeCamApp {
     }
 
     fn toggle_recording(&self) {
+        self.toggle_recording_public();
+    }
+
+    pub(crate) fn toggle_recording_public(&self) {
         if matches!(self.recording_state, RecordingState::Active { .. }) {
             self.engine.send(Command::StopRecording);
         } else {
@@ -1086,6 +1284,10 @@ impl LeCamApp {
     }
 
     fn toggle_quick_vcam(&mut self, cx: &mut Context<Self>) {
+        self.toggle_quick_vcam_public(cx);
+    }
+
+    pub(crate) fn toggle_quick_vcam_public(&mut self, cx: &mut Context<Self>) {
         let any_on = self.vcam_spec.enable_pipewire || self.vcam_spec.enable_v4l2loopback;
         if any_on {
             self.vcam_spec.enable_pipewire = false;
@@ -1115,6 +1317,8 @@ impl LeCamApp {
             s.composition_guide = self.composition_guide;
             s.panel_open = self.panel_open;
             s.keep_running_when_vcam_active = self.keep_running_when_vcam_active;
+            s.snapshot = self.snapshot_spec.clone();
+            s.keybindings = self.keybindings.clone();
             s.window_width = Some(self.window_size.0.clamp(760.0, 3840.0));
             s.window_height = Some(self.window_size.1.clamp(480.0, 2160.0));
             let _ = self.store.save_settings(&s);
@@ -1490,6 +1694,27 @@ impl LeCamApp {
                         )
                     })
                     .child({
+                        let search_key = self
+                            .resolved_keybindings()
+                            .get("search")
+                            .cloned()
+                            .unwrap_or_else(|| "ctrl-k".to_owned());
+                        let hint = format_keycap_display(&search_key);
+                        Button::new("hdr-quick-search")
+                            .small()
+                            .outline()
+                            .icon(IconName::Search)
+                            .label(format!("Search  {hint}"))
+                            .tooltip("Search effects, settings, controls, presets, and shortcuts")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.search_modal_open {
+                                    this.close_search_modal(window, cx);
+                                } else {
+                                    this.open_search_modal(window, cx);
+                                }
+                            }))
+                    })
+                    .child({
                         let open = self.gallery_open;
                         let b = Button::new("hdr-gallery-toggle")
                             .small()
@@ -1514,16 +1739,26 @@ impl LeCamApp {
                             cx.notify();
                         }))
                     })
-                    .child(
-                        Button::new("hdr-refresh-devs")
+                    .child({
+                        let open = self.settings_modal_open;
+                        let b = Button::new("hdr-settings-toggle")
                             .small()
-                            .ghost()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("Rescan cameras")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.engine.send(Command::RefreshDevices);
-                            })),
-                    )
+                            .icon(IconName::Settings)
+                            .selected(open)
+                            .tooltip_with_action(
+                                "Studio settings, shortcuts & IPC remote control",
+                                &OpenSettingsAction,
+                                Some("LeCamRoot"),
+                            );
+                        let b = if open { b.primary() } else { b.ghost() };
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            if this.settings_modal_open {
+                                this.close_settings_modal(cx);
+                            } else {
+                                this.open_settings_modal(SettingsTab::General, cx);
+                            }
+                        }))
+                    })
                     .child(
                         Button::new("hdr-theme-toggle")
                             .small()
@@ -2518,6 +2753,42 @@ impl Render for LeCamApp {
         div()
             .key_context("LeCamRoot")
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.capturing_shortcut.is_some() && this.handle_shortcut_capture_key(ev, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.search_modal_open && this.handle_search_key_nav(ev, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.active_numeric_edit.is_some()
+                    && ev.keystroke.key.eq_ignore_ascii_case("escape")
+                {
+                    this.cancel_numeric_edit(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSearchAction, window, cx| {
+                if this.capturing_shortcut.is_some() {
+                    return;
+                }
+                if this.search_modal_open {
+                    this.close_search_modal(window, cx);
+                } else {
+                    this.open_search_modal(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettingsAction, _, cx| {
+                if this.capturing_shortcut.is_some() {
+                    return;
+                }
+                if this.settings_modal_open {
+                    this.close_settings_modal(cx);
+                } else {
+                    this.open_settings_modal(SettingsTab::General, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &TakeSnapshotAction, window, cx| {
                 if this.is_text_input_focused(window, cx) {
                     return;
@@ -2581,6 +2852,19 @@ impl Render for LeCamApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CloseOverlayAction, window, cx| {
+                if this.capturing_shortcut.is_some() {
+                    this.capturing_shortcut = None;
+                    cx.notify();
+                    return;
+                }
+                if this.active_numeric_edit.is_some() {
+                    this.cancel_numeric_edit(window, cx);
+                    return;
+                }
+                if this.search_modal_open {
+                    this.close_search_modal(window, cx);
+                    return;
+                }
                 if this.is_text_input_focused(window, cx) {
                     window.focus(&this.focus_handle, cx);
                     return;
@@ -2588,6 +2872,8 @@ impl Render for LeCamApp {
                 if this.close_prompt_open {
                     this.close_prompt_open = false;
                     cx.notify();
+                } else if this.settings_modal_open {
+                    this.close_settings_modal(cx);
                 } else if this.phone_modal_open {
                     this.close_phone_modal(cx);
                 } else if this.gallery_open {
@@ -2630,6 +2916,12 @@ impl Render for LeCamApp {
             .when(!compact, |el| el.child(self.render_status_bar(cx)))
             .when(self.phone_modal_open, |el| {
                 el.child(self.render_phone_modal(cx))
+            })
+            .when(self.settings_modal_open, |el| {
+                el.child(self.render_settings_modal(cx))
+            })
+            .when(self.search_modal_open, |el| {
+                el.child(self.render_search_modal(cx))
             })
             .when(self.close_prompt_open, |el| {
                 el.child(self.render_close_guard_overlay(cx))
