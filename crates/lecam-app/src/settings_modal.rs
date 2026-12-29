@@ -16,7 +16,8 @@ use gpui_kit::{
     *,
 };
 use lecam_config::{ConfigStore, default_keybindings};
-use lecam_engine::{Command, default_ipc_socket_path};
+use lecam_core::{AiModelKind, ModelDownloadState};
+use lecam_engine::{Command, SELFIE_SEG_SPEC, ULTRAFACE_SPEC, default_ipc_socket_path};
 
 use crate::{
     app::{LeCamApp, clean_device_display_name},
@@ -807,6 +808,14 @@ impl LeCamApp {
                     ),
                     ("Apply a camera preset", "lecam-cli ctl preset studio_crisp"),
                     (
+                        "Toggle AI Background Blur",
+                        "lecam-cli ctl effect background_matte toggle",
+                    ),
+                    (
+                        "Toggle Smart Auto-Framing",
+                        "lecam-cli ctl auto-frame toggle",
+                    ),
+                    (
                         "Toggle a shader effect",
                         "lecam-cli ctl effect vignette toggle",
                     ),
@@ -985,10 +994,177 @@ impl LeCamApp {
                     ]
                 };
 
+                let models_dir = self.ai_models_status.models_dir.clone();
+                let models_dir_open = models_dir.clone();
+                let model_entries = [
+                    (SELFIE_SEG_SPEC, self.ai_models_status.selfie_seg.clone()),
+                    (ULTRAFACE_SPEC, self.ai_models_status.ultraface.clone()),
+                ];
+
                 div()
                     .v_flex()
                     .gap_3()
                     .child(settings_group(cx, "Hardware & Pipeline Details").children(meta_rows))
+                    .child(
+                        settings_group(cx, "On-Demand AI Models (Optional)")
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!(
+                                                "SHA-256 verified cache: {}",
+                                                models_dir.display()
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("ai-models-open-dir")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Folder")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = std::fs::create_dir_all(&models_dir_open);
+                                                if let Err(err) =
+                                                    reveal_in_file_manager(&models_dir_open)
+                                                {
+                                                    this.show_toast(
+                                                        format!("Could not open folder: {err}"),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .children(model_entries.into_iter().enumerate().map(
+                                |(idx, (spec, st))| {
+                                    let kind: AiModelKind = spec.kind;
+                                    let is_ready = st == ModelDownloadState::Ready;
+                                    let is_dl = st == ModelDownloadState::Downloading;
+                                    let badge_txt = match &st {
+                                        ModelDownloadState::Ready => "Installed".to_owned(),
+                                        ModelDownloadState::Downloading => {
+                                            "Downloading…".to_owned()
+                                        }
+                                        ModelDownloadState::NotDownloaded => {
+                                            format!("{} KB", spec.approx_size_kb)
+                                        }
+                                        ModelDownloadState::Error(_) => "Error".to_owned(),
+                                    };
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .py_1p5()
+                                        .border_t_1()
+                                        .border_color(border.opacity(0.45))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .v_flex()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_medium()
+                                                                .child(spec.display_name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(if is_ready {
+                                                                    success.opacity(0.16)
+                                                                } else {
+                                                                    well_bg
+                                                                })
+                                                                .text_xs()
+                                                                .text_color(if is_ready {
+                                                                    success
+                                                                } else {
+                                                                    muted
+                                                                })
+                                                                .child(badge_txt),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(format!(
+                                                            "{} · {} KB · Pure-Rust ONNX",
+                                                            spec.license, spec.approx_size_kb
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h_flex()
+                                                .gap_1()
+                                                .when(!is_ready, |d| {
+                                                    d.child(
+                                                        Button::new(("ai-dl-btn", idx))
+                                                            .xsmall()
+                                                            .primary()
+                                                            .disabled(is_dl)
+                                                            .label(if is_dl {
+                                                                "Downloading…"
+                                                            } else {
+                                                                "Download"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, _| {
+                                                                    this.engine.send(
+                                                                        Command::DownloadAiModel(
+                                                                            kind,
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when(is_ready, |d| {
+                                                    d.child(
+                                                        Button::new(("ai-del-btn", idx))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::Trash)
+                                                            .tooltip(
+                                                                "Delete cached model from disk",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, _| {
+                                                                    this.engine.send(
+                                                                        Command::DeleteAiModel(
+                                                                            kind,
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                },
+                            )),
+                    )
                     .child(
                         settings_group(cx, "Tools, Logs & Custom Shaders")
                             .child(

@@ -141,6 +141,11 @@ enum CtlCommand {
         #[arg(value_enum)]
         mode: CliEffectMode,
     },
+    /// Enable, disable, or toggle Smart Auto-Framing (`on`, `off`, `toggle`)
+    AutoFrame {
+        #[arg(value_enum)]
+        mode: CliEffectMode,
+    },
     /// Release or reconnect the active camera (`release`, `reconnect`)
     Camera {
         #[command(subcommand)]
@@ -720,6 +725,13 @@ fn cmd_ctl(socket: Option<PathBuf>, action: CtlCommand, json: bool) -> Result<()
         }
         CtlCommand::Effect { effect_id, mode } => IpcRequest::EffectState {
             effect_id,
+            mode: match mode {
+                CliEffectMode::On => EffectToggleMode::On,
+                CliEffectMode::Off => EffectToggleMode::Off,
+                CliEffectMode::Toggle => EffectToggleMode::Toggle,
+            },
+        },
+        CtlCommand::AutoFrame { mode } => IpcRequest::AutoFrame {
             mode: match mode {
                 CliEffectMode::On => EffectToggleMode::On,
                 CliEffectMode::Off => EffectToggleMode::Off,

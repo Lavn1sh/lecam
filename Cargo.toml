@@ -6,6 +6,7 @@ members = [
     "crates/lecam-capture",
     "crates/lecam-gpu",
     "crates/lecam-output",
+    "crates/lecam-ai",
     "crates/lecam-engine",
     "crates/lecam-app",
     "crates/lecam-cli",
@@ -25,6 +26,7 @@ lecam-config = { path = "crates/lecam-config" }
 lecam-capture = { path = "crates/lecam-capture" }
 lecam-gpu = { path = "crates/lecam-gpu" }
 lecam-output = { path = "crates/lecam-output" }
+lecam-ai = { path = "crates/lecam-ai" }
 lecam-engine = { path = "crates/lecam-engine" }
 
 anyhow = "1"
@@ -58,10 +60,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 smol = "2"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tract-onnx = { version = "0.23", default-features = false }
 turbojpeg = { version = "1.6", default-features = false, features = ["cmake", "pkg-config"] }
 udev = "0.9"
 wgpu = "=31.0.1"
@@ -73,3 +77,10 @@ unsafe_op_in_unsafe_fn = "warn"
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+
+# Keep pure-Rust ONNX matrix kernels fast even in dev builds so AI blur & auto-framing run real-time.
+[profile.dev.package.tract-linalg]
+opt-level = 3
+
+[profile.dev.package.tract-core]
+opt-level = 3

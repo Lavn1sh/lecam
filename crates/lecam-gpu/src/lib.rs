@@ -81,6 +81,8 @@ pub struct ProcessRequest<'a> {
     pub frame: &'a Frame,
     pub effects: &'a EffectChainSpec,
     pub sw_controls: SoftwareControls,
+    /// Optional Smart Auto-Framing digital PTZ `(zoom, pan, tilt)` applied smoothly on GPU.
+    pub auto_frame_ptz: Option<(f32, f32, f32)>,
     /// Render viewport-only overexposure zebra stripes on the preview slot (never on readbacks).
     pub zebra_enabled: bool,
     /// Request a full-resolution BGRA8 readback (e.g. for snapshots or CPU preview fallback).
@@ -89,6 +91,9 @@ pub struct ProcessRequest<'a> {
     pub readback_sink_size: Option<(u32, u32)>,
     /// Request a tiny `64x36` BGRA8 readback for 10 Hz luminance histogram or 1-click Auto WB.
     pub readback_assist: bool,
+    /// Request a compact uncropped BGRA8 readback of `raw_view` (e.g. `320x180`) ONLY when AI
+    /// segmentation or Smart Auto-Framing is active. Zero cost when `None`.
+    pub readback_ai_size: Option<(u32, u32)>,
 }
 
 pub struct ProcessOutput {
@@ -96,6 +101,7 @@ pub struct ProcessOutput {
     pub bgra_full: Option<(u32, u32, Vec<u8>)>,
     pub bgra_sink: Option<(u32, u32, Vec<u8>)>,
     pub bgra_assist: Option<Vec<u8>>,
+    pub bgra_ai: Option<(u32, u32, Vec<u8>)>,
     pub decode_ms: f32,
     pub gpu_ms: f32,
     pub readback_ms: f32,
@@ -361,6 +367,8 @@ pub struct GpuProcessor {
     lut_warm: (wgpu::TextureView, u32),
     custom_lut_cache: Option<(String, wgpu::TextureView, u32)>,
     overlay_cache: HashMap<String, (Option<std::time::SystemTime>, wgpu::TextureView, u32, u32)>,
+    ai_matte_tex: Option<CachedPlaneTex>,
+    ai_matte_seq: u64,
 
     planes: [Option<CachedPlaneTex>; 3],
     rgb_scratch: Vec<u8>,
@@ -368,6 +376,7 @@ pub struct GpuProcessor {
     full_readback: Option<ReadbackTarget>,
     sink_readback: Option<ReadbackTarget>,
     assist_readback: Option<ReadbackTarget>,
+    ai_readback: Option<ReadbackTarget>,
 }
 
 impl GpuProcessor {
@@ -503,6 +512,7 @@ impl GpuProcessor {
                 sampler_bgl_entry(2),
                 uniform_bgl_entry(3, std::mem::size_of::<EffectUniformsRaw>() as u64),
                 tex_bgl_entry(4, wgpu::TextureViewDimension::D2),
+                tex_bgl_entry(5, wgpu::TextureViewDimension::D2),
             ],
         });
         let effect_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -603,13 +613,77 @@ impl GpuProcessor {
             lut_warm,
             custom_lut_cache: None,
             overlay_cache: HashMap::new(),
+            ai_matte_tex: None,
+            ai_matte_seq: 0,
             planes: [None, None, None],
             rgb_scratch: Vec::new(),
             targets: None,
             full_readback: None,
             sink_readback: None,
             assist_readback: None,
+            ai_readback: None,
         })
+    }
+
+    /// Uploads a `width × height` `R8Unorm` AI foreground matte texture when `seq` advances.
+    pub fn upload_ai_matte(&mut self, width: u32, height: u32, data: &[u8], seq: u64) {
+        if width == 0 || height == 0 || data.len() < (width as usize) * (height as usize) {
+            return;
+        }
+        if self.ai_matte_tex.is_some() && self.ai_matte_seq == seq {
+            return;
+        }
+        let needs_alloc = self
+            .ai_matte_tex
+            .as_ref()
+            .is_none_or(|t| t.width != width || t.height != height);
+        if needs_alloc {
+            let tex = create_2d_texture(
+                &self.device,
+                "lecam_ai_matte_r8",
+                width,
+                height,
+                wgpu::TextureFormat::R8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            );
+            let view = tex.create_view(&Default::default());
+            self.ai_matte_tex = Some(CachedPlaneTex {
+                tex,
+                view,
+                width,
+                height,
+                format: wgpu::TextureFormat::R8Unorm,
+            });
+        }
+        if let Some(cached) = &self.ai_matte_tex {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &cached.tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &data[..(width as usize) * (height as usize)],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.ai_matte_seq = seq;
+        }
+    }
+
+    /// Releases the AI matte GPU texture and AI readback buffer when AI features are disabled.
+    pub fn clear_ai_resources(&mut self) {
+        self.ai_matte_tex = None;
+        self.ai_matte_seq = 0;
+        self.ai_readback = None;
     }
 
     pub fn is_shared_zero_copy(&self) -> bool {
@@ -772,21 +846,45 @@ impl GpuProcessor {
             {
                 active_overlay_paths.insert(path.to_owned());
                 self.ensure_custom_overlay(path);
+            } else if node.effect_id == "background_matte"
+                && node.params.get("mode").and_then(|v| v.as_choice()) == Some(1)
+                && let Some(path) = node.params.get("bg_image_path").and_then(|v| v.as_path())
+                && !path.is_empty()
+            {
+                active_overlay_paths.insert(path.to_owned());
+                self.ensure_custom_overlay(path);
             }
         }
         self.overlay_cache
             .retain(|k, _| active_overlay_paths.contains(k));
 
-        // 2. Effect chain ping-pong (plus software digital PTZ if active)
+        // 2. Effect chain ping-pong (plus software digital PTZ and Smart Auto-Framing PTZ)
+        // Notice: `auto_frame_ptz` is scheduled BEFORE screen-anchored overlays (`watermark`,
+        // `frame_overlay`) and AFTER `background_matte` so the segmentation mask aligns 1:1
+        // with `raw_view` while watermarks remain pinned cleanly to frame corners!
         let time_s = self.start_instant.elapsed().as_secs_f32();
         let mut active_passes: Vec<ActivePass<'_>> = Vec::new();
         if req.sw_controls.has_geometry() {
             active_passes.push(ActivePass::SwPtz(req.sw_controls));
         }
+        let mut auto_ptz_pending = req
+            .auto_frame_ptz
+            .filter(|(z, p, t)| *z > 1.005 || p.abs() > 0.002 || t.abs() > 0.002);
         for node in &req.effects.nodes {
-            if node.enabled {
-                active_passes.push(ActivePass::Node(node));
+            if !node.enabled {
+                continue;
             }
+            if matches!(
+                node.effect_id.as_str(),
+                "watermark" | "frame_overlay" | "image_overlay"
+            ) && let Some((z, p, t)) = auto_ptz_pending.take()
+            {
+                active_passes.push(ActivePass::AutoPtz(z, p, t));
+            }
+            active_passes.push(ActivePass::Node(node));
+        }
+        if let Some((z, p, t)) = auto_ptz_pending.take() {
+            active_passes.push(ActivePass::AutoPtz(z, p, t));
         }
 
         // cur_idx: 0 = raw_view, 1 = ping_view, 2 = pong_view
@@ -816,6 +914,30 @@ impl GpuProcessor {
                             (sw.zoom_pct as f32 / 100.0).max(1.0),
                             (sw.pan_pct as f32 / 100.0).clamp(-1.0, 1.0),
                             (sw.tilt_pct as f32 / 100.0).clamp(-1.0, 1.0),
+                            0.0,
+                        ],
+                        p1: [0.0; 4],
+                    };
+                    self.encode_builtin_effect(
+                        &mut encoder,
+                        src_view,
+                        dst_view,
+                        &self.lut_teal.0,
+                        &self.dummy_rgba_view,
+                        &uni,
+                    );
+                    cur_idx = dst_idx;
+                }
+                ActivePass::AutoPtz(zoom, pan, tilt) => {
+                    let uni = EffectUniformsRaw {
+                        kind: 10,
+                        width: width as f32,
+                        height: height as f32,
+                        time: time_s,
+                        p0: [
+                            zoom.max(1.0),
+                            pan.clamp(-1.0, 1.0),
+                            tilt.clamp(-1.0, 1.0),
                             0.0,
                         ],
                         p1: [0.0; 4],
@@ -1015,6 +1137,24 @@ impl GpuProcessor {
             );
         }
 
+        if let Some((ai_w, ai_h)) = req.readback_ai_size {
+            let ai_w = ai_w.max(32);
+            let ai_h = ai_h.max(32);
+            ensure_readback_target(&self.device, &mut self.ai_readback, ai_w, ai_h);
+            let rb = self.ai_readback.as_ref().expect("ai_readback");
+            let targets = self.targets.as_ref().expect("targets");
+            // Feed uncropped `raw_view` to AI models so face tracking sees the full sensor FOV
+            // and segmentation mask aligns 1:1 with `raw_view` coordinates!
+            self.encode_bgra_readback(
+                &mut encoder,
+                &targets.raw_view,
+                &targets.raw_view,
+                (width, height),
+                rb,
+                false,
+            );
+        }
+
         let sub_idx = self.queue.submit(std::iter::once(encoder.finish()));
         let gpu_ms = t_gpu.elapsed().as_secs_f32() * 1000.0;
 
@@ -1050,6 +1190,15 @@ impl GpuProcessor {
         } else {
             None
         };
+        let bgra_ai = if req.readback_ai_size.is_some() {
+            Some(map_and_unpack_readback(
+                &self.device,
+                pending_sub.take(),
+                self.ai_readback.as_ref().expect("ai_readback"),
+            )?)
+        } else {
+            None
+        };
         let readback_ms = t_rb.elapsed().as_secs_f32() * 1000.0;
 
         Ok(ProcessOutput {
@@ -1057,6 +1206,7 @@ impl GpuProcessor {
             bgra_full,
             bgra_sink,
             bgra_assist,
+            bgra_ai,
             decode_ms,
             gpu_ms,
             readback_ms,
@@ -1078,10 +1228,12 @@ impl GpuProcessor {
             frame,
             effects: &clean_fx,
             sw_controls,
+            auto_frame_ptz: None,
             zebra_enabled: false,
             readback_bgra: false,
             readback_sink_size: Some((w.max(16) & !1, h.max(16) & !1)),
             readback_assist: false,
+            readback_ai_size: None,
         })?;
         let (sw, sh, bgra) = out
             .bgra_sink
@@ -1185,6 +1337,10 @@ impl GpuProcessor {
                 contents: bytemuck::bytes_of(uni),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+        let mask_view = self
+            .ai_matte_tex
+            .as_ref()
+            .map_or(&self.dummy_r8_view, |m| &m.view);
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lecam_effect_bg"),
             layout: &self.effect_bgl,
@@ -1208,6 +1364,10 @@ impl GpuProcessor {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(overlay_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(mask_view),
                 },
             ],
         });
@@ -1342,6 +1502,38 @@ impl GpuProcessor {
                 (
                     15,
                     [mode, f("corner", 0.0), f("scale", 0.20), f("margin", 0.03)],
+                )
+            }
+            "background_matte" => {
+                let mode = f("mode", 0.0);
+                let has_mask = if self.ai_matte_tex.is_some() {
+                    1.0
+                } else {
+                    0.0
+                };
+                let bg_path = node
+                    .params
+                    .get("bg_image_path")
+                    .and_then(|v| v.as_path())
+                    .unwrap_or("");
+                let (bg_ar, has_bg) = if !bg_path.is_empty()
+                    && let Some((_, view, bw, bh)) = self.overlay_cache.get(bg_path)
+                {
+                    overlay_view = view;
+                    ((*bw as f32) / (*bh as f32).max(1.0), 1.0)
+                } else {
+                    (1.0, 0.0)
+                };
+                let frame_ar = (width as f32) / (height.max(1) as f32);
+                p1 = [has_mask, has_bg, bg_ar, frame_ar];
+                (
+                    16,
+                    [
+                        mode,
+                        f("blur_radius", 8.0),
+                        f("edge_feather", 0.20),
+                        f("threshold", 0.50),
+                    ],
                 )
             }
             _ => return None,
@@ -1793,6 +1985,7 @@ impl GpuProcessor {
 
 enum ActivePass<'a> {
     SwPtz(SoftwareControls),
+    AutoPtz(f32, f32, f32),
     Node(&'a EffectNodeSpec),
 }
 
@@ -2318,10 +2511,12 @@ mod tests {
                 frame: &frame,
                 effects: &chain,
                 sw_controls: SoftwareControls::default(),
+                auto_frame_ptz: None,
                 zebra_enabled: false,
                 readback_bgra: true,
                 readback_sink_size: Some((8, 8)),
                 readback_assist: true,
+                readback_ai_size: None,
             })
             .expect("gpu process");
 
@@ -2360,10 +2555,12 @@ mod tests {
                 frame: &grey_frame,
                 effects: &sepia_chain,
                 sw_controls: SoftwareControls::default(),
+                auto_frame_ptz: None,
                 zebra_enabled: true,
                 readback_bgra: true,
                 readback_sink_size: None,
                 readback_assist: false,
+                readback_ai_size: None,
             })
             .expect("sepia process");
         let (_, _, s_bgra) = sepia_out.bgra_full.unwrap();

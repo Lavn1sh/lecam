@@ -1,5 +1,6 @@
 //! Core domain types for LeCam.
 
+pub mod ai;
 pub mod control;
 pub mod device;
 pub mod effect;
@@ -7,6 +8,7 @@ pub mod format;
 pub mod frame;
 pub mod output;
 
+pub use ai::*;
 pub use control::*;
 pub use device::*;
 pub use effect::*;

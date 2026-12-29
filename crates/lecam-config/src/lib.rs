@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context, Result};
 use directories::{ProjectDirs, UserDirs};
 use lecam_core::{
-    DeviceId, EffectChainSpec, EffectNodeSpec, FrameFormat, NetworkCameraSpec, ParamValue,
-    RecordSpec, SnapshotSpec, VcamSpec, VirtualSourceSpec, slugify_control_name,
+    AutoFrameConfig, DeviceId, EffectChainSpec, EffectNodeSpec, FrameFormat, NetworkCameraSpec,
+    ParamValue, RecordSpec, SnapshotSpec, VcamSpec, VirtualSourceSpec, slugify_control_name,
 };
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +72,8 @@ pub struct AppSettings {
     /// Entries absent from this map fall back to [`default_keybindings`].
     #[serde(default)]
     pub keybindings: BTreeMap<String, String>,
+    #[serde(default)]
+    pub auto_frame: AutoFrameConfig,
 }
 
 /// Canonical default keyboard shortcuts for LeCam studio actions.
@@ -125,6 +127,7 @@ impl Default for AppSettings {
             network_cameras: Vec::new(),
             virtual_sources: Vec::new(),
             keybindings: BTreeMap::new(),
+            auto_frame: AutoFrameConfig::default(),
         }
     }
 }
@@ -475,6 +478,14 @@ impl ConfigStore {
             return proj.data_local_dir().join("tls");
         }
         PathBuf::from(".lecam-data/tls")
+    }
+
+    /// On-demand local cache for SHA-256 verified AI ONNX models (`~/.local/share/lecam/models`).
+    pub fn models_dir() -> PathBuf {
+        if let Some(proj) = ProjectDirs::from("org", "lecam", "lecam") {
+            return proj.data_local_dir().join("models");
+        }
+        PathBuf::from(".lecam-data/models")
     }
 
     pub fn settings_path(&self) -> PathBuf {

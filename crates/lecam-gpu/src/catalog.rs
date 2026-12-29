@@ -249,5 +249,29 @@ pub fn builtin_effects_catalog() -> Vec<EffectMeta> {
             ],
             compile_error: None,
         },
+        EffectMeta {
+            id: "background_matte".to_owned(),
+            name: "AI Background Blur & Matte".to_owned(),
+            category: EffectCategory::Detail,
+            params: vec![
+                choice_param(
+                    "mode",
+                    "Background Style",
+                    &["Bokeh Blur", "Virtual Image", "Studio Desat", "Dark Studio"],
+                    0,
+                ),
+                float_param("blur_radius", "Blur Strength", 2.0, 16.0, 0.5, 8.0),
+                ParamDesc {
+                    key: "bg_image_path".to_owned(),
+                    label: "Virtual Background Image".to_owned(),
+                    kind: ParamKind::Path {
+                        extension: "png".to_owned(),
+                    },
+                },
+                float_param("edge_feather", "Edge Feather", 0.05, 0.45, 0.02, 0.20),
+                float_param("threshold", "Cutout Threshold", 0.25, 0.75, 0.02, 0.50),
+            ],
+            compile_error: None,
+        },
     ]
 }

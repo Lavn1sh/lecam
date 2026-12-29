@@ -117,6 +117,9 @@ pub fn effect_description(effect_id: &str) -> &'static str {
         "frame_overlay" => {
             "Composites a full-frame border, lower-third graphic, or translucent image over the entire video."
         }
+        "background_matte" => {
+            "On-demand AI person segmentation with optical bokeh blur, virtual background image, studio desat, or dark backdrop."
+        }
         _ => "Custom user WGSL shader loaded from your shaders folder.",
     }
 }
@@ -206,6 +209,21 @@ pub fn effect_param_description(effect_id: &str, key: &str) -> &'static str {
             "Choose a full-frame PNG/WebP border (with transparent center) or JPEG image overlay."
         }
         ("frame_overlay", "opacity") => "Overall visibility of the full-frame overlay.",
+        ("background_matte", "mode") => {
+            "Choose Bokeh Blur, a custom Virtual Image, subtle Studio Desat, or a clean Dark Studio backdrop."
+        }
+        ("background_matte", "blur_radius") => {
+            "Optical bokeh disc radius applied behind you (Soft to Strong background blur)."
+        }
+        ("background_matte", "bg_image_path") => {
+            "Choose any PNG, JPEG, or WebP photo to place behind you in Virtual Image mode."
+        }
+        ("background_matte", "edge_feather") => {
+            "Softness of the bilateral hair and shoulder edge transition between you and the background."
+        }
+        ("background_matte", "threshold") => {
+            "Adjusts foreground sensitivity. Lower keeps more of you in focus; higher tightens the cutout."
+        }
         _ => "Adjusts this shader parameter in real time on the GPU.",
     }
 }

@@ -19,6 +19,11 @@ pub use ipc::{
     EffectToggleMode, IpcEffectSummary, IpcRequest, IpcResponse, IpcServer, IpcStatus,
     default_ipc_socket_path, send_ipc_request,
 };
+use lecam_ai::{AiWorkerDemand, AiWorkerHandle, AutoFrameTracker};
+pub use lecam_ai::{
+    SELFIE_SEG_SPEC, ULTRAFACE_SPEC, delete_cached_model, download_and_verify_model, model_spec,
+    scan_models_status,
+};
 use lecam_capture::{
     CaptureBackend, CaptureDevice, CaptureEvent, CompositeCaptureBackend, PHONE_LINK_DEVICE_ID,
     PhoneLinkHub, PhoneLinkServer, RTMP_INGEST_DEVICE_ID, RtmpIngestHub, RtmpIngestServer,
@@ -28,12 +33,13 @@ use lecam_config::{
     AppSettings, ConfigStore, DeviceConfig, DevicePreset, Profile, default_preset_id_for_profile,
 };
 use lecam_core::{
-    AudioSourceInfo, ControlDesc, ControlFlags, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta,
-    EffectNodeSpec, FormatCaps, Frame, FrameFormat, NetworkCameraSpec, ParamValue, PhoneLinkState,
-    PipelineStats, RecordSpec, RecordingState, RtmpIngestState, SW_CTRL_BRIGHTNESS, SW_CTRL_PAN,
-    SW_CTRL_TILT, SW_CTRL_WB_TEMP, SW_CTRL_ZOOM, SnapshotSpec, VcamSpec, VcamState,
-    VirtualSourceKind, VirtualSourceSpec, choose_preferred_format, is_software_control_id,
-    slugify_control_name, sort_preset_controls, validate_network_stream_url,
+    AiModelKind, AiModelsStatus, AudioSourceInfo, AutoFrameConfig, ControlDesc, ControlFlags,
+    DeviceId, DeviceInfo, EffectChainSpec, EffectMeta, EffectNodeSpec, FormatCaps, Frame,
+    FrameFormat, ModelDownloadState, NetworkCameraSpec, ParamValue, PhoneLinkState, PipelineStats,
+    RecordSpec, RecordingState, RtmpIngestState, SW_CTRL_BRIGHTNESS, SW_CTRL_PAN, SW_CTRL_TILT,
+    SW_CTRL_WB_TEMP, SW_CTRL_ZOOM, SnapshotSpec, VcamSpec, VcamState, VirtualSourceKind,
+    VirtualSourceSpec, choose_preferred_format, is_software_control_id, slugify_control_name,
+    sort_preset_controls, validate_network_stream_url,
 };
 use lecam_gpu::{
     GpuBlitter, GpuInit, GpuProcessor, MjpegDecoder, ProcessRequest, SharedGpuFrame,
@@ -178,6 +184,10 @@ pub enum Command {
     SetHistogramEnabled(bool),
     AutoWhiteBalance,
     GeneratePresetSwatches,
+    SetAutoFrame(AutoFrameConfig),
+    DownloadAiModel(AiModelKind),
+    DeleteAiModel(AiModelKind),
+    RefreshAiModels,
     IpcRequest {
         req: IpcRequest,
         reply_tx: Sender<IpcResponse>,
@@ -236,6 +246,8 @@ pub enum Event {
     RtmpIngestStateChanged(RtmpIngestState),
     HistogramUpdated(Vec<u8>),
     PresetSwatchesReady(Vec<(String, Vec<u8>)>),
+    AiModelsStatusChanged(AiModelsStatus),
+    AutoFrameConfigSynced(AutoFrameConfig),
     Stats(PipelineStats),
     InfoMessage(String),
     Error(String),
@@ -448,6 +460,15 @@ struct EngineWorker {
     last_histogram_at: Instant,
     pending_auto_wb: bool,
 
+    // Decoupled on-demand AI subsystem (zero threads / zero RAM until enabled)
+    models_dir: PathBuf,
+    ai_status: AiModelsStatus,
+    ai_worker: Option<AiWorkerHandle>,
+    auto_frame: AutoFrameConfig,
+    auto_frame_tracker: AutoFrameTracker,
+    ai_dl_tx: Sender<(AiModelKind, std::result::Result<PathBuf, String>)>,
+    ai_dl_rx: Receiver<(AiModelKind, std::result::Result<PathBuf, String>)>,
+
     pending_snap: Option<PendingSnapshots>,
     fps_measure: Option<FpsMeasurement>,
     recorder: Option<GstRecorder>,
@@ -505,6 +526,13 @@ impl EngineWorker {
         let vcam_spec = settings.vcam.clone();
         let zebra_enabled = settings.show_zebras;
         let histogram_enabled = settings.show_histogram;
+        let models_dir = ConfigStore::models_dir();
+        let ai_status = scan_models_status(models_dir.clone());
+        let mut auto_frame = settings.auto_frame;
+        if auto_frame.enabled && ai_status.ultraface != ModelDownloadState::Ready {
+            auto_frame.enabled = false;
+        }
+        let (ai_dl_tx, ai_dl_rx) = unbounded();
 
         let mut worker = Self {
             backend,
@@ -542,6 +570,13 @@ impl EngineWorker {
             histogram_enabled,
             last_histogram_at: Instant::now(),
             pending_auto_wb: false,
+            models_dir,
+            ai_status,
+            ai_worker: None,
+            auto_frame,
+            auto_frame_tracker: AutoFrameTracker::new(),
+            ai_dl_tx,
+            ai_dl_rx,
             pending_snap: None,
             fps_measure: None,
             recorder: None,
@@ -578,6 +613,8 @@ impl EngineWorker {
             ..Default::default()
         }));
         worker.emit(Event::RtmpIngestStateChanged(RtmpIngestState::default()));
+        worker.emit(Event::AiModelsStatusChanged(worker.ai_status.clone()));
+        worker.emit(Event::AutoFrameConfigSynced(worker.auto_frame));
         worker.emit_vcam_state(None);
         worker.refresh_devices();
 
@@ -628,6 +665,11 @@ impl EngineWorker {
                         self.handle_capture_event(ev);
                     }
                 }
+                recv(self.ai_dl_rx) -> msg => {
+                    if let Ok((kind, res)) = msg {
+                        self.handle_ai_download_finished(kind, res);
+                    }
+                }
                 recv(hotplug_rx) -> _ => {
                     self.refresh_devices();
                 }
@@ -654,6 +696,7 @@ impl EngineWorker {
         if let Some(mut srv) = self.rtmp_server.take() {
             srv.stop();
         }
+        self.ai_worker = None;
     }
 
     fn emit(&self, ev: Event) {
@@ -771,6 +814,7 @@ impl EngineWorker {
                     let _ = self.store.save_device(&sess.config);
                     self.emit(Event::EffectsChainChanged(chain));
                 }
+                self.sync_ai_worker();
             }
             Command::ReloadShaders => {
                 if let Some(w) = &self.shader_watcher {
@@ -860,6 +904,63 @@ impl EngineWorker {
                 self.pending_auto_wb = true;
             }
             Command::GeneratePresetSwatches => self.generate_preset_swatches(),
+            Command::SetAutoFrame(cfg) => {
+                let mut next = cfg;
+                if next.enabled && self.ai_status.ultraface != ModelDownloadState::Ready {
+                    next.enabled = false;
+                    self.emit(Event::Error(
+                        "Download the UltraFace Face Tracker model (1.3 MB) first to enable Smart Auto-Framing."
+                            .to_owned(),
+                    ));
+                }
+                self.auto_frame = next;
+                self.settings.auto_frame = next;
+                self.save_settings_if_enabled();
+                if !next.enabled {
+                    self.auto_frame_tracker.reset();
+                }
+                self.emit(Event::AutoFrameConfigSynced(next));
+                self.sync_ai_worker();
+            }
+            Command::DownloadAiModel(kind) => self.start_ai_model_download(kind),
+            Command::DeleteAiModel(kind) => match delete_cached_model(&self.models_dir, kind) {
+                Ok(()) => {
+                    match kind {
+                        AiModelKind::SelfieSegmentation => {
+                            self.ai_status.selfie_seg = ModelDownloadState::NotDownloaded;
+                        }
+                        AiModelKind::UltraFace320 => {
+                            self.ai_status.ultraface = ModelDownloadState::NotDownloaded;
+                            if self.auto_frame.enabled {
+                                self.auto_frame.enabled = false;
+                                self.settings.auto_frame.enabled = false;
+                                self.save_settings_if_enabled();
+                                self.emit(Event::AutoFrameConfigSynced(self.auto_frame));
+                            }
+                        }
+                    }
+                    self.sync_ai_worker();
+                    self.emit(Event::AiModelsStatusChanged(self.ai_status.clone()));
+                    self.emit(Event::InfoMessage(format!(
+                        "Removed cached {} model",
+                        model_spec(kind).display_name
+                    )));
+                }
+                Err(err) => {
+                    self.emit(Event::Error(format!("Failed deleting AI model: {err}")));
+                }
+            },
+            Command::RefreshAiModels => {
+                let fresh = scan_models_status(self.models_dir.clone());
+                if self.ai_status.selfie_seg != ModelDownloadState::Downloading {
+                    self.ai_status.selfie_seg = fresh.selfie_seg;
+                }
+                if self.ai_status.ultraface != ModelDownloadState::Downloading {
+                    self.ai_status.ultraface = fresh.ultraface;
+                }
+                self.sync_ai_worker();
+                self.emit(Event::AiModelsStatusChanged(self.ai_status.clone()));
+            }
             Command::IpcRequest { req, reply_tx } => {
                 let resp = self.handle_ipc_request(req);
                 let _ = reply_tx.send(resp);
@@ -1255,6 +1356,7 @@ impl EngineWorker {
                 });
             }
             self.emit(Event::Closed);
+            self.sync_ai_worker();
         }
     }
 
@@ -1405,6 +1507,7 @@ impl EngineWorker {
             sw_controls,
             config: cfg,
         });
+        self.sync_ai_worker();
     }
 
     fn start_device_stream(
@@ -1630,6 +1733,7 @@ impl EngineWorker {
             ));
         }
         self.emit(Event::EffectsChainChanged(preset.effects));
+        self.sync_ai_worker();
         if let Some((presets, active_preset)) = presets_payload {
             self.emit(Event::PresetsChanged {
                 presets,
@@ -1962,21 +2066,58 @@ impl EngineWorker {
             && self.last_histogram_at.elapsed() >= Duration::from_millis(100);
         let readback_assist = hist_due || self.pending_auto_wb;
 
+        // Pull latest asynchronous AI results without ever blocking the preview frame loop
+        let mut ai_err: Option<String> = None;
+        let mut latest_matte = None;
+        if let Some(ai) = &self.ai_worker {
+            if let Some(err) = ai.take_error() {
+                ai_err = Some(err);
+            }
+            if let Some(matte) = ai.latest_matte() {
+                latest_matte = Some(matte);
+            }
+            if let Some(face_res) = ai.take_latest_faces() {
+                self.auto_frame_tracker
+                    .observe_faces(&face_res.faces, self.auto_frame);
+            }
+        }
+        if let Some(err) = ai_err {
+            self.emit(Event::Error(err));
+        }
+
+        let auto_frame_ptz =
+            if self.auto_frame.enabled && self.ai_status.ultraface == ModelDownloadState::Ready {
+                let ptz = self.auto_frame_tracker.step(self.auto_frame);
+                Some((ptz.zoom, ptz.pan, ptz.tilt))
+            } else {
+                None
+            };
+        let readback_ai_size = self.ai_worker.is_some().then_some((320, 180));
+
         // Process on GPU when available, otherwise use CPU fast-path
         if let Some(gpu) = self.gpu.as_mut() {
+            if let Some(matte) = latest_matte {
+                gpu.upload_ai_matte(matte.width, matte.height, &matte.data, matte.seq);
+            }
             match gpu.process(ProcessRequest {
                 frame: &frame,
                 effects: &effects,
                 sw_controls,
+                auto_frame_ptz,
                 zebra_enabled: self.zebra_enabled,
                 readback_bgra,
                 readback_sink_size: sink_size,
                 readback_assist,
+                readback_ai_size,
             }) {
                 Ok(out) => {
                     self.ema_decode_ms = ema(self.ema_decode_ms, out.decode_ms);
                     self.ema_gpu_ms = ema(self.ema_gpu_ms, out.gpu_ms);
                     self.ema_readback_ms = ema(self.ema_readback_ms, out.readback_ms);
+
+                    if let (Some((aw, ah, ai_bgra)), Some(ai)) = (out.bgra_ai, &self.ai_worker) {
+                        ai.submit_frame(aw, ah, ai_bgra, frame.seq);
+                    }
 
                     if let Some(blitter) = &self.ui_blitter {
                         self.preview.publish(PreviewFrame::Gpu {
@@ -2369,7 +2510,112 @@ impl EngineWorker {
             vcam_paused: self.vcam_spec.paused,
             active_preset,
             active_profile: self.settings.active_profile.clone(),
+            auto_frame_enabled: self.auto_frame.enabled,
             effects,
+        }
+    }
+
+    fn sync_ai_worker(&mut self) {
+        let want_seg = self.ai_status.selfie_seg == ModelDownloadState::Ready
+            && self.session.as_ref().is_some_and(|s| {
+                s.config
+                    .last_effects
+                    .nodes
+                    .iter()
+                    .any(|n| n.enabled && n.effect_id == "background_matte")
+            });
+        let want_face =
+            self.auto_frame.enabled && self.ai_status.ultraface == ModelDownloadState::Ready;
+        let demand = AiWorkerDemand {
+            run_segmentation: want_seg,
+            run_face_tracking: want_face,
+        };
+
+        if !want_seg && !want_face {
+            self.ai_worker = None;
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.clear_ai_resources();
+            }
+            self.auto_frame_tracker.reset();
+            return;
+        }
+
+        if let Some(worker) = &self.ai_worker {
+            worker.set_demand(demand);
+        } else {
+            match AiWorkerHandle::spawn(self.models_dir.clone(), demand) {
+                Ok(worker) => {
+                    self.ai_worker = Some(worker);
+                }
+                Err(err) => {
+                    self.emit(Event::Error(format!("Failed starting AI worker: {err}")));
+                }
+            }
+        }
+    }
+
+    fn start_ai_model_download(&mut self, kind: AiModelKind) {
+        let state_slot = match kind {
+            AiModelKind::SelfieSegmentation => &mut self.ai_status.selfie_seg,
+            AiModelKind::UltraFace320 => &mut self.ai_status.ultraface,
+        };
+        if matches!(
+            state_slot,
+            ModelDownloadState::Downloading | ModelDownloadState::Ready
+        ) {
+            return;
+        }
+        *state_slot = ModelDownloadState::Downloading;
+        self.emit(Event::AiModelsStatusChanged(self.ai_status.clone()));
+
+        let dir = self.models_dir.clone();
+        let tx = self.ai_dl_tx.clone();
+        let _ = thread::Builder::new()
+            .name("lecam-ai-download".to_owned())
+            .spawn(move || {
+                let res = download_and_verify_model(&dir, kind).map_err(|e| e.to_string());
+                let _ = tx.send((kind, res));
+            });
+    }
+
+    fn handle_ai_download_finished(
+        &mut self,
+        kind: AiModelKind,
+        res: std::result::Result<PathBuf, String>,
+    ) {
+        let spec = model_spec(kind);
+        match res {
+            Ok(_) => {
+                match kind {
+                    AiModelKind::SelfieSegmentation => {
+                        self.ai_status.selfie_seg = ModelDownloadState::Ready;
+                    }
+                    AiModelKind::UltraFace320 => {
+                        self.ai_status.ultraface = ModelDownloadState::Ready;
+                    }
+                }
+                self.emit(Event::AiModelsStatusChanged(self.ai_status.clone()));
+                self.emit(Event::InfoMessage(format!(
+                    "{} downloaded & verified (SHA-256 OK)",
+                    spec.display_name
+                )));
+                self.sync_ai_worker();
+            }
+            Err(err) => {
+                match kind {
+                    AiModelKind::SelfieSegmentation => {
+                        self.ai_status.selfie_seg = ModelDownloadState::Error(err.clone());
+                    }
+                    AiModelKind::UltraFace320 => {
+                        self.ai_status.ultraface = ModelDownloadState::Error(err.clone());
+                    }
+                }
+                self.emit(Event::AiModelsStatusChanged(self.ai_status.clone()));
+                self.emit(Event::Error(format!(
+                    "Failed downloading {}: {err}",
+                    spec.display_name
+                )));
+            }
         }
     }
 
@@ -2529,6 +2775,7 @@ impl EngineWorker {
                     let chain = sess.config.last_effects.clone();
                     let _ = self.store.save_device(&sess.config);
                     self.emit(Event::EffectsChainChanged(chain));
+                    self.sync_ai_worker();
                     IpcResponse::ok_msg(format!(
                         "Effect '{}' {}",
                         effect_id,
@@ -2559,10 +2806,36 @@ impl EngineWorker {
                     let chain = sess.config.last_effects.clone();
                     let _ = self.store.save_device(&sess.config);
                     self.emit(Event::EffectsChainChanged(chain));
+                    self.sync_ai_worker();
                     IpcResponse::ok_msg(format!("Added and enabled effect '{}'", meta.id))
                 } else {
                     IpcResponse::ok_msg(format!("Effect '{effect_id}' is already off"))
                 }
+            }
+            IpcRequest::AutoFrame { mode } => {
+                let next_on = match mode {
+                    EffectToggleMode::On => true,
+                    EffectToggleMode::Off => false,
+                    EffectToggleMode::Toggle => !self.auto_frame.enabled,
+                };
+                if next_on && self.ai_status.ultraface != ModelDownloadState::Ready {
+                    return IpcResponse::err(
+                        "UltraFace model not downloaded yet — download it in LeCam Camera tab or Settings → AI Models",
+                    );
+                }
+                self.auto_frame.enabled = next_on;
+                self.settings.auto_frame.enabled = next_on;
+                self.save_settings_if_enabled();
+                if !next_on {
+                    self.auto_frame_tracker.reset();
+                }
+                self.emit(Event::AutoFrameConfigSynced(self.auto_frame));
+                self.sync_ai_worker();
+                IpcResponse::ok_msg(if next_on {
+                    "Smart Auto-Framing enabled"
+                } else {
+                    "Smart Auto-Framing disabled"
+                })
             }
             IpcRequest::CameraRelease => {
                 if self.session.is_none() {

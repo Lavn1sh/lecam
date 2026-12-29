@@ -13,8 +13,9 @@ use gpui_kit::{
 };
 use lecam_config::{CompositionGuide, ConfigStore};
 use lecam_core::{
-    ContainerFormat, ControlGroup, ControlKind, EffectCategory, EffectNodeSpec, Fraction,
-    FrameFormat, ParamKind, ParamValue, RecordingState, SnapshotFormat, VideoCodecPref,
+    AiModelKind, ContainerFormat, ControlGroup, ControlKind, EffectCategory, EffectNodeSpec,
+    Fraction, FrameFormat, FramingTightness, ModelDownloadState, ParamKind, ParamValue,
+    RecordingState, SnapshotFormat, TrackingSpeed, VideoCodecPref,
 };
 use lecam_engine::Command;
 use lecam_output::{
@@ -946,10 +947,320 @@ impl LeCamApp {
             .iter()
             .any(|c| c.flags.is_writable() && c.value != c.default);
 
+        // Smart Auto-Framing (Center Stage) card — on-demand UltraFace-320 face-tracking PTZ
+        let af_enabled = self.auto_frame.enabled;
+        let af_state = self.ai_models_status.ultraface.clone();
+        let af_ready = af_state == ModelDownloadState::Ready;
+        let af_downloading = af_state == ModelDownloadState::Downloading;
+        let af_headroom = self.auto_frame.headroom;
+        let af_headroom_mod = (af_headroom - 0.12).abs() > 0.005;
+        let af_headroom_slider = self.ensure_auto_frame_headroom_slider(af_headroom, window, cx);
+        let is_editing_headroom =
+            self.active_numeric_edit.as_ref() == Some(&NumericEditTarget::AutoFrameHeadroom);
+        let well_bg = cx.theme().muted;
+        let primary = cx.theme().primary;
+
+        let auto_frame_card = div()
+            .v_flex()
+            .gap_2()
+            .p_3()
+            .rounded_xl()
+            .bg(card_bg)
+            .border_1()
+            .border_color(if af_enabled {
+                primary.opacity(0.6)
+            } else {
+                border
+            })
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .font_semibold()
+                            .child(Icon::new(IconName::Sparkles).xsmall())
+                            .child("Smart Auto-Framing")
+                            .child(info_tip(
+                                "info-ai-autoframe",
+                                "Center Stage face-tracking Digital PTZ powered by UltraFace-320 (pure Rust, ~1.3 MB downloaded on demand). Automatically frames solo or group faces with smooth spring motion.",
+                            )),
+                    )
+                    .child(
+                        Switch::new("ai-autoframe-sw")
+                            .checked(af_enabled)
+                            .disabled(af_downloading)
+                            .accessibility_label("Enable Smart Auto-Framing")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.request_enable_auto_frame(*checked, cx);
+                            })),
+                    ),
+            )
+            .when(!af_ready, |el| {
+                el.child(
+                    div()
+                        .p_2()
+                        .rounded_lg()
+                        .bg(well_bg)
+                        .border_1()
+                        .border_color(border)
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(if af_downloading {
+                                    "Downloading UltraFace model & verifying SHA-256…"
+                                } else {
+                                    "Optional on-demand model (1.3 MB, SHA-256 verified)"
+                                }),
+                        )
+                        .child(
+                            Button::new("ai-dl-ultraface-inline")
+                                .xsmall()
+                                .primary()
+                                .disabled(af_downloading)
+                                .label(if af_downloading {
+                                    "Downloading…"
+                                } else {
+                                    "Download & enable"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_enable_auto_frame(true, cx);
+                                })),
+                        ),
+                )
+            })
+            .when(af_ready && af_enabled, |el| {
+                let dec_hr = (af_headroom - 0.02).clamp(0.0, 0.35);
+                let inc_hr = (af_headroom + 0.02).clamp(0.0, 0.35);
+                el.child(
+                    div()
+                        .pt_1p5()
+                        .border_t_1()
+                        .border_color(border.opacity(0.55))
+                        .v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Framing tightness")
+                                        .child(info_tip(
+                                            "info-af-tight",
+                                            "Controls how tightly the camera crops around your face (Wide, Medium, or Close).",
+                                        )),
+                                )
+                                .child(div().h_flex().gap_1().children(
+                                    [
+                                        FramingTightness::Wide,
+                                        FramingTightness::Medium,
+                                        FramingTightness::Close,
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, t)| {
+                                        let sel = self.auto_frame.tightness == t;
+                                        let b = Button::new(("af-tight", i))
+                                            .xsmall()
+                                            .selected(sel)
+                                            .label(t.label());
+                                        let b = if sel { b.primary() } else { b.outline() };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.auto_frame.tightness = t;
+                                            this.engine
+                                                .send(Command::SetAutoFrame(this.auto_frame));
+                                            cx.notify();
+                                        }))
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Tracking speed")
+                                        .child(info_tip(
+                                            "info-af-speed",
+                                            "Controls spring responsiveness: Calm for slow cinematic glides, Balanced for calls, Snappy for standing presentations.",
+                                        )),
+                                )
+                                .child(div().h_flex().gap_1().children(
+                                    [
+                                        TrackingSpeed::Calm,
+                                        TrackingSpeed::Balanced,
+                                        TrackingSpeed::Snappy,
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, sp)| {
+                                        let sel = self.auto_frame.speed == sp;
+                                        let b = Button::new(("af-speed", i))
+                                            .xsmall()
+                                            .selected(sel)
+                                            .label(sp.label());
+                                        let b = if sel { b.primary() } else { b.outline() };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.auto_frame.speed = sp;
+                                            this.engine
+                                                .send(Command::SetAutoFrame(this.auto_frame));
+                                            cx.notify();
+                                        }))
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_color(muted)
+                                                .when(af_headroom_mod, |d| d.child(modified_dot()))
+                                                .child("Headroom")
+                                                .child(info_tip(
+                                                    "info-af-headroom",
+                                                    "Vertical eye-line offset above center. Higher values leave more room below your shoulders.",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_0p5()
+                                                .child(
+                                                    Button::new("af-hr-dec")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(af_headroom <= 0.001)
+                                                        .icon(IconName::Minus)
+                                                        .tooltip("Decrease headroom (-0.02)")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.auto_frame.headroom = dec_hr;
+                                                                this.engine.send(
+                                                                    Command::SetAutoFrame(
+                                                                        this.auto_frame,
+                                                                    ),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(if is_editing_headroom {
+                                                    div()
+                                                        .w(px(58.0))
+                                                        .key_context("LeCamTextInput")
+                                                        .child(
+                                                            Input::new(&self.numeric_edit_input)
+                                                                .xsmall(),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    let val_str = format!("{af_headroom:.2}");
+                                                    let init_str = val_str.clone();
+                                                    Button::new("af-hr-val")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .label(val_str)
+                                                        .tooltip("Click to type exact headroom")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.begin_numeric_edit(
+                                                                    NumericEditTarget::AutoFrameHeadroom,
+                                                                    init_str.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .into_any_element()
+                                                })
+                                                .child(
+                                                    Button::new("af-hr-inc")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(af_headroom >= 0.349)
+                                                        .icon(IconName::Plus)
+                                                        .tooltip("Increase headroom (+0.02)")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.auto_frame.headroom = inc_hr;
+                                                                this.engine.send(
+                                                                    Command::SetAutoFrame(
+                                                                        this.auto_frame,
+                                                                    ),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("af-hr-reset")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(!af_headroom_mod)
+                                                        .icon(IconName::RotateCcw)
+                                                        .tooltip("Reset headroom to 0.12")
+                                                        .on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                this.auto_frame.headroom = 0.12;
+                                                                this.engine.send(
+                                                                    Command::SetAutoFrame(
+                                                                        this.auto_frame,
+                                                                    ),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(Slider::new(&af_headroom_slider))
+                                .child(render_calibrated_scale(0.0, 0.35, 0.02, 0.12, "", cx)),
+                        ),
+                )
+            });
+
         div()
             .v_flex()
             .gap_3()
             .child(mode_card)
+            .child(auto_frame_card)
             .when(!group_cards.is_empty(), |el| {
                 el.child(
                     div()
@@ -1180,6 +1491,53 @@ impl LeCamApp {
 
             let mut param_rows: Vec<AnyElement> = Vec::new();
             if is_expanded && let Some(meta) = &meta_opt {
+                if node.effect_id == "background_matte"
+                    && self.ai_models_status.selfie_seg != ModelDownloadState::Ready
+                {
+                    let is_dl = self.ai_models_status.selfie_seg == ModelDownloadState::Downloading;
+                    param_rows.push(
+                        div()
+                            .p_2()
+                            .rounded_lg()
+                            .bg(cx.theme().muted)
+                            .border_1()
+                            .border_color(cx.theme().primary.opacity(0.45))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().text_xs().text_color(muted).child(
+                                if is_dl {
+                                    "Downloading Selfie Segmentation (452 KB) & verifying SHA-256…"
+                                } else {
+                                    "Download Selfie Segmentation model (452 KB, SHA-256 verified)?"
+                                },
+                            ))
+                            .child(
+                                Button::new(("ai-dl-seg-inline", inst_id as usize))
+                                    .xsmall()
+                                    .primary()
+                                    .disabled(is_dl)
+                                    .label(if is_dl {
+                                        "Downloading…"
+                                    } else {
+                                        "Download model"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.engine.send(Command::DownloadAiModel(
+                                            AiModelKind::SelfieSegmentation,
+                                        ));
+                                        this.show_toast(
+                                            "Downloading Selfie Segmentation model (452 KB)…"
+                                                .to_owned(),
+                                            false,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
                 if let Some(err) = &meta.compile_error {
                     param_rows.push(
                         div()
@@ -1562,6 +1920,8 @@ impl LeCamApp {
                             let is_cube = extension.eq_ignore_ascii_case("cube");
                             let placeholder = if is_cube {
                                 "Select a .cube LUT file"
+                            } else if node.effect_id == "background_matte" {
+                                "Select PNG, JPEG, or WebP background"
                             } else if node.effect_id == "frame_overlay" {
                                 "Select PNG, WebP, or JPEG image"
                             } else {
@@ -1569,6 +1929,8 @@ impl LeCamApp {
                             };
                             let prompt_title = if is_cube {
                                 "Select 3D LUT (.cube) File".to_owned()
+                            } else if node.effect_id == "background_matte" {
+                                "Select Virtual Background Image".to_owned()
                             } else if node.effect_id == "frame_overlay" {
                                 "Select Frame / Overlay Image".to_owned()
                             } else {
@@ -4443,6 +4805,24 @@ fn effect_param_applicable(node: &EffectNodeSpec, key: &str) -> (bool, Option<&'
         ("monochrome", "style") => {
             let active = f("strength", 1.0) > 0.001;
             (active, (!active).then_some("blend > 0"))
+        }
+        ("background_matte", "blur_radius") => {
+            let mode = node
+                .params
+                .get("mode")
+                .and_then(|v| v.as_choice())
+                .unwrap_or(0);
+            let uses_blur = mode == 0 || mode == 2;
+            (uses_blur, (!uses_blur).then_some("blur / desat mode only"))
+        }
+        ("background_matte", "bg_image_path") => {
+            let is_img = node
+                .params
+                .get("mode")
+                .and_then(|v| v.as_choice())
+                .unwrap_or(0)
+                == 1;
+            (is_img, (!is_img).then_some("virtual image mode only"))
         }
         _ => (true, None),
     }

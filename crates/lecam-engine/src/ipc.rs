@@ -68,6 +68,9 @@ pub enum IpcRequest {
         effect_id: String,
         mode: EffectToggleMode,
     },
+    AutoFrame {
+        mode: EffectToggleMode,
+    },
     CameraRelease,
     CameraReconnect,
 }
@@ -99,6 +102,7 @@ pub struct IpcStatus {
     pub vcam_paused: bool,
     pub active_preset: Option<String>,
     pub active_profile: Option<String>,
+    pub auto_frame_enabled: bool,
     pub effects: Vec<IpcEffectSummary>,
 }
 

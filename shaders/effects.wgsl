@@ -17,6 +17,7 @@ struct VsOut {
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var<uniform> u: EffectUniforms;
 @group(0) @binding(4) var overlay_tex: texture_2d<f32>;
+@group(0) @binding(5) var mask_tex: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
@@ -278,6 +279,105 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 return vec4<f32>(mix(base, ov.rgb, a), 1.0);
             }
             return vec4<f32>(base, 1.0);
+        }
+        // 16: AI Background Blur / Virtual Background Matte
+        // p0: (mode 0=bokeh 1=image 2=studio_desat 3=studio_backdrop, blur_radius, edge_feather, threshold)
+        // p1: (has_mask, has_bg_image, bg_aspect, frame_aspect)
+        case 16u: {
+            let fg = textureSampleLevel(input_tex, linear_sampler, uv, 0.0).rgb;
+            if (u.p1.x < 0.5) {
+                return vec4<f32>(fg, 1.0);
+            }
+
+            // Joint bilateral edge refinement: snaps 256x144 segmentation matte onto crisp
+            // full-resolution hair/shoulder color boundaries in a single fragment pass.
+            let m_texel = vec2<f32>(1.0 / 256.0, 1.0 / 144.0);
+            let sigma_c = 0.16;
+            var m_sum = 0.0;
+            var w_sum = 0.0;
+            for (var dy = -2; dy <= 2; dy = dy + 1) {
+                for (var dx = -2; dx <= 2; dx = dx + 1) {
+                    let off = vec2<f32>(f32(dx), f32(dy)) * m_texel;
+                    let s_uv = clamp(uv + off, vec2<f32>(0.0), vec2<f32>(1.0));
+                    let s_col = textureSampleLevel(input_tex, linear_sampler, s_uv, 0.0).rgb;
+                    let s_m = textureSampleLevel(mask_tex, linear_sampler, s_uv, 0.0).r;
+                    let diff = s_col - fg;
+                    let spatial_w = exp(-f32(dx * dx + dy * dy) / 4.5);
+                    let color_w = exp(-dot(diff, diff) / (2.0 * sigma_c * sigma_c));
+                    let w = spatial_w * color_w;
+                    m_sum = m_sum + s_m * w;
+                    w_sum = w_sum + w;
+                }
+            }
+            let refined = m_sum / max(w_sum, 1e-5);
+            let thresh = clamp(u.p0.w, 0.2, 0.8);
+            let feather = clamp(u.p0.z, 0.03, 0.45);
+            let alpha = smoothstep(thresh - feather * 0.5, thresh + feather * 0.5, refined);
+
+            let mode = u32(round(u.p0.x));
+            var bg = fg;
+            if (mode == 0u) {
+                // Smooth multi-ring bokeh blur (background only)
+                let rad = max(u.p0.y, 1.0);
+                var b_sum = vec3<f32>(0.0);
+                var b_w = 0.0;
+                // 16-tap golden-angle spiral disc kernel for creamy optical bokeh
+                for (var i = 0; i < 16; i = i + 1) {
+                    let fi = f32(i) + 0.5;
+                    let r = sqrt(fi / 16.0) * rad;
+                    let ang = fi * 2.39996323;
+                    let sample_uv = clamp(
+                        uv + vec2<f32>(cos(ang), sin(ang)) * r * texel,
+                        vec2<f32>(0.0),
+                        vec2<f32>(1.0),
+                    );
+                    let s_c = textureSampleLevel(input_tex, linear_sampler, sample_uv, 0.0).rgb;
+                    let s_m = textureSampleLevel(mask_tex, linear_sampler, sample_uv, 0.0).r;
+                    // Down-weight foreground bleed into background blur halo
+                    let bg_w = mix(1.0, 0.15, smoothstep(0.45, 0.85, s_m));
+                    b_sum = b_sum + s_c * bg_w;
+                    b_w = b_w + bg_w;
+                }
+                bg = b_sum / max(b_w, 1e-4);
+            } else if (mode == 1u && u.p1.y >= 0.5) {
+                // Cover-cropped custom virtual background image
+                let bg_ar = max(u.p1.z, 0.1);
+                let fr_ar = max(u.p1.w, 0.1);
+                var bg_uv = uv;
+                if (bg_ar > fr_ar) {
+                    let scale_x = fr_ar / bg_ar;
+                    bg_uv.x = (uv.x - 0.5) * scale_x + 0.5;
+                } else {
+                    let scale_y = bg_ar / fr_ar;
+                    bg_uv.y = (uv.y - 0.5) * scale_y + 0.5;
+                }
+                bg = textureSampleLevel(overlay_tex, linear_sampler, clamp(bg_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            } else if (mode == 2u) {
+                // Studio Desat & Soft Dim: keeps room context subtle & calm
+                let rad = max(u.p0.y * 0.45, 1.0);
+                var b_sum = vec3<f32>(0.0);
+                for (var i = 0; i < 8; i = i + 1) {
+                    let fi = f32(i) + 0.5;
+                    let ang = fi * 2.39996323;
+                    let sample_uv = clamp(
+                        uv + vec2<f32>(cos(ang), sin(ang)) * rad * texel,
+                        vec2<f32>(0.0),
+                        vec2<f32>(1.0),
+                    );
+                    b_sum = b_sum + textureSampleLevel(input_tex, linear_sampler, sample_uv, 0.0).rgb;
+                }
+                let soft = b_sum * 0.125;
+                let y = luma(soft);
+                bg = mix(vec3<f32>(y), soft, 0.25) * 0.62;
+            } else {
+                // Warm dark studio backdrop gradient
+                let d = length((uv - vec2<f32>(0.5, 0.42)) * vec2<f32>(1.3, 1.0));
+                let center_col = vec3<f32>(0.15, 0.13, 0.10);
+                let edge_col = vec3<f32>(0.04, 0.04, 0.04);
+                bg = mix(center_col, edge_col, clamp(d, 0.0, 1.0));
+            }
+
+            return vec4<f32>(mix(bg, fg, alpha), 1.0);
         }
         default: {
             return textureSampleLevel(input_tex, linear_sampler, uv, 0.0);

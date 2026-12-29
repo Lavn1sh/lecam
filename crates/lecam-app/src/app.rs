@@ -20,9 +20,10 @@ use gpui_kit::{
 };
 use lecam_config::{CompositionGuide, ConfigStore, DevicePreset, Profile, ThemePreference};
 use lecam_core::{
-    AudioSourceInfo, BackendKind, ControlDesc, ControlKind, DeviceId, DeviceInfo, EffectChainSpec,
-    EffectMeta, FormatCaps, FrameFormat, NetworkCameraSpec, ParamKind, ParamValue, PhoneLinkState,
-    PipelineStats, RecordSpec, RecordingState, RtmpIngestState, SnapshotSpec, VcamSpec, VcamState,
+    AiModelKind, AiModelsStatus, AudioSourceInfo, AutoFrameConfig, BackendKind, ControlDesc,
+    ControlKind, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta, FormatCaps, FrameFormat,
+    ModelDownloadState, NetworkCameraSpec, ParamKind, ParamValue, PhoneLinkState, PipelineStats,
+    RecordSpec, RecordingState, RtmpIngestState, SnapshotSpec, VcamSpec, VcamState,
     VirtualSourceKind, VirtualSourceSpec,
 };
 use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
@@ -65,6 +66,7 @@ pub(crate) enum NumericEditTarget {
     Control(u32),
     EffectParam(u64, String),
     NoiseThreshold,
+    AutoFrameHeadroom,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +131,9 @@ pub struct LeCamApp {
     pub(crate) show_histogram: bool,
     pub(crate) histogram_bins: Vec<u8>,
     pub(crate) preset_swatches: HashMap<String, Arc<Image>>,
+    pub(crate) ai_models_status: AiModelsStatus,
+    pub(crate) auto_frame: AutoFrameConfig,
+    pub(crate) pending_enable_auto_frame: bool,
     pub(crate) composition_guide: CompositionGuide,
     pub(crate) dark_mode: bool,
     pub(crate) show_camera_details: bool,
@@ -175,6 +180,7 @@ pub struct LeCamApp {
     control_sliders: HashMap<u32, (Entity<SliderState>, Subscription)>,
     effect_sliders: HashMap<(u64, String), (Entity<SliderState>, Subscription)>,
     noise_threshold_slider: Option<(Entity<SliderState>, Subscription)>,
+    auto_frame_headroom_slider: Option<(Entity<SliderState>, Subscription)>,
 }
 
 /// Migrates legacy combined `"image_overlay"` nodes from older presets into the
@@ -429,6 +435,12 @@ impl LeCamApp {
             show_histogram: settings.show_histogram,
             histogram_bins: Vec::new(),
             preset_swatches: HashMap::new(),
+            ai_models_status: AiModelsStatus {
+                models_dir: ConfigStore::models_dir(),
+                ..Default::default()
+            },
+            auto_frame: settings.auto_frame,
+            pending_enable_auto_frame: false,
             composition_guide: settings.composition_guide,
             dark_mode,
             show_camera_details: false,
@@ -474,6 +486,7 @@ impl LeCamApp {
             control_sliders: HashMap::new(),
             effect_sliders: HashMap::new(),
             noise_threshold_slider: None,
+            auto_frame_headroom_slider: None,
         })
     }
 
@@ -744,6 +757,23 @@ impl LeCamApp {
                         .insert(id, Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)));
                 }
             }
+            Event::AiModelsStatusChanged(st) => {
+                let ultra_ready = st.ultraface == ModelDownloadState::Ready;
+                self.ai_models_status = st;
+                if self.pending_enable_auto_frame && ultra_ready {
+                    self.pending_enable_auto_frame = false;
+                    self.auto_frame.enabled = true;
+                    self.engine.send(Command::SetAutoFrame(self.auto_frame));
+                } else if matches!(
+                    self.ai_models_status.ultraface,
+                    ModelDownloadState::Error(_)
+                ) {
+                    self.pending_enable_auto_frame = false;
+                }
+            }
+            Event::AutoFrameConfigSynced(cfg) => {
+                self.auto_frame = cfg;
+            }
             Event::Stats(st) => {
                 self.stats = st;
             }
@@ -902,6 +932,65 @@ impl LeCamApp {
         });
         self.noise_threshold_slider = Some((entity.clone(), sub));
         entity
+    }
+
+    pub(crate) fn ensure_auto_frame_headroom_slider(
+        &mut self,
+        headroom: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SliderState> {
+        let clamped = headroom.clamp(0.0, 0.35);
+        if let Some((entity, _)) = &self.auto_frame_headroom_slider {
+            if (entity.read(cx).value().start() - clamped).abs() > 0.005 {
+                entity.update(cx, |s, cx| s.set_value(clamped, window, cx));
+            }
+            return entity.clone();
+        }
+        let entity = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(0.35)
+                .step(0.02)
+                .default_value(clamped)
+        });
+        let sub = cx.subscribe(&entity, |this, _, event: &SliderEvent, cx| {
+            let SliderEvent::Change(sv) = event else {
+                return;
+            };
+            let v = sv.start().clamp(0.0, 0.35);
+            if (this.auto_frame.headroom - v).abs() > 0.001 {
+                this.auto_frame.headroom = v;
+                this.engine.send(Command::SetAutoFrame(this.auto_frame));
+                cx.notify();
+            }
+        });
+        self.auto_frame_headroom_slider = Some((entity.clone(), sub));
+        entity
+    }
+
+    pub(crate) fn request_enable_auto_frame(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if !enable {
+            self.pending_enable_auto_frame = false;
+            self.auto_frame.enabled = false;
+            self.engine.send(Command::SetAutoFrame(self.auto_frame));
+            cx.notify();
+            return;
+        }
+        if self.ai_models_status.ultraface == ModelDownloadState::Ready {
+            self.auto_frame.enabled = true;
+            self.engine.send(Command::SetAutoFrame(self.auto_frame));
+        } else {
+            self.pending_enable_auto_frame = true;
+            self.engine
+                .send(Command::DownloadAiModel(AiModelKind::UltraFace320));
+            self.show_toast(
+                "Downloading UltraFace Face Tracker (1.3 MB, SHA-256 verified)…".to_owned(),
+                false,
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     pub(crate) fn ensure_effect_path_input(
@@ -1064,6 +1153,15 @@ impl LeCamApp {
                         self.record_spec.noise_threshold_db = db;
                         self.push_record_spec(cx);
                     }
+                }
+            }
+            NumericEditTarget::AutoFrameHeadroom => {
+                if let Ok(parsed) = cleaned.parse::<f32>()
+                    && parsed.is_finite()
+                {
+                    let v = parsed.clamp(0.0, 0.35);
+                    self.auto_frame.headroom = v;
+                    self.engine.send(Command::SetAutoFrame(self.auto_frame));
                 }
             }
         }

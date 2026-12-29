@@ -54,6 +54,7 @@ enum SearchTarget {
     ActionToggleSplit,
     ActionToggleZebras,
     ActionToggleHistogram,
+    ActionToggleAutoFrame,
     ActionAutoWb,
     ActionToggleHud,
     ActionToggleCompact,
@@ -173,6 +174,17 @@ impl LeCamApp {
             shortcut_action: None,
             active_badge: self.show_zebras.then_some("On"),
             target: SearchTarget::ActionToggleZebras,
+        });
+        items.push(SearchItem {
+            title: "Smart Auto-Framing (Center Stage)".to_owned(),
+            subtitle: "Face-tracking digital PTZ with critically-damped smooth zoom & pan"
+                .to_owned(),
+            category: "AI",
+            keywords: "ai face tracking center stage auto framing zoom ptz follow".to_owned(),
+            icon: IconName::Sparkles,
+            shortcut_action: None,
+            active_badge: self.auto_frame.enabled.then_some("On"),
+            target: SearchTarget::ActionToggleAutoFrame,
         });
         items.push(SearchItem {
             title: "Luminance Histogram".to_owned(),
@@ -772,6 +784,13 @@ impl LeCamApp {
                 self.engine
                     .send(Command::SetHistogramEnabled(self.show_histogram));
                 self.persist_ui_prefs();
+            }
+            SearchTarget::ActionToggleAutoFrame => {
+                let next = !self.auto_frame.enabled;
+                self.panel_open = true;
+                self.compact_mode = false;
+                self.active_tab = InspectorTab::Camera;
+                self.request_enable_auto_frame(next, cx);
             }
             SearchTarget::ActionAutoWb => {
                 self.engine.send(Command::AutoWhiteBalance);
