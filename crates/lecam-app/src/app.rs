@@ -19,13 +19,14 @@ use gpui_kit::{
     *,
 };
 use lecam_config::{
-    CompositionGuide, ConfigStore, DevicePreset, PanelSide, Profile, ThemePreference,
+    CompositionGuide, ConfigStore, CustomShortcut, CustomShortcutTarget, DevicePreset, PanelSide,
+    Profile, ThemePreference,
 };
 use lecam_core::{
     AiModelKind, AiModelsStatus, AudioSourceInfo, AutoFrameConfig, BackendKind, ControlDesc,
-    ControlKind, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta, FormatCaps, FrameFormat,
-    ModelDownloadState, NetworkCameraSpec, ParamKind, ParamValue, PhoneLinkState, PipelineStats,
-    RecordSpec, RecordingState, RtmpIngestState, SnapshotSpec, VcamSpec, VcamState,
+    ControlKind, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta, EffectNodeSpec, FormatCaps,
+    FrameFormat, ModelDownloadState, NetworkCameraSpec, ParamKind, ParamValue, PhoneLinkState,
+    PipelineStats, RecordSpec, RecordingState, RtmpIngestState, SnapshotSpec, VcamSpec, VcamState,
     VirtualSourceKind, VirtualSourceSpec,
 };
 use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
@@ -35,10 +36,10 @@ use crate::{
         CapturedMedia, MediaKind, ThumbnailCache, open_path_externally, reveal_in_file_manager,
         scan_recent_captures,
     },
-    keybinds::format_keycap_display,
+    keybinds::{format_keycap_display, keystroke_to_binding_string},
     phone_modal::PhoneModalTab,
     preview_sink::{AdaptivePreviewSink, aspect_fit_bounds},
-    settings_modal::SettingsTab,
+    settings_modal::{CustomShortcutPickerTab, SettingsSection, SettingsTab},
     theme::{apply_studio_theme, apply_ui_font_scale},
 };
 
@@ -130,6 +131,8 @@ pub struct LeCamApp {
     pub(crate) panel_side: PanelSide,
     pub(crate) panel_width: f32,
     pub(crate) resizing_panel: bool,
+    pub(crate) dragging_panel_dock: bool,
+    pub(crate) panel_dock_target: Option<PanelSide>,
     pub(crate) ui_font_scale: f32,
     pub(crate) compact_mode: bool,
     pub(crate) show_hud: bool,
@@ -151,8 +154,11 @@ pub struct LeCamApp {
     pub(crate) show_effect_library: bool,
     pub(crate) expanded_effects: HashSet<u64>,
     pub(crate) keybindings: BTreeMap<String, String>,
+    pub(crate) custom_shortcuts: Vec<CustomShortcut>,
+    pub(crate) custom_shortcut_picker_tab: CustomShortcutPickerTab,
     pub(crate) settings_modal_open: bool,
     pub(crate) settings_modal_tab: SettingsTab,
+    pub(crate) highlighted_setting: Option<SettingsSection>,
     pub(crate) capturing_shortcut: Option<String>,
     pub(crate) search_modal_open: bool,
     pub(crate) search_selected_index: usize,
@@ -252,8 +258,8 @@ impl LeCamApp {
         let settings = store.load_settings().unwrap_or_default();
 
         let dark_mode = settings.theme != ThemePreference::Light;
-        let ui_font_scale = settings.ui_font_scale.clamp(0.85, 1.35);
-        let panel_width = settings.panel_width.clamp(300.0, 560.0);
+        let ui_font_scale = settings.ui_font_scale.clamp(0.85, 1.45);
+        let panel_width = settings.panel_width.clamp(320.0, 640.0);
         let panel_side = settings.panel_side;
         apply_studio_theme(dark_mode, Some(window), cx);
         apply_ui_font_scale(ui_font_scale, window, cx);
@@ -443,6 +449,8 @@ impl LeCamApp {
             panel_side,
             panel_width,
             resizing_panel: false,
+            dragging_panel_dock: false,
+            panel_dock_target: None,
             ui_font_scale,
             compact_mode: settings.compact_mode,
             show_hud: settings.show_hud,
@@ -467,8 +475,11 @@ impl LeCamApp {
             show_effect_library: true,
             expanded_effects: HashSet::new(),
             keybindings: settings.keybindings,
+            custom_shortcuts: settings.custom_shortcuts,
+            custom_shortcut_picker_tab: CustomShortcutPickerTab::Effects,
             settings_modal_open: false,
             settings_modal_tab: SettingsTab::General,
+            highlighted_setting: None,
             capturing_shortcut: None,
             search_modal_open: false,
             search_selected_index: 0,
@@ -1448,15 +1459,178 @@ impl LeCamApp {
             s.composition_guide = self.composition_guide;
             s.panel_open = self.panel_open;
             s.panel_side = self.panel_side;
-            s.panel_width = self.panel_width.clamp(300.0, 560.0);
-            s.ui_font_scale = self.ui_font_scale.clamp(0.85, 1.35);
+            s.panel_width = self.panel_width.clamp(320.0, 640.0);
+            s.ui_font_scale = self.ui_font_scale.clamp(0.85, 1.45);
             s.keep_running_when_vcam_active = self.keep_running_when_vcam_active;
             s.snapshot = self.snapshot_spec.clone();
             s.keybindings = self.keybindings.clone();
+            s.custom_shortcuts = self.custom_shortcuts.clone();
             s.window_width = Some(self.window_size.0.clamp(760.0, 3840.0));
             s.window_height = Some(self.window_size.1.clamp(480.0, 2160.0));
             let _ = self.store.save_settings(&s);
         }
+    }
+
+    /// Returns true whenever a modal overlay, gallery lightbox, or shortcut recorder is open
+    /// so live camera shortcuts (`space`, `r`, `v`, `m`, custom shortcuts, etc.) never fire
+    /// when the user isn't looking at the live camera screen.
+    pub(crate) fn is_overlay_or_gallery_open(&self) -> bool {
+        self.settings_modal_open
+            || self.phone_modal_open
+            || self.search_modal_open
+            || self.close_prompt_open
+            || self.gallery_open
+            || self.capturing_shortcut.is_some()
+    }
+
+    /// Toggles an effect by ID: flips `enabled` if already in the chain, or appends & enables it.
+    pub(crate) fn toggle_effect_by_id(&mut self, effect_id: &str, cx: &mut Context<Self>) {
+        if let Some(existing) = self
+            .effects_chain
+            .nodes
+            .iter_mut()
+            .find(|n| n.effect_id == effect_id)
+        {
+            existing.enabled = !existing.enabled;
+            let now_on = existing.enabled;
+            let name = self
+                .effects_catalog
+                .iter()
+                .find(|m| m.id == effect_id)
+                .map_or_else(|| effect_id.to_owned(), |m| m.name.clone());
+            self.push_effects_chain(cx);
+            self.show_toast(
+                format!("{name} {}", if now_on { "enabled" } else { "disabled" }),
+                false,
+                cx,
+            );
+            return;
+        }
+        if let Some(meta) = self
+            .effects_catalog
+            .iter()
+            .find(|m| m.id == effect_id)
+            .cloned()
+        {
+            let id = self.next_effect_instance_id;
+            self.next_effect_instance_id += 1;
+            let name = meta.name.clone();
+            self.effects_chain
+                .nodes
+                .push(EffectNodeSpec::new(id, &meta));
+            self.expanded_effects.insert(id);
+            self.show_effect_library = false;
+            self.push_effects_chain(cx);
+            self.show_toast(format!("{name} enabled"), false, cx);
+        }
+    }
+
+    /// Executes a user-defined custom shortcut if one matches the keystroke on the live camera view.
+    fn handle_custom_shortcut_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_overlay_or_gallery_open() || self.is_text_input_focused(window, cx) {
+            return false;
+        }
+        let Some(binding) = keystroke_to_binding_string(&ev.keystroke) else {
+            return false;
+        };
+        let Some(target) = self
+            .custom_shortcuts
+            .iter()
+            .find(|cs| !cs.key.trim().is_empty() && cs.key.eq_ignore_ascii_case(&binding))
+            .map(|cs| cs.target.clone())
+        else {
+            return false;
+        };
+
+        match target {
+            CustomShortcutTarget::ToggleEffect { effect_id } => {
+                self.toggle_effect_by_id(&effect_id, cx);
+            }
+            CustomShortcutTarget::ApplyPreset { preset_id } => {
+                let name = self
+                    .presets
+                    .iter()
+                    .find(|p| p.id == preset_id)
+                    .map_or_else(|| preset_id.clone(), |p| p.name.clone());
+                self.engine.send(Command::ApplyPreset { preset_id });
+                self.show_toast(format!("Applied preset: {name}"), false, cx);
+            }
+            CustomShortcutTarget::ToggleAutoFrame => {
+                let next = !self.auto_frame.enabled;
+                self.request_enable_auto_frame(next, cx);
+            }
+            CustomShortcutTarget::ToggleVcamPause => {
+                let any_vcam = self.vcam_spec.enable_pipewire || self.vcam_spec.enable_v4l2loopback;
+                if !any_vcam {
+                    self.show_toast(
+                        "Start Virtual Camera first to pause feed".to_owned(),
+                        true,
+                        cx,
+                    );
+                } else {
+                    self.vcam_spec.paused = !self.vcam_spec.paused;
+                    let paused = self.vcam_spec.paused;
+                    self.engine
+                        .send(Command::SetVirtualCam(self.vcam_spec.clone()));
+                    self.show_toast(
+                        if paused {
+                            "Virtual Camera paused (privacy slate)".to_owned()
+                        } else {
+                            "Virtual Camera resumed".to_owned()
+                        },
+                        false,
+                        cx,
+                    );
+                }
+            }
+            CustomShortcutTarget::AutoWhiteBalance => {
+                self.engine.send(Command::AutoWhiteBalance);
+            }
+            CustomShortcutTarget::ToggleMicDenoise => {
+                self.record_spec.noise_filter_enabled = !self.record_spec.noise_filter_enabled;
+                let on = self.record_spec.noise_filter_enabled;
+                self.push_record_spec(cx);
+                self.show_toast(
+                    format!("Mic noise filter {}", if on { "on" } else { "off" }),
+                    false,
+                    cx,
+                );
+            }
+            CustomShortcutTarget::ToggleZebras => {
+                self.show_zebras = !self.show_zebras;
+                self.engine.send(Command::SetZebraEnabled(self.show_zebras));
+                self.persist_ui_prefs();
+                self.show_toast(
+                    format!(
+                        "Overexposure zebras {}",
+                        if self.show_zebras { "on" } else { "off" }
+                    ),
+                    false,
+                    cx,
+                );
+            }
+            CustomShortcutTarget::ToggleHistogram => {
+                self.show_histogram = !self.show_histogram;
+                self.engine
+                    .send(Command::SetHistogramEnabled(self.show_histogram));
+                self.persist_ui_prefs();
+                self.show_toast(
+                    format!(
+                        "Luminance histogram {}",
+                        if self.show_histogram { "on" } else { "off" }
+                    ),
+                    false,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+        true
     }
 
     pub(crate) fn handle_window_close_request(
@@ -2897,9 +3071,24 @@ impl Render for LeCamApp {
 
         let compact = self.compact_mode;
         let show_panel = !compact && self.panel_open;
+        let mut root_key_ctx = KeyContext::default();
+        root_key_ctx.add("LeCamRoot");
+        if self.capturing_shortcut.is_some() {
+            root_key_ctx.add("LeCamShortcutCapture");
+        } else if self.settings_modal_open
+            || self.phone_modal_open
+            || self.search_modal_open
+            || self.close_prompt_open
+        {
+            root_key_ctx.add("LeCamModal");
+        } else if self.gallery_open {
+            root_key_ctx.add("LeCamGallery");
+        } else {
+            root_key_ctx.add("LeCamCameraView");
+        }
 
         div()
-            .key_context("LeCamRoot")
+            .key_context(root_key_ctx)
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.capturing_shortcut.is_some() && this.handle_shortcut_capture_key(ev, cx) {
@@ -2914,6 +3103,10 @@ impl Render for LeCamApp {
                     && ev.keystroke.key.eq_ignore_ascii_case("escape")
                 {
                     this.cancel_numeric_edit(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.handle_custom_shortcut_key(ev, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -2938,25 +3131,25 @@ impl Render for LeCamApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &TakeSnapshotAction, window, cx| {
-                if this.is_text_input_focused(window, cx) {
+                if this.is_overlay_or_gallery_open() || this.is_text_input_focused(window, cx) {
                     return;
                 }
                 this.trigger_snapshot();
             }))
             .on_action(cx.listener(|this, _: &ToggleRecordAction, window, cx| {
-                if this.is_text_input_focused(window, cx) {
+                if this.is_overlay_or_gallery_open() || this.is_text_input_focused(window, cx) {
                     return;
                 }
                 this.toggle_recording();
             }))
             .on_action(cx.listener(|this, _: &ToggleVcamAction, window, cx| {
-                if this.is_text_input_focused(window, cx) {
+                if this.is_overlay_or_gallery_open() || this.is_text_input_focused(window, cx) {
                     return;
                 }
                 this.toggle_quick_vcam(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleMirrorAction, window, cx| {
-                if this.is_text_input_focused(window, cx) {
+                if this.is_overlay_or_gallery_open() || this.is_text_input_focused(window, cx) {
                     return;
                 }
                 this.effects_chain.mirror_horizontal = !this.effects_chain.mirror_horizontal;
@@ -2964,7 +3157,7 @@ impl Render for LeCamApp {
             }))
             .on_action(
                 cx.listener(|this, _: &ToggleSplitCompareAction, window, cx| {
-                    if this.is_text_input_focused(window, cx) {
+                    if this.is_overlay_or_gallery_open() || this.is_text_input_focused(window, cx) {
                         return;
                     }
                     this.effects_chain.split_compare = !this.effects_chain.split_compare;
@@ -2972,7 +3165,7 @@ impl Render for LeCamApp {
                 }),
             )
             .on_action(cx.listener(|this, _: &ToggleCompactAction, window, cx| {
-                if this.is_text_input_focused(window, cx) {
+                if this.is_overlay_or_gallery_open() || this.is_text_input_focused(window, cx) {
                     return;
                 }
                 this.compact_mode = !this.compact_mode;
@@ -2981,7 +3174,7 @@ impl Render for LeCamApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleHudAction, window, cx| {
-                if this.is_text_input_focused(window, cx) {
+                if this.is_overlay_or_gallery_open() || this.is_text_input_focused(window, cx) {
                     return;
                 }
                 this.show_hud = !this.show_hud;
@@ -2989,7 +3182,13 @@ impl Render for LeCamApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleGalleryAction, window, cx| {
-                if this.is_text_input_focused(window, cx) {
+                if this.settings_modal_open
+                    || this.phone_modal_open
+                    || this.search_modal_open
+                    || this.close_prompt_open
+                    || this.capturing_shortcut.is_some()
+                    || this.is_text_input_focused(window, cx)
+                {
                     return;
                 }
                 this.gallery_open = !this.gallery_open;
@@ -3030,13 +3229,25 @@ impl Render for LeCamApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &GalleryPrevAction, window, cx| {
-                if this.is_text_input_focused(window, cx) {
+                if !this.gallery_open
+                    || this.settings_modal_open
+                    || this.phone_modal_open
+                    || this.search_modal_open
+                    || this.close_prompt_open
+                    || this.is_text_input_focused(window, cx)
+                {
                     return;
                 }
                 this.gallery_step(-1, cx);
             }))
             .on_action(cx.listener(|this, _: &GalleryNextAction, window, cx| {
-                if this.is_text_input_focused(window, cx) {
+                if !this.gallery_open
+                    || this.settings_modal_open
+                    || this.phone_modal_open
+                    || this.search_modal_open
+                    || this.close_prompt_open
+                    || this.is_text_input_focused(window, cx)
+                {
                     return;
                 }
                 this.gallery_step(1, cx);
@@ -3052,17 +3263,27 @@ impl Render for LeCamApp {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                let vp_w = f32::from(window.viewport_size().width).max(760.0);
+                let mx = f32::from(ev.position.x);
                 if this.resizing_panel {
-                    let vp_w = f32::from(window.viewport_size().width).max(760.0);
-                    let mx = f32::from(ev.position.x);
-                    let max_w = (vp_w * 0.52).clamp(320.0, 580.0);
+                    let max_w = (vp_w * 0.55).clamp(320.0, 640.0);
                     let desired = match this.panel_side {
                         PanelSide::Right => vp_w - mx,
                         PanelSide::Left => mx,
                     };
-                    let clamped = desired.clamp(300.0, max_w);
+                    let clamped = desired.clamp(320.0, max_w);
                     if (this.panel_width - clamped).abs() >= 1.0 {
                         this.panel_width = clamped;
+                        cx.notify();
+                    }
+                } else if this.dragging_panel_dock {
+                    let target = if mx < vp_w * 0.5 {
+                        PanelSide::Left
+                    } else {
+                        PanelSide::Right
+                    };
+                    if this.panel_dock_target != Some(target) {
+                        this.panel_dock_target = Some(target);
                         cx.notify();
                     }
                 }
@@ -3075,6 +3296,25 @@ impl Render for LeCamApp {
                         this.persist_ui_prefs();
                         cx.notify();
                     }
+                    if this.dragging_panel_dock {
+                        this.dragging_panel_dock = false;
+                        if let Some(target) = this.panel_dock_target.take()
+                            && target != this.panel_side
+                        {
+                            this.panel_side = target;
+                            this.persist_ui_prefs();
+                            let side_lbl = match target {
+                                PanelSide::Left => "Left",
+                                PanelSide::Right => "Right",
+                            };
+                            this.show_toast(
+                                format!("Docked controls sidebar on {side_lbl}"),
+                                false,
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up_out(
@@ -3083,6 +3323,11 @@ impl Render for LeCamApp {
                     if this.resizing_panel {
                         this.resizing_panel = false;
                         this.persist_ui_prefs();
+                        cx.notify();
+                    }
+                    if this.dragging_panel_dock {
+                        this.dragging_panel_dock = false;
+                        this.panel_dock_target = None;
                         cx.notify();
                     }
                 }),
@@ -3141,6 +3386,57 @@ impl Render for LeCamApp {
                 }
             })
             .when(!compact, |el| el.child(self.render_status_bar(cx)))
+            .when(self.dragging_panel_dock, |el| {
+                let target = self.panel_dock_target.unwrap_or(self.panel_side);
+                let is_left = target == PanelSide::Left;
+                let zone_w = self.panel_width.clamp(280.0, 380.0);
+                let label = if is_left {
+                    "Drop to dock controls on Left"
+                } else {
+                    "Drop to dock controls on Right"
+                };
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(54.0))
+                        .bottom(px(34.0))
+                        .when(is_left, |d| d.left_2())
+                        .when(!is_left, |d| d.right_2())
+                        .w(px(zone_w))
+                        .rounded_xl()
+                        .bg(Hsla::from(rgb(0xe9c16c)).opacity(0.14))
+                        .border_2()
+                        .border_color(Hsla::from(rgb(0xe9c16c)).opacity(0.85))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_3p5()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(cx.theme().popover)
+                                .border_1()
+                                .border_color(Hsla::from(rgb(0xe9c16c)))
+                                .shadow_md()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(
+                                    Icon::new(if is_left {
+                                        IconName::PanelLeft
+                                    } else {
+                                        IconName::PanelRight
+                                    })
+                                    .small(),
+                                )
+                                .child(label),
+                        ),
+                )
+            })
             .when(self.phone_modal_open, |el| {
                 el.child(self.render_phone_modal(cx))
             })

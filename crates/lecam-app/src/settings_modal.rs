@@ -15,7 +15,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lecam_config::{ConfigStore, PanelSide, default_keybindings};
+use lecam_config::{
+    ConfigStore, CustomShortcut, CustomShortcutTarget, PanelSide, default_keybindings,
+};
 use lecam_core::{AiModelKind, ModelDownloadState};
 use lecam_engine::{Command, SELFIE_SEG_SPEC, ULTRAFACE_SPEC, default_ipc_socket_path};
 
@@ -39,18 +41,55 @@ pub(crate) enum SettingsTab {
     Diagnostics,
 }
 
+/// Specific section inside Studio Settings so `Ctrl+K` Quick Search can jump directly to and
+/// visually highlight the exact setting the user searched for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsSection {
+    Theme,
+    FontSize,
+    SidebarLayout,
+    WindowBehavior,
+    CaptureFolders,
+    ShortcutsCustom,
+    AiModels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CustomShortcutPickerTab {
+    Effects,
+    Presets,
+    Features,
+}
+
 impl LeCamApp {
     pub(crate) fn open_settings_modal(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.search_modal_open = false;
         self.phone_modal_open = false;
         self.settings_modal_open = true;
         self.settings_modal_tab = tab;
+        self.highlighted_setting = None;
+        self.capturing_shortcut = None;
+        cx.notify();
+    }
+
+    pub(crate) fn open_settings_section(
+        &mut self,
+        tab: SettingsTab,
+        section: SettingsSection,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_modal_open = false;
+        self.phone_modal_open = false;
+        self.settings_modal_open = true;
+        self.settings_modal_tab = tab;
+        self.highlighted_setting = Some(section);
         self.capturing_shortcut = None;
         cx.notify();
     }
 
     pub(crate) fn close_settings_modal(&mut self, cx: &mut Context<Self>) {
         self.settings_modal_open = false;
+        self.highlighted_setting = None;
         self.capturing_shortcut = None;
         cx.notify();
     }
@@ -60,6 +99,7 @@ impl LeCamApp {
         apply_lecam_keybindings(&resolved, cx);
         if let Ok(mut s) = self.store.load_settings() {
             s.keybindings = self.keybindings.clone();
+            s.custom_shortcuts = self.custom_shortcuts.clone();
             let _ = self.store.save_settings(&s);
         }
     }
@@ -70,6 +110,45 @@ impl LeCamApp {
             map.insert(k.clone(), v.clone());
         }
         map
+    }
+
+    fn custom_shortcut_label(&self, target: &CustomShortcutTarget) -> (&'static str, String) {
+        match target {
+            CustomShortcutTarget::ToggleEffect { effect_id } => {
+                let name = self
+                    .effects_catalog
+                    .iter()
+                    .find(|m| m.id == *effect_id)
+                    .map_or_else(|| effect_id.clone(), |m| m.name.clone());
+                ("Effect", format!("Toggle {name}"))
+            }
+            CustomShortcutTarget::ApplyPreset { preset_id } => {
+                let name = self
+                    .presets
+                    .iter()
+                    .find(|p| p.id == *preset_id)
+                    .map_or_else(|| preset_id.clone(), |p| p.name.clone());
+                ("Preset", format!("Apply {name}"))
+            }
+            CustomShortcutTarget::ToggleAutoFrame => {
+                ("Feature", "Toggle Smart Auto-Framing".to_owned())
+            }
+            CustomShortcutTarget::ToggleVcamPause => {
+                ("Feature", "Toggle Privacy Slate (Pause VCam)".to_owned())
+            }
+            CustomShortcutTarget::AutoWhiteBalance => {
+                ("Feature", "Auto White Balance (1-Click)".to_owned())
+            }
+            CustomShortcutTarget::ToggleMicDenoise => {
+                ("Feature", "Toggle Mic Noise Filter (RNNoise)".to_owned())
+            }
+            CustomShortcutTarget::ToggleZebras => {
+                ("Feature", "Toggle Overexposure Zebras".to_owned())
+            }
+            CustomShortcutTarget::ToggleHistogram => {
+                ("Feature", "Toggle Luminance Histogram".to_owned())
+            }
+        }
     }
 
     pub(crate) fn handle_shortcut_capture_key(
@@ -87,16 +166,50 @@ impl LeCamApp {
             return true;
         }
         if key_lower == "backspace" || key_lower == "delete" {
-            self.keybindings.insert(action_id.clone(), String::new());
+            if let Some(custom_id) = action_id.strip_prefix("custom:") {
+                if let Some(cs) = self.custom_shortcuts.iter_mut().find(|c| c.id == custom_id) {
+                    cs.key.clear();
+                }
+            } else {
+                self.keybindings.insert(action_id, String::new());
+            }
             self.capturing_shortcut = None;
             self.apply_and_save_keybindings(cx);
             self.show_toast("Shortcut cleared (unbound)".to_owned(), false, cx);
+            return true;
+        }
+        // Disallow bare Tab / Enter so modal navigation keys aren't accidentally bound alone
+        let no_mods = !ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.alt
+            && !ev.keystroke.modifiers.shift
+            && !ev.keystroke.modifiers.platform;
+        if no_mods && matches!(key_lower.as_str(), "tab" | "enter" | "return") {
             return true;
         }
         let Some(binding_str) = keystroke_to_binding_string(&ev.keystroke) else {
             // Bare modifier press (e.g. holding Ctrl) — wait for the actual key
             return true;
         };
+
+        let pretty = format_keycap_display(&binding_str);
+        if let Some(custom_id) = action_id.strip_prefix("custom:") {
+            let mut label = "Custom shortcut".to_owned();
+            if let Some(target) = self
+                .custom_shortcuts
+                .iter()
+                .find(|c| c.id == custom_id)
+                .map(|c| c.target.clone())
+            {
+                label = self.custom_shortcut_label(&target).1;
+            }
+            if let Some(cs) = self.custom_shortcuts.iter_mut().find(|c| c.id == custom_id) {
+                cs.key = binding_str;
+            }
+            self.capturing_shortcut = None;
+            self.apply_and_save_keybindings(cx);
+            self.show_toast(format!("{label} bound to {pretty}"), false, cx);
+            return true;
+        }
 
         let label = SHORTCUT_ACTIONS
             .iter()
@@ -110,11 +223,10 @@ impl LeCamApp {
         if binding_str == default_key {
             self.keybindings.remove(&action_id);
         } else {
-            self.keybindings.insert(action_id, binding_str.clone());
+            self.keybindings.insert(action_id, binding_str);
         }
         self.capturing_shortcut = None;
         self.apply_and_save_keybindings(cx);
-        let pretty = format_keycap_display(&binding_str);
         self.show_toast(format!("{label} bound to {pretty}"), false, cx);
         true
     }
@@ -200,6 +312,7 @@ impl LeCamApp {
                         let b = if sel { b.primary() } else { b.ghost() };
                         b.on_click(cx.listener(move |this, _, _, cx| {
                             this.settings_modal_tab = tab;
+                            this.highlighted_setting = None;
                             this.capturing_shortcut = None;
                             cx.notify();
                         }))
@@ -232,6 +345,12 @@ impl LeCamApp {
                     (1.30, "XL"),
                 ];
                 let panel_side = self.panel_side;
+                let hl = self.highlighted_setting;
+                let hl_theme = hl == Some(SettingsSection::Theme);
+                let hl_font = hl == Some(SettingsSection::FontSize);
+                let hl_sidebar = hl == Some(SettingsSection::SidebarLayout);
+                let hl_window = hl == Some(SettingsSection::WindowBehavior);
+                let hl_folders = hl == Some(SettingsSection::CaptureFolders);
 
                 div()
                     .v_flex()
@@ -240,12 +359,21 @@ impl LeCamApp {
                         settings_group(cx, "Appearance & Layout")
                             .child(
                                 div()
+                                    .p_2()
+                                    .rounded_lg()
+                                    .when(hl_theme, |d| {
+                                        d.bg(primary.opacity(0.10))
+                                            .border_1()
+                                            .border_color(primary.opacity(0.65))
+                                    })
                                     .h_flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_3()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .v_flex()
                                             .gap_0p5()
                                             .child(
@@ -270,6 +398,7 @@ impl LeCamApp {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .h_flex()
                                             .gap_1()
                                             .child({
@@ -312,15 +441,27 @@ impl LeCamApp {
                             )
                             .child(
                                 div()
-                                    .pt_2()
+                                    .p_2()
+                                    .rounded_lg()
                                     .border_t_1()
-                                    .border_color(border.opacity(0.5))
+                                    .border_color(if hl_font {
+                                        primary.opacity(0.65)
+                                    } else {
+                                        border.opacity(0.5)
+                                    })
+                                    .when(hl_font, |d| {
+                                        d.bg(primary.opacity(0.10))
+                                            .border_1()
+                                            .border_color(primary.opacity(0.65))
+                                    })
                                     .h_flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_3()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .v_flex()
                                             .gap_0p5()
                                             .child(
@@ -336,7 +477,7 @@ impl LeCamApp {
                                                     .child("Interface text size")
                                                     .child(info_tip(
                                                         "info-set-font-scale",
-                                                        "Scales all labels, controls, and menus proportionally (85%–135%) for comfortable readability.",
+                                                        "Scales all labels, controls, and menus proportionally (85%–145%) for comfortable readability.",
                                                     )),
                                             )
                                             .child(
@@ -348,6 +489,7 @@ impl LeCamApp {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .h_flex()
                                             .items_center()
                                             .gap_1()
@@ -361,7 +503,7 @@ impl LeCamApp {
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.ui_font_scale =
                                                             (this.ui_font_scale - 0.05)
-                                                                .clamp(0.85, 1.35);
+                                                                .clamp(0.85, 1.45);
                                                         apply_ui_font_scale(
                                                             this.ui_font_scale,
                                                             window,
@@ -397,13 +539,13 @@ impl LeCamApp {
                                                 Button::new("set-font-inc")
                                                     .xsmall()
                                                     .ghost()
-                                                    .disabled(font_scale >= 1.34)
+                                                    .disabled(font_scale >= 1.44)
                                                     .icon(IconName::Plus)
                                                     .tooltip("Increase text size (+5%)")
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.ui_font_scale =
                                                             (this.ui_font_scale + 0.05)
-                                                                .clamp(0.85, 1.35);
+                                                                .clamp(0.85, 1.45);
                                                         apply_ui_font_scale(
                                                             this.ui_font_scale,
                                                             window,
@@ -417,15 +559,27 @@ impl LeCamApp {
                             )
                             .child(
                                 div()
-                                    .pt_2()
+                                    .p_2()
+                                    .rounded_lg()
                                     .border_t_1()
-                                    .border_color(border.opacity(0.5))
+                                    .border_color(if hl_sidebar {
+                                        primary.opacity(0.65)
+                                    } else {
+                                        border.opacity(0.5)
+                                    })
+                                    .when(hl_sidebar, |d| {
+                                        d.bg(primary.opacity(0.10))
+                                            .border_1()
+                                            .border_color(primary.opacity(0.65))
+                                    })
                                     .h_flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_3()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .v_flex()
                                             .gap_0p5()
                                             .child(
@@ -441,7 +595,7 @@ impl LeCamApp {
                                                     .child("Controls sidebar position")
                                                     .child(info_tip(
                                                         "info-set-panel-side",
-                                                        "Dock the Camera/Effects/Output/Presets panel on the Left or Right. Drag its inner edge with your mouse anytime to resize its width.",
+                                                        "Dock the controls panel Left or Right here, or grab the grip handle in its header and drag it across the window. Drag its inner border anytime to resize width.",
                                                     )),
                                             )
                                             .child(
@@ -449,13 +603,14 @@ impl LeCamApp {
                                                     .text_xs()
                                                     .text_color(muted)
                                                     .child(format!(
-                                                        "Width: {} px (drag edge to resize)",
+                                                        "Width: {} px · drag header grip to dock Left/Right",
                                                         self.panel_width.round() as i32
                                                     )),
                                             ),
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .h_flex()
                                             .items_center()
                                             .gap_1()
@@ -487,15 +642,15 @@ impl LeCamApp {
                                                     cx.notify();
                                                 }))
                                             })
-                                            .when((self.panel_width - 364.0).abs() > 4.0, |d| {
+                                            .when((self.panel_width - 396.0).abs() > 4.0, |d| {
                                                 d.child(
                                                     Button::new("set-panel-reset-w")
                                                         .xsmall()
                                                         .ghost()
                                                         .icon(IconName::RotateCcw)
-                                                        .tooltip("Reset sidebar width to 364 px")
+                                                        .tooltip("Reset sidebar width to 396 px")
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.panel_width = 364.0;
+                                                            this.panel_width = 396.0;
                                                             this.persist_ui_prefs();
                                                             cx.notify();
                                                         })),
@@ -506,6 +661,7 @@ impl LeCamApp {
                     )
                     .child(
                         settings_group(cx, "Window & Background Behavior")
+                            .when(hl_window, |d| d.border_color(primary.opacity(0.75)))
                             .child(
                                 div()
                                     .h_flex()
@@ -594,6 +750,7 @@ impl LeCamApp {
                     )
                     .child(
                         settings_group(cx, "Capture Folders")
+                            .when(hl_folders, |d| d.border_color(primary.opacity(0.75)))
                             .child(
                                 div()
                                     .v_flex()
@@ -800,8 +957,9 @@ impl LeCamApp {
 
             SettingsTab::Shortcuts => {
                 let resolved = self.resolved_keybindings();
-                let conflicts = find_shortcut_conflicts(&resolved);
+                let conflicts = find_shortcut_conflicts(&resolved, &self.custom_shortcuts);
                 let any_custom = !self.keybindings.is_empty();
+                let hl_custom = self.highlighted_setting == Some(SettingsSection::ShortcutsCustom);
                 let categories = [
                     ShortcutCategory::Capture,
                     ShortcutCategory::View,
@@ -888,9 +1046,9 @@ impl LeCamApp {
                                                 .xsmall()
                                                 .label(keycap_label)
                                                 .tooltip(if is_recording {
-                                                    "Press a key combination, Backspace to unbind, or Esc to cancel"
+                                                    "Press any single key or key combination, Backspace to unbind, or Esc to cancel"
                                                 } else {
-                                                    "Click and press a new key combination to rebind"
+                                                    "Click and press any single key or combination to rebind"
                                                 })
                                                 .selected(is_recording);
                                             let b = if is_recording {
@@ -941,6 +1099,299 @@ impl LeCamApp {
                     );
                 }
 
+                // Custom shortcuts section: bind any single key or combo to toggle an effect,
+                // apply a preset, or run a studio feature on the live camera screen.
+                let custom_rows: Vec<AnyElement> = self
+                    .custom_shortcuts
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, cs)| {
+                        let cid = cs.id.clone();
+                        let cap_key = format!("custom:{cid}");
+                        let is_recording = self.capturing_shortcut.as_deref() == Some(&cap_key);
+                        let is_conflict = conflicts.contains(&cap_key);
+                        let (kind_badge, label) = self.custom_shortcut_label(&cs.target);
+                        let keycap_label = if is_recording {
+                            "Press any key…".to_owned()
+                        } else {
+                            format_keycap_display(&cs.key)
+                        };
+                        let cid_del = cid.clone();
+                        let cap_key_click = cap_key.clone();
+
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(border.opacity(0.45))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(well_bg)
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(kind_badge),
+                                    )
+                                    .child(div().text_xs().font_medium().child(label))
+                                    .when(is_conflict, |d| {
+                                        d.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(warning.opacity(0.18))
+                                                .text_xs()
+                                                .text_color(warning)
+                                                .child("conflict"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child({
+                                        let b = Button::new(("kb-custom-edit", idx))
+                                            .xsmall()
+                                            .label(keycap_label)
+                                            .selected(is_recording);
+                                        let b = if is_recording {
+                                            b.primary()
+                                        } else {
+                                            b.outline()
+                                        };
+                                        b.on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.capturing_shortcut.as_deref()
+                                                == Some(cap_key_click.as_str())
+                                            {
+                                                this.capturing_shortcut = None;
+                                            } else {
+                                                this.capturing_shortcut =
+                                                    Some(cap_key_click.clone());
+                                                window.focus(&this.focus_handle, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child(
+                                        Button::new(("kb-custom-del", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Trash)
+                                            .tooltip("Remove custom shortcut")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.custom_shortcuts.retain(|c| c.id != cid_del);
+                                                if this.capturing_shortcut.as_deref()
+                                                    == Some(format!("custom:{cid_del}").as_str())
+                                                {
+                                                    this.capturing_shortcut = None;
+                                                }
+                                                this.apply_and_save_keybindings(cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let picker_tab = self.custom_shortcut_picker_tab;
+                let picker_pills: Vec<AnyElement> = match picker_tab {
+                    CustomShortcutPickerTab::Effects => self
+                        .effects_catalog
+                        .iter()
+                        .enumerate()
+                        .map(|(i, meta)| {
+                            let eff_id = meta.id.clone();
+                            let eff_name = meta.name.clone();
+                            let already = self.custom_shortcuts.iter().any(|c| {
+                                matches!(&c.target, CustomShortcutTarget::ToggleEffect { effect_id } if effect_id == &eff_id)
+                            });
+                            let b = Button::new(("add-cs-fx", i))
+                                .xsmall()
+                                .icon(if already { IconName::Check } else { IconName::Plus })
+                                .label(eff_name)
+                                .tooltip("Click to add shortcut and press a key to bind");
+                            let b = if already { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(move |this, _, window, cx| {
+                                let target = CustomShortcutTarget::ToggleEffect {
+                                    effect_id: eff_id.clone(),
+                                };
+                                let id = if let Some(ex) =
+                                    this.custom_shortcuts.iter().find(|c| c.target == target)
+                                {
+                                    ex.id.clone()
+                                } else {
+                                    let new_id = format!("fx_{eff_id}");
+                                    this.custom_shortcuts.push(CustomShortcut {
+                                        id: new_id.clone(),
+                                        key: String::new(),
+                                        target,
+                                    });
+                                    this.apply_and_save_keybindings(cx);
+                                    new_id
+                                };
+                                this.capturing_shortcut = Some(format!("custom:{id}"));
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    CustomShortcutPickerTab::Presets => self
+                        .presets
+                        .iter()
+                        .enumerate()
+                        .map(|(i, preset)| {
+                            let pid = preset.id.clone();
+                            let pname = preset.name.clone();
+                            let already = self.custom_shortcuts.iter().any(|c| {
+                                matches!(&c.target, CustomShortcutTarget::ApplyPreset { preset_id } if preset_id == &pid)
+                            });
+                            let b = Button::new(("add-cs-pre", i))
+                                .xsmall()
+                                .icon(if already { IconName::Check } else { IconName::Plus })
+                                .label(pname)
+                                .tooltip("Click to add shortcut and press a key to bind");
+                            let b = if already { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(move |this, _, window, cx| {
+                                let target = CustomShortcutTarget::ApplyPreset {
+                                    preset_id: pid.clone(),
+                                };
+                                let id = if let Some(ex) =
+                                    this.custom_shortcuts.iter().find(|c| c.target == target)
+                                {
+                                    ex.id.clone()
+                                } else {
+                                    let new_id = format!("pre_{pid}");
+                                    this.custom_shortcuts.push(CustomShortcut {
+                                        id: new_id.clone(),
+                                        key: String::new(),
+                                        target,
+                                    });
+                                    this.apply_and_save_keybindings(cx);
+                                    new_id
+                                };
+                                this.capturing_shortcut = Some(format!("custom:{id}"));
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    CustomShortcutPickerTab::Features => {
+                        let feats = [
+                            ("auto_frame", "Smart Auto-Framing", CustomShortcutTarget::ToggleAutoFrame),
+                            ("vcam_pause", "Privacy Slate Pause", CustomShortcutTarget::ToggleVcamPause),
+                            ("auto_wb", "Auto White Balance", CustomShortcutTarget::AutoWhiteBalance),
+                            ("mic_denoise", "Mic Noise Filter", CustomShortcutTarget::ToggleMicDenoise),
+                            ("zebras", "Zebra Stripes", CustomShortcutTarget::ToggleZebras),
+                            ("histogram", "Luminance Histogram", CustomShortcutTarget::ToggleHistogram),
+                        ];
+                        feats
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (slug, lbl, target))| {
+                                let already =
+                                    self.custom_shortcuts.iter().any(|c| c.target == target);
+                                let b = Button::new(("add-cs-feat", i))
+                                    .xsmall()
+                                    .icon(if already { IconName::Check } else { IconName::Plus })
+                                    .label(lbl)
+                                    .tooltip("Click to add shortcut and press a key to bind");
+                                let b = if already { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, window, cx| {
+                                    let id = if let Some(ex) =
+                                        this.custom_shortcuts.iter().find(|c| c.target == target)
+                                    {
+                                        ex.id.clone()
+                                    } else {
+                                        let new_id = format!("feat_{slug}");
+                                        this.custom_shortcuts.push(CustomShortcut {
+                                            id: new_id.clone(),
+                                            key: String::new(),
+                                            target: target.clone(),
+                                        });
+                                        this.apply_and_save_keybindings(cx);
+                                        new_id
+                                    };
+                                    this.capturing_shortcut = Some(format!("custom:{id}"));
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                            })
+                            .collect()
+                    }
+                };
+
+                let custom_section = settings_group(cx, "Custom Effect, Preset & Feature Shortcuts")
+                    .when(hl_custom, |d| d.border_color(primary.opacity(0.75)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Bind any single key (e.g. 1, E, F2) or combo (e.g. Alt+B) to toggle an effect, apply a preset, or switch studio features while on the live camera screen."),
+                    )
+                    .children(custom_rows)
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(border.opacity(0.5))
+                            .v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(muted)
+                                            .child("Add shortcut for:"),
+                                    )
+                                    .children(
+                                        [
+                                            (CustomShortcutPickerTab::Effects, "Toggle Effect"),
+                                            (CustomShortcutPickerTab::Presets, "Apply Preset"),
+                                            (CustomShortcutPickerTab::Features, "Studio Feature"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (tab, lbl))| {
+                                            let sel = picker_tab == tab;
+                                            let b = Button::new(("cs-pick-tab", i))
+                                                .xsmall()
+                                                .selected(sel)
+                                                .label(lbl);
+                                            let b = if sel { b.primary() } else { b.outline() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.custom_shortcut_picker_tab = tab;
+                                                cx.notify();
+                                            }))
+                                        }),
+                                    ),
+                            )
+                            .child(div().h_flex().flex_wrap().gap_1().children(picker_pills)),
+                    );
+
                 div()
                     .v_flex()
                     .gap_3()
@@ -960,32 +1411,35 @@ impl LeCamApp {
                             } else {
                                 border
                             })
-                            .child(div().text_xs().text_color(muted).child(
+                            .child(div().flex_1().min_w_0().text_xs().text_color(muted).child(
                                 if self.capturing_shortcut.is_some() {
-                                    "Listening — press any key combo (e.g. Ctrl+Shift+S), Backspace to unbind, or Esc to cancel."
+                                    "Listening — press any single key (e.g. W, 1, F2) or combo (e.g. Alt+B, Ctrl+Shift+S), Backspace to unbind, or Esc to cancel."
                                 } else {
-                                    "Click any shortcut badge to rebind live. Changes apply immediately and update tooltips."
+                                    "Click any badge to rebind with a single key or combo. Camera shortcuts only trigger on the live camera screen (never in Settings or Gallery)."
                                 },
                             ))
                             .child(
-                                Button::new("kb-reset-all")
-                                    .xsmall()
-                                    .outline()
-                                    .disabled(!any_custom)
-                                    .icon(IconName::RotateCcw)
-                                    .label("Reset all")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.keybindings.clear();
-                                        this.capturing_shortcut = None;
-                                        this.apply_and_save_keybindings(cx);
-                                        this.show_toast(
-                                            "Restored all default keyboard shortcuts".to_owned(),
-                                            false,
-                                            cx,
-                                        );
-                                    })),
+                                div().flex_shrink_0().child(
+                                    Button::new("kb-reset-all")
+                                        .xsmall()
+                                        .outline()
+                                        .disabled(!any_custom)
+                                        .icon(IconName::RotateCcw)
+                                        .label("Reset defaults")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.keybindings.clear();
+                                            this.capturing_shortcut = None;
+                                            this.apply_and_save_keybindings(cx);
+                                            this.show_toast(
+                                                "Restored all default keyboard shortcuts".to_owned(),
+                                                false,
+                                                cx,
+                                            );
+                                        })),
+                                ),
                             ),
                     )
+                    .child(custom_section)
                     .children(sections)
                     .into_any_element()
             }
@@ -1210,6 +1664,9 @@ impl LeCamApp {
                     .child(settings_group(cx, "Hardware & Pipeline Details").children(meta_rows))
                     .child(
                         settings_group(cx, "On-Demand AI Models (Optional)")
+                            .when(self.highlighted_setting == Some(SettingsSection::AiModels), |d| {
+                                d.border_color(primary.opacity(0.75))
+                            })
                             .child(
                                 div()
                                     .h_flex()
@@ -1585,8 +2042,8 @@ impl LeCamApp {
             .child(
                 div()
                     .id("settings-modal-card")
-                    .w(px(660.0))
-                    .max_h(px(620.0))
+                    .w(px(720.0))
+                    .max_h(px(660.0))
                     .p_5()
                     .rounded_2xl()
                     .bg(card_bg)
@@ -1630,7 +2087,7 @@ impl LeCamApp {
                         div()
                             .id("settings-modal-scroll")
                             .flex_1()
-                            .max_h(px(460.0))
+                            .max_h(px(500.0))
                             .pr_1()
                             .overflow_y_scrollbar()
                             .child(body),

@@ -6,6 +6,7 @@ use std::{
 };
 
 use gpui_kit::*;
+use lecam_config::CustomShortcut;
 
 use crate::app::{
     CloseOverlayAction, GalleryNextAction, GalleryPrevAction, OpenSearchAction, OpenSettingsAction,
@@ -46,7 +47,18 @@ pub struct ShortcutMeta {
     pub context: Option<&'static str>,
 }
 
-const STUDIO_CTX: Option<&str> = Some("LeCamRoot && !LeCamTextInput");
+/// Camera / preview / capture shortcuts only fire on the live camera screen (never in Settings,
+/// Gallery, Phone modal, Search palette, text inputs, or while recording a new keybind).
+const CAMERA_CTX: Option<&str> =
+    Some("LeCamCameraView && !LeCamTextInput && !LeCamShortcutCapture");
+/// Gallery open/close shortcut works from the live camera screen or inside Gallery, never in modals.
+const GALLERY_TOGGLE_CTX: Option<&str> =
+    Some("(LeCamCameraView || LeCamGallery) && !LeCamTextInput && !LeCamShortcutCapture");
+/// Gallery previous/next stepping only works while viewing the Gallery.
+const GALLERY_NAV_CTX: Option<&str> =
+    Some("LeCamGallery && !LeCamTextInput && !LeCamShortcutCapture");
+/// Global app shortcuts (`Ctrl+K`, `Ctrl+,`, `Ctrl+Q`) work anywhere except during shortcut capture.
+const GLOBAL_CTX: Option<&str> = Some("LeCamRoot && !LeCamShortcutCapture");
 
 pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
     ShortcutMeta {
@@ -55,7 +67,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Capture a still photo (or start self-timer / burst)",
         category: ShortcutCategory::Capture,
         default_key: "space",
-        context: STUDIO_CTX,
+        context: CAMERA_CTX,
     },
     ShortcutMeta {
         id: "record",
@@ -63,7 +75,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Toggle video recording to your Videos folder",
         category: ShortcutCategory::Capture,
         default_key: "r",
-        context: STUDIO_CTX,
+        context: CAMERA_CTX,
     },
     ShortcutMeta {
         id: "vcam",
@@ -71,7 +83,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Start or stop PipeWire / V4L2 virtual camera output",
         category: ShortcutCategory::Capture,
         default_key: "v",
-        context: STUDIO_CTX,
+        context: CAMERA_CTX,
     },
     ShortcutMeta {
         id: "mirror",
@@ -79,7 +91,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Flip the video feed left-to-right",
         category: ShortcutCategory::View,
         default_key: "m",
-        context: STUDIO_CTX,
+        context: CAMERA_CTX,
     },
     ShortcutMeta {
         id: "split_compare",
@@ -87,7 +99,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Show draggable divider comparing Original vs Effects",
         category: ShortcutCategory::View,
         default_key: "b",
-        context: STUDIO_CTX,
+        context: CAMERA_CTX,
     },
     ShortcutMeta {
         id: "compact",
@@ -95,7 +107,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Hide top bar, status bar, and inspector panel",
         category: ShortcutCategory::View,
         default_key: "f",
-        context: STUDIO_CTX,
+        context: CAMERA_CTX,
     },
     ShortcutMeta {
         id: "hud",
@@ -103,7 +115,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Toggle live FPS, latency, and GPU timing badge",
         category: ShortcutCategory::View,
         default_key: "h",
-        context: STUDIO_CTX,
+        context: CAMERA_CTX,
     },
     ShortcutMeta {
         id: "search",
@@ -111,7 +123,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Search effects, settings, controls, presets, and actions",
         category: ShortcutCategory::Navigation,
         default_key: "ctrl-k",
-        context: None,
+        context: GLOBAL_CTX,
     },
     ShortcutMeta {
         id: "settings",
@@ -119,7 +131,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Open General, Shortcuts, Remote IPC, and Diagnostics",
         category: ShortcutCategory::Navigation,
         default_key: "ctrl-,",
-        context: None,
+        context: GLOBAL_CTX,
     },
     ShortcutMeta {
         id: "gallery",
@@ -127,7 +139,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Open or close the recent snapshots and videos lightbox",
         category: ShortcutCategory::Navigation,
         default_key: "g",
-        context: STUDIO_CTX,
+        context: GALLERY_TOGGLE_CTX,
     },
     ShortcutMeta {
         id: "gallery_prev",
@@ -135,7 +147,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Step to the previous photo in the gallery",
         category: ShortcutCategory::Navigation,
         default_key: "left",
-        context: STUDIO_CTX,
+        context: GALLERY_NAV_CTX,
     },
     ShortcutMeta {
         id: "gallery_next",
@@ -143,7 +155,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Step to the next photo in the gallery",
         category: ShortcutCategory::Navigation,
         default_key: "right",
-        context: STUDIO_CTX,
+        context: GALLERY_NAV_CTX,
     },
     ShortcutMeta {
         id: "quit",
@@ -151,7 +163,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         description: "Save preferences and exit immediately",
         category: ShortcutCategory::Navigation,
         default_key: "ctrl-q",
-        context: None,
+        context: GLOBAL_CTX,
     },
 ];
 
@@ -193,7 +205,7 @@ pub fn apply_lecam_keybindings(resolved: &BTreeMap<String, String>, cx: &mut App
     lecam_bindings.push(KeyBinding::new(
         "escape",
         CloseOverlayAction,
-        Some("LeCamRoot"),
+        Some("LeCamRoot && !LeCamShortcutCapture"),
     ));
 
     for meta in SHORTCUT_ACTIONS {
@@ -350,9 +362,13 @@ pub fn format_keycap_display(binding: &str) -> String {
         .join(" + ")
 }
 
-/// Returns the set of action IDs that share an identical non-empty keybinding with another action.
-pub fn find_shortcut_conflicts(resolved: &BTreeMap<String, String>) -> HashSet<String> {
-    let mut by_key: HashMap<String, Vec<&'static str>> = HashMap::new();
+/// Returns the set of built-in action IDs and custom shortcut IDs (`"custom:<id>"`)
+/// that share an identical non-empty keybinding with another action.
+pub fn find_shortcut_conflicts(
+    resolved: &BTreeMap<String, String>,
+    custom: &[CustomShortcut],
+) -> HashSet<String> {
+    let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
     for meta in SHORTCUT_ACTIONS {
         let key = resolved
             .get(meta.id)
@@ -361,14 +377,23 @@ pub fn find_shortcut_conflicts(resolved: &BTreeMap<String, String>) -> HashSet<S
             .trim()
             .to_ascii_lowercase();
         if !key.is_empty() {
-            by_key.entry(key).or_default().push(meta.id);
+            by_key.entry(key).or_default().push(meta.id.to_owned());
+        }
+    }
+    for cs in custom {
+        let key = cs.key.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            by_key
+                .entry(key)
+                .or_default()
+                .push(format!("custom:{}", cs.id));
         }
     }
     let mut conflicts = HashSet::new();
     for ids in by_key.values() {
         if ids.len() > 1 {
             for id in ids {
-                conflicts.insert((*id).to_owned());
+                conflicts.insert(id.clone());
             }
         }
     }
@@ -377,6 +402,8 @@ pub fn find_shortcut_conflicts(resolved: &BTreeMap<String, String>) -> HashSet<S
 
 #[cfg(test)]
 mod tests {
+    use lecam_config::{CustomShortcut, CustomShortcutTarget};
+
     use super::{find_shortcut_conflicts, format_keycap_display};
 
     #[test]
@@ -392,12 +419,23 @@ mod tests {
     #[test]
     fn detects_duplicate_shortcut_conflicts() {
         let mut map = lecam_config::default_keybindings();
-        assert!(find_shortcut_conflicts(&map).is_empty());
+        assert!(find_shortcut_conflicts(&map, &[]).is_empty());
 
         map.insert("record".to_owned(), "v".to_owned());
-        let conflicts = find_shortcut_conflicts(&map);
+        let conflicts = find_shortcut_conflicts(&map, &[]);
         assert!(conflicts.contains("record"));
         assert!(conflicts.contains("vcam"));
         assert!(!conflicts.contains("snapshot"));
+
+        let custom = vec![CustomShortcut {
+            id: "fx1".to_owned(),
+            key: "m".to_owned(),
+            target: CustomShortcutTarget::ToggleEffect {
+                effect_id: "background_matte".to_owned(),
+            },
+        }];
+        let conflicts2 = find_shortcut_conflicts(&lecam_config::default_keybindings(), &custom);
+        assert!(conflicts2.contains("mirror"));
+        assert!(conflicts2.contains("custom:fx1"));
     }
 }

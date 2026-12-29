@@ -7,6 +7,7 @@ use gpui_kit::{
         scroll::ScrollableElement as _,
         slider::Slider,
         switch::Switch,
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
     *,
@@ -48,13 +49,59 @@ impl LeCamApp {
         ];
 
         let active_tab = self.active_tab;
+        let dock_dragging = self.dragging_panel_dock;
+        let dock_grip = div()
+            .id("panel-dock-grip")
+            .flex_shrink_0()
+            .h_full()
+            .px_1()
+            .py_1()
+            .rounded_md()
+            .cursor_grab()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if dock_dragging {
+                Hsla::from(rgb(0xe9c16c)).opacity(0.24)
+            } else {
+                transparent_black()
+            })
+            .hover(|s| s.bg(cx.theme().muted))
+            .tooltip(|window, cx| {
+                Tooltip::new("Drag to dock sidebar Left or Right").build(window, cx)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.dragging_panel_dock = true;
+                    this.panel_dock_target = Some(this.panel_side);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                Icon::new(IconName::GripVertical)
+                    .xsmall()
+                    .text_color(if dock_dragging {
+                        Hsla::from(rgb(0xe9c16c))
+                    } else {
+                        cx.theme().muted_foreground
+                    }),
+            );
+
         let tab_bar = div()
-            .px_3()
+            .px_2p5()
             .py_2p5()
             .border_b_1()
             .border_color(border)
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .child(dock_grip)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .h_flex()
                     .gap_1()
                     .p_1()
@@ -86,7 +133,7 @@ impl LeCamApp {
             InspectorTab::Presets => self.render_presets_tab(cx).into_any_element(),
         };
 
-        let panel_w = self.panel_width.clamp(300.0, 580.0);
+        let panel_w = self.panel_width.clamp(320.0, 640.0);
         let panel_on_left = self.panel_side == PanelSide::Left;
 
         div()
@@ -2617,11 +2664,14 @@ impl LeCamApp {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .v_flex()
                             .gap_0p5()
                             .child(
                                 div()
                                     .h_flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_1()
                                     .child(div().text_xs().font_medium().child("PipeWire camera"))
@@ -2650,15 +2700,17 @@ impl LeCamApp {
                             ),
                     )
                     .child(
-                        Switch::new("vcam-pw-sw")
-                            .checked(pw_on)
-                            .accessibility_label("PipeWire virtual camera")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.vcam_spec.enable_pipewire = *checked;
-                                this.engine
-                                    .send(Command::SetVirtualCam(this.vcam_spec.clone()));
-                                cx.notify();
-                            })),
+                        div().flex_shrink_0().child(
+                            Switch::new("vcam-pw-sw")
+                                .checked(pw_on)
+                                .accessibility_label("PipeWire virtual camera")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.vcam_spec.enable_pipewire = *checked;
+                                    this.engine
+                                        .send(Command::SetVirtualCam(this.vcam_spec.clone()));
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             )
             .child(
@@ -2670,11 +2722,14 @@ impl LeCamApp {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .v_flex()
                             .gap_0p5()
                             .child(
                                 div()
                                     .h_flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_1()
                                     .child(div().text_xs().font_medium().child("V4L2 loopback"))
@@ -2691,16 +2746,18 @@ impl LeCamApp {
                             ),
                     )
                     .child(
-                        Switch::new("vcam-lb-sw")
-                            .checked(lb_on)
-                            .disabled(!lb_mod_installed && loopbacks.is_empty())
-                            .accessibility_label("V4L2 loopback virtual camera")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.vcam_spec.enable_v4l2loopback = *checked;
-                                this.engine
-                                    .send(Command::SetVirtualCam(this.vcam_spec.clone()));
-                                cx.notify();
-                            })),
+                        div().flex_shrink_0().child(
+                            Switch::new("vcam-lb-sw")
+                                .checked(lb_on)
+                                .disabled(!lb_mod_installed && loopbacks.is_empty())
+                                .accessibility_label("V4L2 loopback virtual camera")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.vcam_spec.enable_v4l2loopback = *checked;
+                                    this.engine
+                                        .send(Command::SetVirtualCam(this.vcam_spec.clone()));
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             )
             .when(!loopbacks.is_empty(), |el| {
@@ -2732,10 +2789,14 @@ impl LeCamApp {
                     .h_flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .when(!vcam_any_enabled, |d| d.opacity(0.48))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .h_flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1()
                             .text_xs()
@@ -2753,16 +2814,18 @@ impl LeCamApp {
                             }),
                     )
                     .child(
-                        Switch::new("vcam-pause-sw")
-                            .checked(vcam_paused)
-                            .disabled(!vcam_any_enabled)
-                            .accessibility_label("Pause virtual camera feed")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.vcam_spec.paused = *checked;
-                                this.engine
-                                    .send(Command::SetVirtualCam(this.vcam_spec.clone()));
-                                cx.notify();
-                            })),
+                        div().flex_shrink_0().child(
+                            Switch::new("vcam-pause-sw")
+                                .checked(vcam_paused)
+                                .disabled(!vcam_any_enabled)
+                                .accessibility_label("Pause virtual camera feed")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.vcam_spec.paused = *checked;
+                                    this.engine
+                                        .send(Command::SetVirtualCam(this.vcam_spec.clone()));
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             )
             // Collapsible niche Virtual Camera options (output size, custom privacy slate, setup guides)
@@ -4868,6 +4931,8 @@ fn collapsible_header<T: 'static>(
         .on_click(on_click)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .h_flex()
                 .items_center()
                 .gap_1p5()
@@ -4888,13 +4953,14 @@ fn collapsible_header<T: 'static>(
         .when(!open && !summary.is_empty(), |d| {
             d.child(
                 div()
+                    .flex_shrink_0()
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()
                     .bg(well_bg)
                     .border_1()
                     .border_color(border.opacity(0.75))
-                    .text_size(px(10.0))
+                    .text_xs()
                     .text_color(muted)
                     .child(summary.to_owned()),
             )

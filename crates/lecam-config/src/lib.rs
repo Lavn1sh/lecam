@@ -42,11 +42,42 @@ fn default_true() -> bool {
 }
 
 fn default_panel_width() -> f32 {
-    364.0
+    396.0
 }
 
 fn default_ui_font_scale() -> f32 {
     1.0
+}
+
+/// Target action invoked by a user-defined custom keyboard shortcut.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CustomShortcutTarget {
+    /// Toggle an effect in the active shader chain (adds and enables it if not present).
+    ToggleEffect { effect_id: String },
+    /// Apply a saved camera preset by ID.
+    ApplyPreset { preset_id: String },
+    /// Toggle Smart Auto-Framing (Center Stage face tracking).
+    ToggleAutoFrame,
+    /// Toggle Virtual Camera privacy slate (pause / resume feed).
+    ToggleVcamPause,
+    /// Trigger one-click Gray-World Auto White Balance.
+    AutoWhiteBalance,
+    /// Toggle microphone RNNoise / gate noise filter.
+    ToggleMicDenoise,
+    /// Toggle preview overexposure zebra stripes.
+    ToggleZebras,
+    /// Toggle preview luminance histogram.
+    ToggleHistogram,
+}
+
+/// A user-defined custom shortcut binding (single key or modifier combo) for an effect,
+/// preset, or studio toggle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomShortcut {
+    pub id: String,
+    pub key: String,
+    pub target: CustomShortcutTarget,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -93,6 +124,9 @@ pub struct AppSettings {
     /// Entries absent from this map fall back to [`default_keybindings`].
     #[serde(default)]
     pub keybindings: BTreeMap<String, String>,
+    /// User-added custom shortcuts for toggling specific effects, presets, or studio tools.
+    #[serde(default)]
+    pub custom_shortcuts: Vec<CustomShortcut>,
     #[serde(default)]
     pub auto_frame: AutoFrameConfig,
 }
@@ -151,6 +185,7 @@ impl Default for AppSettings {
             network_cameras: Vec::new(),
             virtual_sources: Vec::new(),
             keybindings: BTreeMap::new(),
+            custom_shortcuts: Vec::new(),
             auto_frame: AutoFrameConfig::default(),
         }
     }

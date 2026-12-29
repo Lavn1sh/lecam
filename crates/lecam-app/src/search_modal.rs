@@ -22,7 +22,7 @@ use crate::{
     inspector::text_input_box,
     keybinds::format_keycap_display,
     phone_modal::PhoneModalTab,
-    settings_modal::SettingsTab,
+    settings_modal::{SettingsSection, SettingsTab},
     theme::{apply_studio_theme, apply_ui_font_scale},
 };
 
@@ -47,6 +47,7 @@ enum SearchTarget {
     },
     JumpPresetsTab,
     OpenSettings(SettingsTab),
+    OpenSettingsSection(SettingsTab, SettingsSection),
     OpenPhoneModal(PhoneModalTab),
     OpenScreenCast,
     ActionSnapshot,
@@ -306,16 +307,127 @@ impl LeCamApp {
             target: SearchTarget::ActionToggleGallery,
         });
         items.push(SearchItem {
+            title: "Interface Font Size & Text Scale".to_owned(),
+            subtitle: format!(
+                "Open Settings → General to pick Small / Default / Large / XL or step size (now {}%)",
+                (self.ui_font_scale * 100.0).round() as i32
+            ),
+            category: "Setting",
+            keywords: "font size text scale readability zoom bigger smaller ui".to_owned(),
+            icon: IconName::Settings,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenSettingsSection(
+                SettingsTab::General,
+                SettingsSection::FontSize,
+            ),
+        });
+        items.push(SearchItem {
+            title: "Controls Sidebar Position & Width".to_owned(),
+            subtitle: format!(
+                "Open Settings → General to dock Left/Right or reset width (now {}, {} px)",
+                if self.panel_side == PanelSide::Left {
+                    "Left"
+                } else {
+                    "Right"
+                },
+                self.panel_width.round() as i32
+            ),
+            category: "Setting",
+            keywords: "sidebar panel position left right dock width layout resize".to_owned(),
+            icon: if self.panel_side == PanelSide::Left {
+                IconName::PanelLeft
+            } else {
+                IconName::PanelRight
+            },
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenSettingsSection(
+                SettingsTab::General,
+                SettingsSection::SidebarLayout,
+            ),
+        });
+        items.push(SearchItem {
+            title: "Studio Theme (Dark / Light Mode)".to_owned(),
+            subtitle: "Open Settings → General to switch Dark and warm off-white Light themes"
+                .to_owned(),
+            category: "Setting",
+            keywords: "theme appearance dark light mode gold color".to_owned(),
+            icon: if self.dark_mode {
+                IconName::Moon
+            } else {
+                IconName::Sun
+            },
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenSettingsSection(SettingsTab::General, SettingsSection::Theme),
+        });
+        items.push(SearchItem {
+            title: "Snapshots & Recordings Output Folders".to_owned(),
+            subtitle: "Open Settings → General to browse or reset photo and video save paths"
+                .to_owned(),
+            category: "Setting",
+            keywords: "folder directory path save storage pictures videos output".to_owned(),
+            icon: IconName::FolderOpen,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenSettingsSection(
+                SettingsTab::General,
+                SettingsSection::CaptureFolders,
+            ),
+        });
+        items.push(SearchItem {
+            title: "Window Close & Background Virtual Cam Behavior".to_owned(),
+            subtitle: "Open Settings → General to control minimize-to-keep-VCam and HUD".to_owned(),
+            category: "Setting",
+            keywords: "close minimize background window keep live hud".to_owned(),
+            icon: IconName::Settings,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenSettingsSection(
+                SettingsTab::General,
+                SettingsSection::WindowBehavior,
+            ),
+        });
+        items.push(SearchItem {
+            title: "Custom Effect & Preset Shortcuts".to_owned(),
+            subtitle: "Open Settings → Shortcuts to bind any key to toggle an effect or preset"
+                .to_owned(),
+            category: "Setting",
+            keywords: "custom shortcut hotkey keybind effect preset toggle bind remap".to_owned(),
+            icon: IconName::Keyboard,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenSettingsSection(
+                SettingsTab::Shortcuts,
+                SettingsSection::ShortcutsCustom,
+            ),
+        });
+        items.push(SearchItem {
+            title: "AI Models & On-Demand Cache".to_owned(),
+            subtitle: "Open Settings → Diagnostics to download or delete Selfie Seg & UltraFace"
+                .to_owned(),
+            category: "Setting",
+            keywords: "ai models onnx download delete cache selfie ultraface blur framing"
+                .to_owned(),
+            icon: IconName::Sparkles,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::OpenSettingsSection(
+                SettingsTab::Diagnostics,
+                SettingsSection::AiModels,
+            ),
+        });
+        items.push(SearchItem {
             title: if self.panel_side == PanelSide::Right {
                 "Move Controls Sidebar to Left"
             } else {
                 "Move Controls Sidebar to Right"
             }
             .to_owned(),
-            subtitle: "Swap sidebar between left and right edge (drag edge anytime to resize)"
-                .to_owned(),
-            category: "Layout",
-            keywords: "sidebar panel left right dock move layout resize".to_owned(),
+            subtitle: "Quick action: immediately swap sidebar to the opposite edge".to_owned(),
+            category: "Action",
+            keywords: "sidebar panel left right dock move swap".to_owned(),
             icon: if self.panel_side == PanelSide::Right {
                 IconName::PanelLeft
             } else {
@@ -326,25 +438,25 @@ impl LeCamApp {
             target: SearchTarget::ActionTogglePanelSide,
         });
         items.push(SearchItem {
-            title: "Increase Interface Font Size".to_owned(),
+            title: "Increase Interface Font Size (+10%)".to_owned(),
             subtitle: format!(
-                "Make UI text larger (currently {}%)",
+                "Quick action: bump text scale (currently {}%)",
                 (self.ui_font_scale * 100.0).round() as i32
             ),
-            category: "Layout",
-            keywords: "font size text bigger larger zoom readability scale".to_owned(),
+            category: "Action",
+            keywords: "font size text bigger larger zoom scale".to_owned(),
             icon: IconName::Plus,
             shortcut_action: None,
             active_badge: None,
             target: SearchTarget::ActionAdjustFontScale(0.10),
         });
         items.push(SearchItem {
-            title: "Decrease Interface Font Size".to_owned(),
+            title: "Decrease Interface Font Size (-10%)".to_owned(),
             subtitle: format!(
-                "Make UI text smaller (currently {}%)",
+                "Quick action: reduce text scale (currently {}%)",
                 (self.ui_font_scale * 100.0).round() as i32
             ),
-            category: "Layout",
+            category: "Action",
             keywords: "font size text smaller compact scale".to_owned(),
             icon: IconName::Minus,
             shortcut_action: None,
@@ -812,6 +924,9 @@ impl LeCamApp {
             SearchTarget::OpenSettings(tab) => {
                 self.open_settings_modal(tab, cx);
             }
+            SearchTarget::OpenSettingsSection(tab, section) => {
+                self.open_settings_section(tab, section, cx);
+            }
             SearchTarget::OpenPhoneModal(tab) => {
                 self.open_phone_modal(tab, cx);
             }
@@ -887,7 +1002,7 @@ impl LeCamApp {
                 self.persist_ui_prefs();
             }
             SearchTarget::ActionAdjustFontScale(delta) => {
-                self.ui_font_scale = (self.ui_font_scale + delta).clamp(0.85, 1.35);
+                self.ui_font_scale = (self.ui_font_scale + delta).clamp(0.85, 1.45);
                 apply_ui_font_scale(self.ui_font_scale, window, cx);
                 self.persist_ui_prefs();
             }
