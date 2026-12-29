@@ -1,10 +1,10 @@
 id: org.lecam.LeCam
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
-  - org.freedesktop.Sdk.Extension.llvm18
+  - org.freedesktop.Sdk.Extension.llvm21
 command: lecam
 
 finish-args:
@@ -24,12 +24,12 @@ modules:
   - name: lecam
     buildsystem: simple
     build-options:
-      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm18/bin
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm21/bin
       env:
         CARGO_HOME: /run/build/lecam/cargo
-        LIBCLANG_PATH: /usr/lib/sdk/llvm18/lib
+        LIBCLANG_PATH: /usr/lib/sdk/llvm21/lib
+        TURBOJPEG_STATIC: '1'
     build-commands:
-      - cargo --offline fetch --manifest-path Cargo.toml --verbose
       - cargo --offline build --release --locked --bin lecam --bin lecam-cli
       - install -Dm755 target/release/lecam /app/bin/lecam
       - install -Dm755 target/release/lecam-cli /app/bin/lecam-cli

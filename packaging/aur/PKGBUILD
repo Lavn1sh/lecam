@@ -39,6 +39,7 @@ build() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  export TURBOJPEG_SOURCE=pkg-config
   cargo build --frozen --release --bin lecam --bin lecam-cli
 }
 
@@ -46,6 +47,7 @@ check() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  export TURBOJPEG_SOURCE=pkg-config
   cargo test --frozen --workspace --all-features
 }
 

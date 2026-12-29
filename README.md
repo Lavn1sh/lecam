@@ -56,7 +56,7 @@ flatpak install --user org.lecam.LeCam-x86_64.flatpak
 flatpak run org.lecam.LeCam
 ```
 
-*(Flatpak uses `org.freedesktop.Platform//24.08`, which bundles GStreamer, Opus, VA-API, PipeWire, and Vulkan out of the box.)*
+*(Flatpak uses `org.freedesktop.Platform//25.08`, which bundles GStreamer, Opus, VA-API, PipeWire, and Vulkan out of the box.)*
 
 ### 2. Arch Linux / EndeavourOS / CachyOS / Manjaro (AUR)
 

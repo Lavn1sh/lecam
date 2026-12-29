@@ -17,9 +17,7 @@ edition = "2024"
 license = "MIT"
 authors = ["LeCam Contributors"]
 description = "Native GPU-accelerated Linux webcam studio with V4L2/PipeWire capture, WGSL shader effects, bundled RNNoise recording, and virtual camera"
-homepage = "https://github.com/Lavn1sh/lecam"
 repository = "https://github.com/Lavn1sh/lecam"
-readme = "README.md"
 
 [workspace.dependencies]
 lecam-core = { path = "crates/lecam-core" }
@@ -60,7 +58,7 @@ smol = "2"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-turbojpeg = { version = "1.6", default-features = false, features = ["pkg-config"] }
+turbojpeg = { version = "1.6", default-features = false, features = ["cmake", "pkg-config"] }
 udev = "0.9"
 wgpu = "=31.0.1"
 zune-jpeg = "0.5"

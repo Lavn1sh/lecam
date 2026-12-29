@@ -1,16 +1,16 @@
 # Building & Shipping LeCam as a Flatpak (Flathub)
 
-LeCam targets `org.freedesktop.Platform//24.08`, which already ships GStreamer (`opusenc`, `good`, `bad` VA-API, `pipewire`), `libpipewire`, `libjpeg-turbo`, Wayland, X11, and Vulkan ICD loaders. Pure-Rust `nnnoiseless` (RNNoise) is statically embedded in the binary.
+LeCam targets `org.freedesktop.Platform//25.08`, which already ships GStreamer (`opusenc`, `good`, `bad` VA-API, `pipewire`), `libpipewire`, Wayland, X11, and Vulkan ICD loaders. Pure-Rust `nnnoiseless` (RNNoise) and `libjpeg-turbo 3.x` are statically embedded in the binary.
 
 ## Local Build & Install
 
-1. Install the Freedesktop 24.08 SDK and Rust/LLVM extensions:
+1. Install the Freedesktop 25.08 SDK and Rust/LLVM extensions:
    ```bash
    flatpak install -y flathub \
-     org.freedesktop.Platform//24.08 \
-     org.freedesktop.Sdk//24.08 \
-     org.freedesktop.Sdk.Extension.rust-stable//24.08 \
-     org.freedesktop.Sdk.Extension.llvm18//24.08
+     org.freedesktop.Platform//25.08 \
+     org.freedesktop.Sdk//25.08 \
+     org.freedesktop.Sdk.Extension.rust-stable//25.08 \
+     org.freedesktop.Sdk.Extension.llvm21//25.08
    ```
 
 2. Generate offline Cargo sources from `Cargo.lock` using `flatpak-cargo-generator.py`:

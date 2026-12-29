@@ -16,6 +16,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  TURBOJPEG_STATIC: "1"
 
 jobs:
   linux-packages:
@@ -39,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            clang libclang-dev pkg-config libssl-dev libturbojpeg0-dev libudev-dev \
+            clang libclang-dev cmake nasm pkg-config libssl-dev libudev-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly \
             gstreamer1.0-pipewire libpipewire-0.3-dev \
@@ -108,7 +109,7 @@ jobs:
     name: Build Flatpak bundle (org.lecam.LeCam)
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
       options: --privileged
     steps:
       - uses: actions/checkout@v4
