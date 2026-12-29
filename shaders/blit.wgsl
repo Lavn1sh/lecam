@@ -5,8 +5,8 @@ struct BlitParams {
     swap_rb: u32,
     uv_scale_x: f32,
     uv_scale_y: f32,
-    _pad0: f32,
-    _pad1: f32,
+    zebra_enabled: u32,
+    time_s: f32,
 };
 
 struct VsOut {
@@ -50,6 +50,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         if (abs(in.uv.x - params.split_pos) < 0.002) {
             color = vec3<f32>(0.914, 0.757, 0.424);
+        }
+    }
+
+    if (params.zebra_enabled != 0u) {
+        let y = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if (y > 0.94) {
+            let stripe = floor((in.pos.x + in.pos.y + params.time_s * 42.0) / 6.0);
+            if (stripe - floor(stripe * 0.5) * 2.0 < 0.5) {
+                color = mix(color, vec3<f32>(0.914, 0.757, 0.424), 0.75);
+            } else {
+                color = color * 0.32;
+            }
         }
     }
 

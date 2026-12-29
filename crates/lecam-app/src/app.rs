@@ -23,6 +23,7 @@ use lecam_core::{
     AudioSourceInfo, BackendKind, ControlDesc, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta,
     FormatCaps, FrameFormat, NetworkCameraSpec, ParamValue, PhoneLinkState, PipelineStats,
     RecordSpec, RecordingState, RtmpIngestState, SnapshotSpec, VcamSpec, VcamState,
+    VirtualSourceKind, VirtualSourceSpec,
 };
 use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
 
@@ -101,6 +102,7 @@ pub struct LeCamApp {
     pub(crate) vcam_state: VcamState,
     pub(crate) audio_sources: Vec<AudioSourceInfo>,
     pub(crate) network_cameras: Vec<NetworkCameraSpec>,
+    pub(crate) virtual_sources: Vec<VirtualSourceSpec>,
     pub(crate) phone_link_state: PhoneLinkState,
     pub(crate) rtmp_ingest_state: RtmpIngestState,
     pub(crate) phone_modal_open: bool,
@@ -111,6 +113,10 @@ pub struct LeCamApp {
     pub(crate) panel_open: bool,
     pub(crate) compact_mode: bool,
     pub(crate) show_hud: bool,
+    pub(crate) show_zebras: bool,
+    pub(crate) show_histogram: bool,
+    pub(crate) histogram_bins: Vec<u8>,
+    pub(crate) preset_swatches: HashMap<String, Arc<Image>>,
     pub(crate) composition_guide: CompositionGuide,
     pub(crate) dark_mode: bool,
     pub(crate) show_camera_details: bool,
@@ -336,6 +342,7 @@ impl LeCamApp {
             vcam_state: VcamState::default(),
             audio_sources: Vec::new(),
             network_cameras: settings.network_cameras,
+            virtual_sources: settings.virtual_sources,
             phone_link_state: PhoneLinkState::default(),
             rtmp_ingest_state: RtmpIngestState::default(),
             phone_modal_open: false,
@@ -345,6 +352,10 @@ impl LeCamApp {
             panel_open: settings.panel_open,
             compact_mode: settings.compact_mode,
             show_hud: settings.show_hud,
+            show_zebras: settings.show_zebras,
+            show_histogram: settings.show_histogram,
+            histogram_bins: Vec::new(),
+            preset_swatches: HashMap::new(),
             composition_guide: settings.composition_guide,
             dark_mode,
             show_camera_details: false,
@@ -501,7 +512,11 @@ impl LeCamApp {
                 self.control_sliders.clear();
                 self.effect_sliders.clear();
                 self.effect_path_inputs.clear();
+                self.preset_swatches.clear();
                 self.last_measured_fps = None;
+                if self.active_tab == InspectorTab::Presets {
+                    self.engine.send(Command::GeneratePresetSwatches);
+                }
             }
             Event::Closed => {
                 self.active_device = None;
@@ -538,6 +553,9 @@ impl LeCamApp {
             } => {
                 self.presets = presets;
                 self.active_preset = active_preset;
+                if self.active_tab == InspectorTab::Presets {
+                    self.engine.send(Command::GeneratePresetSwatches);
+                }
             }
             Event::ProfilesChanged {
                 profiles,
@@ -615,11 +633,23 @@ impl LeCamApp {
             Event::NetworkCamerasChanged(cams) => {
                 self.network_cameras = cams;
             }
+            Event::VirtualSourcesChanged(sources) => {
+                self.virtual_sources = sources;
+            }
             Event::PhoneLinkStateChanged(st) => {
                 self.phone_link_state = st;
             }
             Event::RtmpIngestStateChanged(st) => {
                 self.rtmp_ingest_state = st;
+            }
+            Event::HistogramUpdated(bins) => {
+                self.histogram_bins = bins;
+            }
+            Event::PresetSwatchesReady(items) => {
+                for (id, png_bytes) in items {
+                    self.preset_swatches
+                        .insert(id, Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)));
+                }
             }
             Event::Stats(st) => {
                 self.stats = st;
@@ -929,6 +959,87 @@ impl LeCamApp {
         .detach();
     }
 
+    pub(crate) fn browse_virtual_image_source(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Image for Virtual Camera Source".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |app, _, cx| {
+                        let name = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Image Source")
+                            .to_owned();
+                        app.engine.send(Command::AddVirtualSource {
+                            name,
+                            kind: VirtualSourceKind::ImageFile { path },
+                        });
+                        app.phone_modal_open = false;
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = this.update_in(cx, |app, _, cx| {
+                    app.show_toast(format!("Could not open file picker: {err}"), true, cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    pub(crate) fn browse_virtual_video_source(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Video File for Looping Virtual Source".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |app, _, cx| {
+                        let name = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Video Source")
+                            .to_owned();
+                        app.engine.send(Command::AddVirtualSource {
+                            name,
+                            kind: VirtualSourceKind::VideoFile {
+                                path,
+                                loop_playback: true,
+                            },
+                        });
+                        app.phone_modal_open = false;
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = this.update_in(cx, |app, _, cx| {
+                    app.show_toast(format!("Could not open file picker: {err}"), true, cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
     fn trigger_snapshot(&self) {
         self.engine
             .send(Command::TakeSnapshot(self.snapshot_spec.clone()));
@@ -988,6 +1099,8 @@ impl LeCamApp {
             };
             s.compact_mode = self.compact_mode;
             s.show_hud = self.show_hud;
+            s.show_zebras = self.show_zebras;
+            s.show_histogram = self.show_histogram;
             s.composition_guide = self.composition_guide;
             s.panel_open = self.panel_open;
             s.keep_running_when_vcam_active = self.keep_running_when_vcam_active;
@@ -1202,6 +1315,14 @@ impl LeCamApp {
                         IconName::Smartphone
                     } else if dev.backend == BackendKind::Network {
                         IconName::Globe
+                    } else if dev.backend == BackendKind::VirtualSource {
+                        if dev.driver.contains("image") {
+                            IconName::Image
+                        } else if dev.driver.contains("video") {
+                            IconName::Film
+                        } else {
+                            IconName::Monitor
+                        }
                     } else if dev.is_loopback {
                         IconName::Radio
                     } else {
@@ -1812,6 +1933,72 @@ impl LeCamApp {
                         .child(hud_txt),
                 )
             })
+            // Optional compact Luminance Histogram (10 Hz, preview only)
+            .when(
+                self.show_histogram
+                    && cam_connected
+                    && has_frame
+                    && !self.histogram_bins.is_empty(),
+                |el| {
+                    let bins = self.histogram_bins.clone();
+                    let top_px = if self.show_hud { 44.0 } else { 12.0 };
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(top_px))
+                            .left_3()
+                            .w(px(176.0))
+                            .p_2()
+                            .rounded_lg()
+                            .bg(rgba(0x111111dd))
+                            .border_1()
+                            .border_color(rgba(0x323232cc))
+                            .v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(rgb(0xa8a29e))
+                                    .child("Luma")
+                                    .child("0–255"),
+                            )
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, (), window, _| {
+                                        let n = bins.len().max(1) as f32;
+                                        let bw = f32::from(bounds.size.width) / n;
+                                        let bh = f32::from(bounds.size.height);
+                                        let ox = f32::from(bounds.origin.x);
+                                        let oy = f32::from(bounds.origin.y);
+                                        for (i, &val) in bins.iter().enumerate() {
+                                            let frac = (f32::from(val) / 255.0).clamp(0.0, 1.0);
+                                            let bar_h = (frac * bh).max(1.0);
+                                            let color = if i >= 30 && val > 32 {
+                                                Hsla::from(rgb(0xe05d44))
+                                            } else {
+                                                Hsla::from(rgb(0xe9c16c))
+                                            };
+                                            let rect = Bounds {
+                                                origin: point(
+                                                    px(ox + (i as f32) * bw),
+                                                    px(oy + (bh - bar_h)),
+                                                ),
+                                                size: size(px((bw - 1.0).max(1.0)), px(bar_h)),
+                                            };
+                                            window.paint_quad(fill(rect, color));
+                                        }
+                                    },
+                                )
+                                .w_full()
+                                .h(px(40.0)),
+                            ),
+                    )
+                },
+            )
             // Countdown overlay
             .when_some(self.snapshot_countdown, |el, sec| {
                 el.child(

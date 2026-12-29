@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use directories::{ProjectDirs, UserDirs};
 use lecam_core::{
     DeviceId, EffectChainSpec, EffectNodeSpec, FrameFormat, NetworkCameraSpec, ParamValue,
-    RecordSpec, SnapshotSpec, VcamSpec, slugify_control_name,
+    RecordSpec, SnapshotSpec, VcamSpec, VirtualSourceSpec, slugify_control_name,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +45,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub show_hud: bool,
     #[serde(default)]
+    pub show_zebras: bool,
+    #[serde(default)]
+    pub show_histogram: bool,
+    #[serde(default)]
     pub composition_guide: CompositionGuide,
     #[serde(default = "default_true")]
     pub panel_open: bool,
@@ -62,6 +66,8 @@ pub struct AppSettings {
     pub vcam: VcamSpec,
     #[serde(default)]
     pub network_cameras: Vec<NetworkCameraSpec>,
+    #[serde(default)]
+    pub virtual_sources: Vec<VirtualSourceSpec>,
 }
 
 impl Default for AppSettings {
@@ -72,6 +78,8 @@ impl Default for AppSettings {
             theme: ThemePreference::Dark,
             compact_mode: false,
             show_hud: false,
+            show_zebras: false,
+            show_histogram: false,
             composition_guide: CompositionGuide::Off,
             panel_open: true,
             keep_running_when_vcam_active: true,
@@ -81,6 +89,7 @@ impl Default for AppSettings {
             record: RecordSpec::default(),
             vcam: VcamSpec::default(),
             network_cameras: Vec::new(),
+            virtual_sources: Vec::new(),
         }
     }
 }

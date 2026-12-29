@@ -5,6 +5,7 @@ pub mod phone_link;
 pub mod pipewire;
 pub mod qr;
 pub mod rtmp_ingest;
+pub mod sources;
 pub mod synthetic;
 pub mod v4l2;
 pub mod v4l2_sys;
@@ -15,7 +16,7 @@ use anyhow::Result;
 use crossbeam_channel::Receiver;
 use lecam_core::{
     ControlDesc, ControlFlags, DeviceId, DeviceInfo, FormatCaps, Frame, FrameFormat,
-    NetworkCameraSpec,
+    NetworkCameraSpec, VirtualSourceKind, VirtualSourceSpec,
 };
 use parking_lot::RwLock;
 
@@ -29,6 +30,10 @@ pub use qr::QrMatrix;
 pub use rtmp_ingest::{
     RTMP_INGEST_DEVICE_ID, RtmpIngestDevice, RtmpIngestHub, RtmpIngestServer,
     rtmp_ingest_device_info,
+};
+pub use sources::{
+    ImageFileDevice, SCREEN_CAST_DEVICE_ID, ScreenCastDevice, VideoFileDevice,
+    device_info_for_virtual_source, screencast_device_info,
 };
 pub use synthetic::{SYNTHETIC_DEVICE_ID, SyntheticBackend, SyntheticDevice};
 pub use v4l2::{V4l2Backend, V4l2Device};
@@ -112,6 +117,7 @@ pub struct CompositeCaptureBackend {
     synthetic: SyntheticBackend,
     include_synthetic: bool,
     network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
+    virtual_sources: Arc<RwLock<Vec<VirtualSourceSpec>>>,
     phone_hub: Option<PhoneLinkHub>,
     rtmp_hub: Option<RtmpIngestHub>,
 }
@@ -123,6 +129,7 @@ impl CompositeCaptureBackend {
             synthetic: SyntheticBackend,
             include_synthetic,
             network_cameras: Arc::new(RwLock::new(Vec::new())),
+            virtual_sources: Arc::new(RwLock::new(Vec::new())),
             phone_hub: None,
             rtmp_hub: None,
         }
@@ -131,6 +138,7 @@ impl CompositeCaptureBackend {
     pub fn with_network_and_phone(
         include_synthetic: bool,
         network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
+        virtual_sources: Arc<RwLock<Vec<VirtualSourceSpec>>>,
         phone_hub: PhoneLinkHub,
         rtmp_hub: RtmpIngestHub,
     ) -> Self {
@@ -139,6 +147,7 @@ impl CompositeCaptureBackend {
             synthetic: SyntheticBackend,
             include_synthetic,
             network_cameras,
+            virtual_sources,
             phone_hub: Some(phone_hub),
             rtmp_hub: Some(rtmp_hub),
         }
@@ -150,6 +159,9 @@ impl CaptureBackend for CompositeCaptureBackend {
         let mut list = self.v4l2.enumerate()?;
         for spec in self.network_cameras.read().iter() {
             list.push(device_info_for_network(spec));
+        }
+        for spec in self.virtual_sources.read().iter() {
+            list.push(device_info_for_virtual_source(spec));
         }
         if let Some(hub) = &self.phone_hub
             && (hub.connected_clients() > 0 || hub.frames_received() > 0)
@@ -170,6 +182,8 @@ impl CaptureBackend for CompositeCaptureBackend {
     fn open(&self, id: &DeviceId) -> Result<Box<dyn CaptureDevice>> {
         if id.as_str() == SYNTHETIC_DEVICE_ID || id.as_str() == "synthetic://0" {
             self.synthetic.open(id)
+        } else if id.as_str() == SCREEN_CAST_DEVICE_ID {
+            Ok(Box::new(ScreenCastDevice::new()))
         } else if id.as_str() == PHONE_LINK_DEVICE_ID {
             let hub = self
                 .phone_hub
@@ -190,6 +204,23 @@ impl CaptureBackend for CompositeCaptureBackend {
             .cloned()
         {
             Ok(Box::new(NetworkCameraDevice::new(spec)))
+        } else if let Some(spec) = self
+            .virtual_sources
+            .read()
+            .iter()
+            .find(|s| &s.device_id() == id)
+            .cloned()
+        {
+            match spec.kind.clone() {
+                VirtualSourceKind::ImageFile { path } => {
+                    Ok(Box::new(ImageFileDevice::new(spec, path)))
+                }
+                VirtualSourceKind::VideoFile {
+                    path,
+                    loop_playback,
+                } => Ok(Box::new(VideoFileDevice::new(spec, path, loop_playback))),
+                VirtualSourceKind::ScreenCast => Ok(Box::new(ScreenCastDevice::new())),
+            }
         } else {
             self.v4l2.open(id)
         }

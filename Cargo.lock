@@ -4268,16 +4268,19 @@ name = "lecam-capture"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd 0.14.3",
  "base64 0.22.1",
  "crossbeam-channel",
  "gstreamer",
  "gstreamer-app",
+ "image",
  "lecam-core",
  "libc",
  "parking_lot",
  "pipewire",
  "rustls",
  "rustls-pki-types",
+ "smol",
  "tracing",
  "udev",
 ]

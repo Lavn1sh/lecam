@@ -70,6 +70,9 @@ impl LeCamApp {
                         btn.on_click(cx.listener(move |this, _, _, cx| {
                             this.active_tab = tab;
                             this.sync_mic_monitor();
+                            if tab == InspectorTab::Presets && this.preset_swatches.is_empty() {
+                                this.engine.send(Command::GeneratePresetSwatches);
+                            }
                             cx.notify();
                         }))
                     })),
@@ -263,6 +266,58 @@ impl LeCamApp {
                             .child("Framing guide (preview only)"),
                     )
                     .child(div().h_flex().flex_wrap().gap_1().children(guide_buttons)),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Exposure assist (preview only)"),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child({
+                                let on = self.show_zebras;
+                                let b = Button::new("assist-zebras")
+                                    .xsmall()
+                                    .icon(IconName::Contrast)
+                                    .label("Zebras")
+                                    .tooltip(
+                                        "Highlight overexposed areas (>94% luma) in preview only",
+                                    )
+                                    .selected(on);
+                                let b = if on { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_zebras = !this.show_zebras;
+                                    this.engine.send(Command::SetZebraEnabled(this.show_zebras));
+                                    this.persist_ui_prefs();
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let on = self.show_histogram;
+                                let b = Button::new("assist-histogram")
+                                    .xsmall()
+                                    .icon(IconName::ChartBar)
+                                    .label("Histogram")
+                                    .tooltip("Show live 10 Hz luminance histogram in preview")
+                                    .selected(on);
+                                let b = if on { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_histogram = !this.show_histogram;
+                                    this.engine
+                                        .send(Command::SetHistogramEnabled(this.show_histogram));
+                                    this.persist_ui_prefs();
+                                    cx.notify();
+                                }))
+                            }),
+                    ),
             );
 
         // Hardware V4L2 controls only — software zoom/color fallbacks live in Effects to avoid duplicates
@@ -542,6 +597,7 @@ impl LeCamApp {
                     lecam_core::BackendKind::V4l2 => "Direct V4L2",
                     lecam_core::BackendKind::Network => "Network stream (GStreamer)",
                     lecam_core::BackendKind::PhoneLink => "Phone Camera (QR Link)",
+                    lecam_core::BackendKind::VirtualSource => "Virtual input source",
                     lecam_core::BackendKind::Synthetic => "Synthetic test pattern",
                 };
                 let kv = [
@@ -1447,22 +1503,41 @@ impl LeCamApp {
                                     .child(Icon::new(IconName::Sparkles).xsmall())
                                     .child(format!("Active effects ({chain_len})")),
                             )
-                            .when(chain_len > 0, |d| {
-                                d.child(
-                                    Button::new("clear-fx-chain")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Trash)
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.effects_chain.nodes.clear();
-                                            this.expanded_effects.clear();
-                                            this.effect_path_inputs.clear();
-                                            this.show_effect_library = true;
-                                            this.push_effects_chain(cx);
-                                        })),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("fx-auto-wb")
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(self.active_device.is_none())
+                                            .when(self.active_device.is_none(), |b| b.opacity(0.45))
+                                            .icon(IconName::Sparkles)
+                                            .label("Auto WB")
+                                            .tooltip("One-click Gray-World Auto White Balance from current frame")
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.engine.send(Command::AutoWhiteBalance);
+                                            })),
+                                    )
+                                    .when(chain_len > 0, |d| {
+                                        d.child(
+                                            Button::new("clear-fx-chain")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Trash)
+                                                .label("Clear")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.effects_chain.nodes.clear();
+                                                    this.expanded_effects.clear();
+                                                    this.effect_path_inputs.clear();
+                                                    this.show_effect_library = true;
+                                                    this.push_effects_chain(cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
                     )
                     .when(chain_len == 0, |d| {
                         d.child(
@@ -2999,6 +3074,35 @@ impl LeCamApp {
                 let is_sel = self.active_preset.as_deref() == Some(pr.id.as_str());
                 let pid_apply = pr.id.clone();
                 let pid_del = pr.id.clone();
+                let swatch = self.preset_swatches.get(&pr.id).cloned();
+                let thumb: AnyElement = if let Some(image) = swatch {
+                    img(ImageSource::Image(image))
+                        .w(px(64.0))
+                        .h(px(36.0))
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if is_sel {
+                            Hsla::from(rgb(0xe9c16c))
+                        } else {
+                            border
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(64.0))
+                        .h(px(36.0))
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .bg(well_bg)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::Sparkles).xsmall().text_color(muted))
+                        .into_any_element()
+                };
                 let b = Button::new(("preset-item", i))
                     .small()
                     .flex_1()
@@ -3008,7 +3112,8 @@ impl LeCamApp {
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
+                    .child(thumb)
                     .child(b.on_click(cx.listener(move |this, _, _, _| {
                         this.engine.send(Command::ApplyPreset {
                             preset_id: pid_apply.clone(),
@@ -3072,6 +3177,33 @@ impl LeCamApp {
             .gap_3()
             .child(
                 section_card(cx, "Camera presets")
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Live preview swatches"),
+                            )
+                            .child(
+                                Button::new("refresh-preset-swatches")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(self.active_device.is_none())
+                                    .when(self.active_device.is_none(), |b| b.opacity(0.4))
+                                    .icon(IconName::RefreshCw)
+                                    .label("Refresh")
+                                    .tooltip(
+                                        "Re-render preset thumbnails from current camera frame",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.engine.send(Command::GeneratePresetSwatches);
+                                    })),
+                            ),
+                    )
                     .when(presets_list.is_empty(), |d| {
                         d.child(
                             div()

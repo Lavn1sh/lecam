@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,7 @@ pub enum BackendKind {
     PipeWire,
     Network,
     PhoneLink,
+    VirtualSource,
     Synthetic,
 }
 
@@ -96,7 +97,33 @@ impl fmt::Display for BackendKind {
             Self::PipeWire => f.write_str("PipeWire"),
             Self::Network => f.write_str("Network Stream"),
             Self::PhoneLink => f.write_str("Phone Link"),
+            Self::VirtualSource => f.write_str("Virtual Source"),
             Self::Synthetic => f.write_str("Synthetic"),
+        }
+    }
+}
+
+/// Kind of optional virtual input source (static image, looping video file, or screen/window).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VirtualSourceKind {
+    ImageFile { path: PathBuf },
+    VideoFile { path: PathBuf, loop_playback: bool },
+    ScreenCast,
+}
+
+/// Persisted virtual input source entry (image/video file).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualSourceSpec {
+    pub id: String,
+    pub name: String,
+    pub kind: VirtualSourceKind,
+}
+
+impl VirtualSourceSpec {
+    pub fn device_id(&self) -> DeviceId {
+        match self.kind {
+            VirtualSourceKind::ScreenCast => DeviceId("vsrc://screencast".to_owned()),
+            _ => DeviceId(format!("vsrc-{}", self.id)),
         }
     }
 }

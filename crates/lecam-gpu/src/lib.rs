@@ -81,16 +81,21 @@ pub struct ProcessRequest<'a> {
     pub frame: &'a Frame,
     pub effects: &'a EffectChainSpec,
     pub sw_controls: SoftwareControls,
+    /// Render viewport-only overexposure zebra stripes on the preview slot (never on readbacks).
+    pub zebra_enabled: bool,
     /// Request a full-resolution BGRA8 readback (e.g. for snapshots or CPU preview fallback).
     pub readback_bgra: bool,
     /// Request an output BGRA8 readback at a specific `(width, height)` for recorder / virtual cam.
     pub readback_sink_size: Option<(u32, u32)>,
+    /// Request a tiny `64x36` BGRA8 readback for 10 Hz luminance histogram or 1-click Auto WB.
+    pub readback_assist: bool,
 }
 
 pub struct ProcessOutput {
     pub shared_preview: SharedGpuFrame,
     pub bgra_full: Option<(u32, u32, Vec<u8>)>,
     pub bgra_sink: Option<(u32, u32, Vec<u8>)>,
+    pub bgra_assist: Option<Vec<u8>>,
     pub decode_ms: f32,
     pub gpu_ms: f32,
     pub readback_ms: f32,
@@ -117,8 +122,8 @@ struct BlitParamsRaw {
     swap_rb: u32,
     uv_scale_x: f32,
     uv_scale_y: f32,
-    _pad0: f32,
-    _pad1: f32,
+    zebra_enabled: u32,
+    time_s: f32,
 }
 
 fn cover_crop_uv_scale(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (f32, f32) {
@@ -178,8 +183,8 @@ impl GpuBlitter {
             swap_rb: 0,
             uv_scale_x: 1.0,
             uv_scale_y: 1.0,
-            _pad0: 0.0,
-            _pad1: 0.0,
+            zebra_enabled: 0,
+            time_s: 0.0,
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("lecam_ui_blit_uniform"),
@@ -362,6 +367,7 @@ pub struct GpuProcessor {
     targets: Option<WorkTargets>,
     full_readback: Option<ReadbackTarget>,
     sink_readback: Option<ReadbackTarget>,
+    assist_readback: Option<ReadbackTarget>,
 }
 
 impl GpuProcessor {
@@ -602,6 +608,7 @@ impl GpuProcessor {
             targets: None,
             full_readback: None,
             sink_readback: None,
+            assist_readback: None,
         })
     }
 
@@ -897,8 +904,8 @@ impl GpuProcessor {
                 swap_rb: 0,
                 uv_scale_x: 1.0,
                 uv_scale_y: 1.0,
-                _pad0: 0.0,
-                _pad1: 0.0,
+                zebra_enabled: u32::from(req.zebra_enabled),
+                time_s,
             };
             let blit_ubuf = self
                 .device
@@ -989,32 +996,59 @@ impl GpuProcessor {
             );
         }
 
+        if req.readback_assist {
+            ensure_readback_target(&self.device, &mut self.assist_readback, 64, 36);
+            let rb = self.assist_readback.as_ref().expect("assist_readback");
+            let targets = self.targets.as_ref().expect("targets");
+            let final_src = match cur_idx {
+                0 => &targets.raw_view,
+                1 => &targets.ping_view,
+                _ => &targets.pong_view,
+            };
+            self.encode_bgra_readback(
+                &mut encoder,
+                final_src,
+                &targets.raw_view,
+                (width, height),
+                rb,
+                false,
+            );
+        }
+
         let sub_idx = self.queue.submit(std::iter::once(encoder.finish()));
         let gpu_ms = t_gpu.elapsed().as_secs_f32() * 1000.0;
 
         let t_rb = Instant::now();
-        let (bgra_full, bgra_sink) = if req.readback_bgra || req.readback_sink_size.is_some() {
-            let full = if req.readback_bgra {
-                Some(map_and_unpack_readback(
-                    &self.device,
-                    sub_idx.clone(),
-                    self.full_readback.as_ref().expect("full_readback"),
-                )?)
-            } else {
-                None
-            };
-            let sink = if req.readback_sink_size.is_some() {
-                Some(map_and_unpack_readback(
-                    &self.device,
-                    if full.is_some() { None } else { sub_idx },
-                    self.sink_readback.as_ref().expect("sink_readback"),
-                )?)
-            } else {
-                None
-            };
-            (full, sink)
+        let mut pending_sub = sub_idx;
+        let bgra_full = if req.readback_bgra {
+            Some(map_and_unpack_readback(
+                &self.device,
+                pending_sub.take(),
+                self.full_readback.as_ref().expect("full_readback"),
+            )?)
         } else {
-            (None, None)
+            None
+        };
+        let bgra_sink = if req.readback_sink_size.is_some() {
+            Some(map_and_unpack_readback(
+                &self.device,
+                pending_sub.take(),
+                self.sink_readback.as_ref().expect("sink_readback"),
+            )?)
+        } else {
+            None
+        };
+        let bgra_assist = if req.readback_assist {
+            Some(
+                map_and_unpack_readback(
+                    &self.device,
+                    pending_sub.take(),
+                    self.assist_readback.as_ref().expect("assist_readback"),
+                )?
+                .2,
+            )
+        } else {
+            None
         };
         let readback_ms = t_rb.elapsed().as_secs_f32() * 1000.0;
 
@@ -1022,10 +1056,37 @@ impl GpuProcessor {
             shared_preview,
             bgra_full,
             bgra_sink,
+            bgra_assist,
             decode_ms,
             gpu_ms,
             readback_ms,
         })
+    }
+
+    /// Renders a compact off-screen PNG swatch for a preset's effect chain (`128x72` default).
+    pub fn render_preset_swatch_png(
+        &mut self,
+        frame: &Frame,
+        effects: &EffectChainSpec,
+        sw_controls: SoftwareControls,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<u8>> {
+        let mut clean_fx = effects.clone();
+        clean_fx.split_compare = false;
+        let out = self.process(ProcessRequest {
+            frame,
+            effects: &clean_fx,
+            sw_controls,
+            zebra_enabled: false,
+            readback_bgra: false,
+            readback_sink_size: Some((w.max(16) & !1, h.max(16) & !1)),
+            readback_assist: false,
+        })?;
+        let (sw, sh, bgra) = out
+            .bgra_sink
+            .ok_or_else(|| anyhow::anyhow!("missing swatch readback"))?;
+        encode_bgra_png(&bgra, sw, sh)
     }
 
     fn encode_bgra_readback(
@@ -1046,8 +1107,8 @@ impl GpuProcessor {
             swap_rb: 0,
             uv_scale_x,
             uv_scale_y,
-            _pad0: 0.0,
-            _pad1: 0.0,
+            zebra_enabled: 0,
+            time_s: 0.0,
         };
         let blit_ubuf = self
             .device
@@ -2038,6 +2099,114 @@ pub fn full_effects_catalog(user_shaders: &[ParsedUserShader]) -> Vec<EffectMeta
     all
 }
 
+/// Encodes BGRA8 pixels into compact PNG bytes (used for off-screen preset preview swatches).
+pub fn encode_bgra_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    use image::ImageEncoder as _;
+    let mut rgba = vec![0u8; bgra.len()];
+    for (src, dst) in bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+    let mut out = Vec::with_capacity((width * height) as usize);
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+        .context("failed encoding preset swatch PNG")?;
+    Ok(out)
+}
+
+/// Computes a 32-bin normalized luminance histogram (`0..=255`) from BGRA8 pixels (`< 0.05 ms` on 64x36).
+pub fn compute_luma_histogram_bgra(bgra: &[u8]) -> [u8; 32] {
+    let mut counts = [0u32; 32];
+    for px in bgra.as_chunks::<4>().0 {
+        let b = f32::from(px[0]);
+        let g = f32::from(px[1]);
+        let r = f32::from(px[2]);
+        let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 255.0);
+        let bin = ((y / 256.0) * 32.0).min(31.0) as usize;
+        counts[bin] += 1;
+    }
+    let peak = counts.iter().copied().max().unwrap_or(1).max(1);
+    let mut out = [0u8; 32];
+    for (i, &c) in counts.iter().enumerate() {
+        out[i] = ((u64::from(c) * 255) / u64::from(peak)).min(255) as u8;
+    }
+    out
+}
+
+/// Gray-World 1-click Auto White Balance estimator returning `(temperature, tint)` offsets
+/// calibrated directly to `color_grade`'s WGSL shader (`r += temp*0.15; b -= temp*0.15; g += tint*0.12`).
+pub fn compute_gray_world_wb_bgra(bgra: &[u8]) -> Option<(f32, f32)> {
+    let mut r_sum = 0.0f64;
+    let mut g_sum = 0.0f64;
+    let mut b_sum = 0.0f64;
+    let mut n = 0u64;
+
+    for px in bgra.as_chunks::<4>().0 {
+        let b = f64::from(px[0]) / 255.0;
+        let g = f64::from(px[1]) / 255.0;
+        let r = f64::from(px[2]) / 255.0;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // Ignore crushed shadows and clipped highlights so lamps/walls don't skew balance.
+        if (0.08..=0.92).contains(&luma) {
+            r_sum += r;
+            g_sum += g;
+            b_sum += b;
+            n += 1;
+        }
+    }
+    if n < 16 {
+        return None;
+    }
+    let nf = n as f64;
+    let r_avg = r_sum / nf;
+    let g_avg = g_sum / nf;
+    let b_avg = b_sum / nf;
+    let gray = (r_avg + g_avg + b_avg) / 3.0;
+
+    // Solve: (r_avg + temp*0.15) - (b_avg - temp*0.15) = 0  => temp = (b_avg - r_avg) / 0.30
+    // Solve: g_avg + tint*0.12 = gray                       => tint = (gray - g_avg) / 0.12
+    let temp = ((b_avg - r_avg) / 0.30).clamp(-0.85, 0.85) as f32;
+    let tint = ((gray - g_avg) / 0.12).clamp(-0.85, 0.85) as f32;
+    Some(((temp * 50.0).round() / 50.0, (tint * 50.0).round() / 50.0))
+}
+
+/// Generates a compact synthetic YUYV studio gradient frame for rendering preset preview swatches
+/// when no live camera frame is available yet.
+pub fn make_studio_reference_frame(width: u32, height: u32) -> Frame {
+    use lecam_core::{ColorInfo, ColorRange, ColorSpace, FrameFormat, PooledBuf};
+    let w = (width.max(16) & !1) as usize;
+    let h = (height.max(16) & !1) as usize;
+    let mut yuyv = Vec::with_capacity(w * h * 2);
+    for row in 0..h {
+        let vf = row as f32 / (h.max(1) as f32);
+        for col in (0..w).step_by(2) {
+            let hf = col as f32 / (w.max(1) as f32);
+            let y = (42.0 + hf * 165.0 + (1.0 - vf) * 28.0).clamp(16.0, 235.0) as u8;
+            let u = (96.0 + (1.0 - hf) * 54.0).clamp(16.0, 240.0) as u8;
+            let v = (108.0 + vf * 46.0).clamp(16.0, 240.0) as u8;
+            yuyv.extend_from_slice(&[y, u, y, v]);
+        }
+    }
+    let mut fmt = FrameFormat::new(PixelFormat::Yuyv, w as u32, h as u32, 30);
+    fmt.colorspace = ColorInfo {
+        space: ColorSpace::Bt601,
+        range: ColorRange::Limited,
+    };
+    Frame {
+        format: fmt,
+        data: PooledBuf::from_vec_unpooled(yuyv),
+        ts: std::time::Duration::ZERO,
+        seq: 0,
+    }
+}
+
 pub fn default_shaders_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         PathBuf::from(xdg).join("lecam").join("shaders")
@@ -2149,14 +2318,17 @@ mod tests {
                 frame: &frame,
                 effects: &chain,
                 sw_controls: SoftwareControls::default(),
+                zebra_enabled: false,
                 readback_bgra: true,
                 readback_sink_size: Some((8, 8)),
+                readback_assist: true,
             })
             .expect("gpu process");
 
         let (rw, rh, bgra) = out.bgra_full.expect("full readback");
         assert_eq!((rw, rh), (16, 16));
         assert!(bgra[0] >= 250 && bgra[1] >= 250 && bgra[2] >= 250 && bgra[3] == 255);
+        assert_eq!(out.bgra_assist.as_ref().map(Vec::len), Some(64 * 36 * 4));
 
         let (sw, sh, scaled) = out.bgra_sink.expect("scaled sink readback");
         assert_eq!((sw, sh), (8, 8));
@@ -2188,12 +2360,30 @@ mod tests {
                 frame: &grey_frame,
                 effects: &sepia_chain,
                 sw_controls: SoftwareControls::default(),
+                zebra_enabled: true,
                 readback_bgra: true,
                 readback_sink_size: None,
+                readback_assist: false,
             })
             .expect("sepia process");
         let (_, _, s_bgra) = sepia_out.bgra_full.unwrap();
         let (b, _g, r) = (s_bgra[0], s_bgra[1], s_bgra[2]);
         assert!(r > b, "sepia should boost R ({r}) above B ({b})");
+    }
+
+    #[test]
+    fn histogram_and_gray_world_wb_behave_accurately() {
+        // Cool blue-cast midtone BGRA image (B=180, G=128, R=100) -> positive temperature warms it
+        let mut cool = Vec::with_capacity(64 * 4);
+        for _ in 0..64 {
+            cool.extend_from_slice(&[180, 128, 100, 255]);
+        }
+        let hist = compute_luma_histogram_bgra(&cool);
+        assert_eq!(hist.iter().copied().max(), Some(255));
+        let (temp, _tint) = compute_gray_world_wb_bgra(&cool).expect("wb estimate");
+        assert!(
+            temp > 0.5,
+            "cool cast should produce positive warm temp: {temp}"
+        );
     }
 }

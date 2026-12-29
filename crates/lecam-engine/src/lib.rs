@@ -16,23 +16,24 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use lecam_capture::{
     CaptureBackend, CaptureDevice, CaptureEvent, CompositeCaptureBackend, PHONE_LINK_DEVICE_ID,
     PhoneLinkHub, PhoneLinkServer, RTMP_INGEST_DEVICE_ID, RtmpIngestHub, RtmpIngestServer,
-    StreamHandle, is_adb_available,
+    SCREEN_CAST_DEVICE_ID, StreamHandle, is_adb_available,
 };
 use lecam_config::{
     AppSettings, ConfigStore, DeviceConfig, DevicePreset, Profile, default_preset_id_for_profile,
 };
 use lecam_core::{
     AudioSourceInfo, ControlDesc, ControlFlags, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta,
-    FormatCaps, Frame, FrameFormat, NetworkCameraSpec, PhoneLinkState, PipelineStats, RecordSpec,
-    RecordingState, RtmpIngestState, SW_CTRL_BRIGHTNESS, SW_CTRL_PAN, SW_CTRL_TILT,
-    SW_CTRL_WB_TEMP, SW_CTRL_ZOOM, SnapshotSpec, VcamSpec, VcamState, choose_preferred_format,
-    is_software_control_id, slugify_control_name, sort_preset_controls,
-    validate_network_stream_url,
+    EffectNodeSpec, FormatCaps, Frame, FrameFormat, NetworkCameraSpec, ParamValue, PhoneLinkState,
+    PipelineStats, RecordSpec, RecordingState, RtmpIngestState, SW_CTRL_BRIGHTNESS, SW_CTRL_PAN,
+    SW_CTRL_TILT, SW_CTRL_WB_TEMP, SW_CTRL_ZOOM, SnapshotSpec, VcamSpec, VcamState,
+    VirtualSourceKind, VirtualSourceSpec, choose_preferred_format, is_software_control_id,
+    slugify_control_name, sort_preset_controls, validate_network_stream_url,
 };
 use lecam_gpu::{
     GpuBlitter, GpuInit, GpuProcessor, MjpegDecoder, ProcessRequest, SharedGpuFrame,
-    SoftwareControls, UserShaderWatcher, bgra_to_nv12, bgra_to_yuyv, cpu_frame_to_bgra,
-    full_effects_catalog,
+    SoftwareControls, UserShaderWatcher, bgra_to_nv12, bgra_to_yuyv, builtin_effects_catalog,
+    compute_gray_world_wb_bgra, compute_luma_histogram_bgra, cpu_frame_to_bgra, encode_bgra_png,
+    full_effects_catalog, make_studio_reference_frame,
 };
 use lecam_output::{
     GstRecorder, MicLevelMonitor, MicNoiseFilter, PipeWireNegotiatedFormat, PipeWireVirtualCam,
@@ -114,13 +115,26 @@ pub enum Command {
     OpenDevice(DeviceId),
     CloseDevice,
     SetFormat(FrameFormat),
-    MeasureActualFps { seconds: u32 },
-    SetControl { id: u32, value: i64 },
-    ResetControl { id: u32 },
+    MeasureActualFps {
+        seconds: u32,
+    },
+    SetControl {
+        id: u32,
+        value: i64,
+    },
+    ResetControl {
+        id: u32,
+    },
     ResetAllControls,
-    SavePreset { name: String },
-    ApplyPreset { preset_id: String },
-    DeletePreset { preset_id: String },
+    SavePreset {
+        name: String,
+    },
+    ApplyPreset {
+        preset_id: String,
+    },
+    DeletePreset {
+        preset_id: String,
+    },
     SaveProfile(Profile),
     ActivateProfile(Option<String>),
     DeleteProfile(String),
@@ -134,13 +148,30 @@ pub enum Command {
     RefreshLoopbackDevices,
     UpdateRecordSpec(RecordSpec),
     SetMicMonitorActive(bool),
-    AddNetworkCamera { name: String, url: String },
-    RemoveNetworkCamera { id: String },
+    AddNetworkCamera {
+        name: String,
+        url: String,
+    },
+    RemoveNetworkCamera {
+        id: String,
+    },
     StartPhoneLink,
     StopPhoneLink,
     SetPhoneLinkUsbReverse(bool),
     StartRtmpIngest,
     StopRtmpIngest,
+    AddVirtualSource {
+        name: String,
+        kind: VirtualSourceKind,
+    },
+    RemoveVirtualSource {
+        id: String,
+    },
+    OpenScreenCast,
+    SetZebraEnabled(bool),
+    SetHistogramEnabled(bool),
+    AutoWhiteBalance,
+    GeneratePresetSwatches,
     GpuReset(GpuInit),
     Shutdown,
 }
@@ -189,8 +220,11 @@ pub enum Event {
     VcamStateChanged(VcamState),
     AudioSourcesChanged(Vec<AudioSourceInfo>),
     NetworkCamerasChanged(Vec<NetworkCameraSpec>),
+    VirtualSourcesChanged(Vec<VirtualSourceSpec>),
     PhoneLinkStateChanged(PhoneLinkState),
     RtmpIngestStateChanged(RtmpIngestState),
+    HistogramUpdated(Vec<u8>),
+    PresetSwatchesReady(Vec<(String, Vec<u8>)>),
     Stats(PipelineStats),
     InfoMessage(String),
     Error(String),
@@ -237,17 +271,15 @@ impl EngineHandle {
         let join = thread::Builder::new()
             .name("lecam-engine".to_owned())
             .spawn(move || {
-                let initial_net = store
-                    .load_settings()
-                    .ok()
-                    .map(|s| s.network_cameras)
-                    .unwrap_or_default();
-                let network_cameras = Arc::new(RwLock::new(initial_net));
+                let saved_settings = store.load_settings().unwrap_or_default();
+                let network_cameras = Arc::new(RwLock::new(saved_settings.network_cameras));
+                let virtual_sources = Arc::new(RwLock::new(saved_settings.virtual_sources));
                 let phone_hub = PhoneLinkHub::new();
                 let rtmp_hub = RtmpIngestHub::new();
                 let backend = Box::new(CompositeCaptureBackend::with_network_and_phone(
                     opts.include_synthetic_camera,
                     Arc::clone(&network_cameras),
+                    Arc::clone(&virtual_sources),
                     phone_hub.clone(),
                     rtmp_hub.clone(),
                 ));
@@ -261,6 +293,7 @@ impl EngineHandle {
                     evt_tx,
                     preview_worker,
                     network_cameras,
+                    virtual_sources,
                     phone_hub,
                     rtmp_hub,
                 );
@@ -361,12 +394,17 @@ struct EngineWorker {
     session: Option<ActiveSession>,
     warm_device: Option<WarmDevice>,
     network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
+    virtual_sources: Arc<RwLock<Vec<VirtualSourceSpec>>>,
     phone_hub: PhoneLinkHub,
     phone_server: Option<PhoneLinkServer>,
     last_phone_clients: u32,
     rtmp_hub: RtmpIngestHub,
     rtmp_server: Option<RtmpIngestServer>,
     last_rtmp_publishers: u32,
+    zebra_enabled: bool,
+    histogram_enabled: bool,
+    last_histogram_at: Instant,
+    pending_auto_wb: bool,
 
     pending_snap: Option<PendingSnapshots>,
     fps_measure: Option<FpsMeasurement>,
@@ -401,6 +439,7 @@ impl EngineWorker {
         evt_tx: Sender<Event>,
         preview: PreviewMailbox,
         network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
+        virtual_sources: Arc<RwLock<Vec<VirtualSourceSpec>>>,
         phone_hub: PhoneLinkHub,
         rtmp_hub: RtmpIngestHub,
     ) -> Self {
@@ -421,6 +460,8 @@ impl EngineWorker {
         }
 
         let vcam_spec = settings.vcam.clone();
+        let zebra_enabled = settings.show_zebras;
+        let histogram_enabled = settings.show_histogram;
 
         let mut worker = Self {
             backend,
@@ -446,12 +487,17 @@ impl EngineWorker {
             session: None,
             warm_device: None,
             network_cameras,
+            virtual_sources,
             phone_hub,
             phone_server: None,
             last_phone_clients: 0,
             rtmp_hub,
             rtmp_server: None,
             last_rtmp_publishers: 0,
+            zebra_enabled,
+            histogram_enabled,
+            last_histogram_at: Instant::now(),
+            pending_auto_wb: false,
             pending_snap: None,
             fps_measure: None,
             recorder: None,
@@ -479,6 +525,9 @@ impl EngineWorker {
         worker.emit(Event::AudioSourcesChanged(enumerate_audio_sources()));
         worker.emit(Event::NetworkCamerasChanged(
             worker.settings.network_cameras.clone(),
+        ));
+        worker.emit(Event::VirtualSourcesChanged(
+            worker.settings.virtual_sources.clone(),
         ));
         worker.emit(Event::PhoneLinkStateChanged(PhoneLinkState {
             adb_available: is_adb_available(),
@@ -750,6 +799,23 @@ impl EngineWorker {
             Command::SetPhoneLinkUsbReverse(enable) => self.set_phone_link_usb_reverse(enable),
             Command::StartRtmpIngest => self.start_rtmp_ingest(),
             Command::StopRtmpIngest => self.stop_rtmp_ingest(),
+            Command::AddVirtualSource { name, kind } => self.add_virtual_source(name, kind),
+            Command::RemoveVirtualSource { id } => self.remove_virtual_source(&id),
+            Command::OpenScreenCast => self.open_device(DeviceId::new(SCREEN_CAST_DEVICE_ID)),
+            Command::SetZebraEnabled(on) => {
+                self.zebra_enabled = on;
+                self.settings.show_zebras = on;
+                self.save_settings_if_enabled();
+            }
+            Command::SetHistogramEnabled(on) => {
+                self.histogram_enabled = on;
+                self.settings.show_histogram = on;
+                self.save_settings_if_enabled();
+            }
+            Command::AutoWhiteBalance => {
+                self.pending_auto_wb = true;
+            }
+            Command::GeneratePresetSwatches => self.generate_preset_swatches(),
             Command::GpuReset(init) => match GpuProcessor::new(init) {
                 Ok(mut proc) => {
                     if let Some(w) = &self.shader_watcher {
@@ -939,6 +1005,165 @@ impl EngineWorker {
         self.last_rtmp_publishers = 0;
         self.emit(Event::RtmpIngestStateChanged(RtmpIngestState::default()));
         self.refresh_devices();
+    }
+
+    fn add_virtual_source(&mut self, name: String, kind: VirtualSourceKind) {
+        let clean_name = if name.trim().is_empty() {
+            match &kind {
+                VirtualSourceKind::ImageFile { path } => path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Image Source")
+                    .to_owned(),
+                VirtualSourceKind::VideoFile { path, .. } => path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Video Source")
+                    .to_owned(),
+                VirtualSourceKind::ScreenCast => "Screen / Window Share".to_owned(),
+            }
+        } else {
+            name.trim().to_owned()
+        };
+        let base_slug = {
+            let s = slugify_control_name(&clean_name);
+            if s.is_empty() { "vsrc".to_owned() } else { s }
+        };
+        let mut id = base_slug.clone();
+        let mut n = 2usize;
+        while self.settings.virtual_sources.iter().any(|v| v.id == id) {
+            id = format!("{base_slug}_{n}");
+            n += 1;
+        }
+        let spec = VirtualSourceSpec {
+            id,
+            name: clean_name,
+            kind,
+        };
+        let dev_id = spec.device_id();
+        self.settings.virtual_sources.push(spec);
+        *self.virtual_sources.write() = self.settings.virtual_sources.clone();
+        self.save_settings_if_enabled();
+        self.emit(Event::VirtualSourcesChanged(
+            self.settings.virtual_sources.clone(),
+        ));
+        self.refresh_devices();
+        self.open_device(dev_id);
+    }
+
+    fn remove_virtual_source(&mut self, id: &str) {
+        let target_dev_id = DeviceId::new(format!("vsrc-{id}"));
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.device.info().id == target_dev_id)
+        {
+            self.close_current_device(false);
+        }
+        self.settings.virtual_sources.retain(|v| v.id != id);
+        *self.virtual_sources.write() = self.settings.virtual_sources.clone();
+        self.save_settings_if_enabled();
+        self.emit(Event::VirtualSourcesChanged(
+            self.settings.virtual_sources.clone(),
+        ));
+        self.refresh_devices();
+    }
+
+    fn apply_auto_white_balance(&mut self, bgra: &[u8]) {
+        let Some((temp, tint)) = compute_gray_world_wb_bgra(bgra) else {
+            self.emit(Event::Error(
+                "Auto WB needs a midtone scene (avoid pure black or clipped white).".to_owned(),
+            ));
+            return;
+        };
+        let updated_chain = if let Some(sess) = self.session.as_mut() {
+            if let Some(node) = sess
+                .config
+                .last_effects
+                .nodes
+                .iter_mut()
+                .find(|n| n.effect_id == "color_grade")
+            {
+                node.enabled = true;
+                node.params
+                    .insert("temperature".to_owned(), ParamValue::Float(temp));
+                node.params
+                    .insert("tint".to_owned(), ParamValue::Float(tint));
+            } else if let Some(meta) = builtin_effects_catalog()
+                .into_iter()
+                .find(|m| m.id == "color_grade")
+            {
+                let next_id = sess
+                    .config
+                    .last_effects
+                    .nodes
+                    .iter()
+                    .map(|n| n.instance_id)
+                    .max()
+                    .unwrap_or(100)
+                    + 1;
+                let mut node = EffectNodeSpec::new(next_id, &meta);
+                node.params
+                    .insert("temperature".to_owned(), ParamValue::Float(temp));
+                node.params
+                    .insert("tint".to_owned(), ParamValue::Float(tint));
+                sess.config.last_effects.nodes.insert(0, node);
+            }
+            let _ = self.store.save_device(&sess.config);
+            Some(sess.config.last_effects.clone())
+        } else {
+            None
+        };
+        if let Some(chain) = updated_chain {
+            self.emit(Event::EffectsChainChanged(chain));
+            self.emit(Event::InfoMessage(format!(
+                "Auto WB applied (temp {temp:+.2}, tint {tint:+.2})"
+            )));
+        }
+    }
+
+    fn generate_preset_swatches(&mut self) {
+        let Some(sess) = self.session.as_ref() else {
+            return;
+        };
+        let presets: Vec<(String, EffectChainSpec)> = sess
+            .config
+            .presets
+            .values()
+            .map(|p| (p.id.clone(), p.effects.clone()))
+            .collect();
+        if presets.is_empty() {
+            return;
+        }
+        let sw_controls = sess.sw_controls;
+        let base_frame = self
+            .latest_frame
+            .lock()
+            .clone()
+            .unwrap_or_else(|| make_studio_reference_frame(160, 90));
+
+        let mut swatches: Vec<(String, Vec<u8>)> = Vec::with_capacity(presets.len());
+        if let Some(gpu) = self.gpu.as_mut() {
+            for (id, fx) in presets {
+                if let Ok(png) =
+                    gpu.render_preset_swatch_png(&base_frame, &fx, sw_controls, 128, 72)
+                {
+                    swatches.push((id, png));
+                }
+            }
+        } else {
+            let mut bgra = Vec::new();
+            if let Ok((w, h)) = cpu_frame_to_bgra(&mut self.cpu_decoder, &base_frame, &mut bgra)
+                && let Ok(png) = encode_bgra_png(&bgra, w, h)
+            {
+                for (id, _) in presets {
+                    swatches.push((id, png.clone()));
+                }
+            }
+        }
+        if !swatches.is_empty() {
+            self.emit(Event::PresetSwatchesReady(swatches));
+        }
     }
 
     /// Starts or stops the live microphone level monitor strictly on demand so LeCam never
@@ -1664,6 +1889,9 @@ impl EngineWorker {
 
         let need_cpu_preview = self.ui_blitter.is_none();
         let readback_bgra = need_cpu_preview || (snap_due && snap_wants_effects);
+        let hist_due = self.histogram_enabled
+            && self.last_histogram_at.elapsed() >= Duration::from_millis(100);
+        let readback_assist = hist_due || self.pending_auto_wb;
 
         // Process on GPU when available, otherwise use CPU fast-path
         if let Some(gpu) = self.gpu.as_mut() {
@@ -1671,8 +1899,10 @@ impl EngineWorker {
                 frame: &frame,
                 effects: &effects,
                 sw_controls,
+                zebra_enabled: self.zebra_enabled,
                 readback_bgra,
                 readback_sink_size: sink_size,
+                readback_assist,
             }) {
                 Ok(out) => {
                     self.ema_decode_ms = ema(self.ema_decode_ms, out.decode_ms);
@@ -1700,6 +1930,17 @@ impl EngineWorker {
                     if let Some((sw, sh, ref sink_bgra)) = out.bgra_sink {
                         self.fanout_cpu_sinks(sink_bgra, sw, sh, frame.ts);
                     }
+                    if let Some(ref assist_bgra) = out.bgra_assist {
+                        if hist_due {
+                            self.last_histogram_at = Instant::now();
+                            let bins = compute_luma_histogram_bgra(assist_bgra);
+                            self.emit(Event::HistogramUpdated(bins.to_vec()));
+                        }
+                        if self.pending_auto_wb {
+                            self.pending_auto_wb = false;
+                            self.apply_auto_white_balance(assist_bgra);
+                        }
+                    }
                     self.output_in_window += 1;
                     self.update_latency_ema(frame.ts);
                     return;
@@ -1718,6 +1959,16 @@ impl EngineWorker {
             self.ema_decode_ms = ema(self.ema_decode_ms, dec_ms);
             self.ema_gpu_ms = 0.0;
             self.ema_readback_ms = 0.0;
+
+            if hist_due {
+                self.last_histogram_at = Instant::now();
+                let bins = compute_luma_histogram_bgra(&bgra);
+                self.emit(Event::HistogramUpdated(bins.to_vec()));
+            }
+            if self.pending_auto_wb {
+                self.pending_auto_wb = false;
+                self.apply_auto_white_balance(&bgra);
+            }
 
             if snap_due {
                 let tuple = (w, h, bgra.clone());

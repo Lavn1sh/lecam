@@ -12,7 +12,7 @@ use gpui_kit::{
     *,
 };
 use lecam_capture::{PHONE_LINK_DEVICE_ID, QrMatrix, RTMP_INGEST_DEVICE_ID};
-use lecam_core::DeviceId;
+use lecam_core::{DeviceId, VirtualSourceKind};
 use lecam_engine::Command;
 
 use crate::{
@@ -25,6 +25,7 @@ pub(crate) enum PhoneModalTab {
     QrLink,
     LarixRtmp,
     NetworkStream,
+    VirtualSources,
 }
 
 impl LeCamApp {
@@ -112,6 +113,20 @@ impl LeCamApp {
                 let b = if sel { b.primary() } else { b.ghost() };
                 b.on_click(cx.listener(|this, _, _, cx| {
                     this.phone_modal_tab = PhoneModalTab::NetworkStream;
+                    cx.notify();
+                }))
+            })
+            .child({
+                let sel = active_tab == PhoneModalTab::VirtualSources;
+                let b = Button::new("pm-tab-vsrc")
+                    .small()
+                    .flex_1()
+                    .icon(IconName::Monitor)
+                    .label("Virtual")
+                    .selected(sel);
+                let b = if sel { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(|this, _, _, cx| {
+                    this.phone_modal_tab = PhoneModalTab::VirtualSources;
                     cx.notify();
                 }))
             });
@@ -719,6 +734,222 @@ impl LeCamApp {
                     )
                     .into_any_element()
             }
+            PhoneModalTab::VirtualSources => {
+                let saved = self.virtual_sources.clone();
+                let saved_rows: Vec<AnyElement> = saved
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, spec)| {
+                        let dev_id = spec.device_id();
+                        let is_active = self.active_device.as_ref().is_some_and(|d| d.id == dev_id);
+                        let rm_id = spec.id.clone();
+                        let (icon, subtitle) = match &spec.kind {
+                            VirtualSourceKind::ImageFile { path } => {
+                                (IconName::Image, path.display().to_string())
+                            }
+                            VirtualSourceKind::VideoFile { path, .. } => {
+                                (IconName::Film, format!("Looping · {}", path.display()))
+                            }
+                            VirtualSourceKind::ScreenCast => {
+                                (IconName::Monitor, "Portal screen share".to_owned())
+                            }
+                        };
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .p_2()
+                            .rounded_lg()
+                            .bg(well_bg)
+                            .border_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Icon::new(icon).small().text_color(muted))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .v_flex()
+                                            .gap_0p5()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .truncate()
+                                                    .child(spec.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(subtitle),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child({
+                                        let b = Button::new(("vsrc-open", i))
+                                            .xsmall()
+                                            .label(if is_active { "Active" } else { "Open" })
+                                            .disabled(is_active);
+                                        let b = if is_active { b.primary() } else { b.outline() };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.engine.send(Command::OpenDevice(dev_id.clone()));
+                                            this.phone_modal_open = false;
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child(
+                                        Button::new(("vsrc-del", i))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Trash)
+                                            .tooltip("Remove virtual source")
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.engine.send(Command::RemoveVirtualSource {
+                                                    id: rm_id.clone(),
+                                                });
+                                            })),
+                                    ),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .v_flex()
+                    .gap_3()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(well_bg)
+                            .border_1()
+                            .border_color(border)
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .child(Icon::new(IconName::Monitor).xsmall())
+                                            .child("Screen / Window Capture"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Share any monitor or window on Wayland & X11 through LeCam's effects and virtual camera."),
+                                    ),
+                            )
+                            .child(
+                                Button::new("vsrc-pick-screen")
+                                    .small()
+                                    .primary()
+                                    .icon(IconName::Monitor)
+                                    .label("Pick Screen")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.engine.send(Command::OpenScreenCast);
+                                        this.phone_modal_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Add a static image (slides / LUT calibration) or looping video file as a camera input:"),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("vsrc-add-image")
+                                            .small()
+                                            .flex_1()
+                                            .outline()
+                                            .icon(IconName::Image)
+                                            .label("Add Image Source…")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.browse_virtual_image_source(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("vsrc-add-video")
+                                            .small()
+                                            .flex_1()
+                                            .outline()
+                                            .icon(IconName::Film)
+                                            .label("Add Looping Video…")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.browse_virtual_video_source(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(!saved_rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(border)
+                                .v_flex()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(muted)
+                                        .child("Saved virtual sources"),
+                                )
+                                .children(saved_rows),
+                        )
+                    })
+                    .child(
+                        div().h_flex().justify_end().child(
+                            Button::new("pm-done-vsrc")
+                                .small()
+                                .ghost()
+                                .label("Close")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_phone_modal(cx);
+                                })),
+                        ),
+                    )
+                    .into_any_element()
+            }
         };
 
         div()
@@ -737,7 +968,7 @@ impl LeCamApp {
             )
             .child(
                 div()
-                    .w(px(520.0))
+                    .w(px(560.0))
                     .max_w_full()
                     .overflow_hidden()
                     .p_5()
@@ -765,7 +996,7 @@ impl LeCamApp {
                                     .text_sm()
                                     .font_semibold()
                                     .child(Icon::new(IconName::Smartphone).small())
-                                    .child("Phone & Network Cameras"),
+                                    .child("Phone, Network & Virtual Sources"),
                             )
                             .child(
                                 Button::new("pm-close-x")
