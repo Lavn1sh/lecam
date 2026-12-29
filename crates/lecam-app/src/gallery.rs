@@ -182,7 +182,7 @@ pub fn scan_recent_captures(
     let mut items = Vec::new();
     collect_dir(
         pictures_dir,
-        &["png", "jpg", "jpeg", "webp"],
+        &["png", "jpg", "jpeg", "webp", "avif"],
         MediaKind::Photo,
         &mut items,
     );
@@ -471,9 +471,10 @@ impl LeCamApp {
                     })),
             );
 
-        // Main preview area: full GPU image lightbox for Photos, clean Play/Folder card for Videos
+        // Main preview area: full GPU image lightbox for Photos (PNG/JPEG/WebP), clean system-viewer
+        // card for Videos and AVIF photos (encoded via pure-Rust ravif without dav1d decoder)
         let stage_body: AnyElement = match &active_item {
-            Some(item) if item.kind == MediaKind::Photo => {
+            Some(item) if item.kind == MediaKind::Photo && item.extension_upper() != "AVIF" => {
                 let can_prev = selected_idx > 0;
                 let can_next = selected_idx + 1 < total;
                 div()
@@ -539,6 +540,7 @@ impl LeCamApp {
                 let p_folder = item.path.clone();
                 let can_prev = selected_idx > 0;
                 let can_next = selected_idx + 1 < total;
+                let is_video = item.kind == MediaKind::Video;
                 div()
                     .relative()
                     .flex_1()
@@ -560,7 +562,14 @@ impl LeCamApp {
                             .items_center()
                             .justify_center()
                             .text_color(primary)
-                            .child(Icon::new(IconName::Film).large()),
+                            .child(
+                                Icon::new(if is_video {
+                                    IconName::Film
+                                } else {
+                                    IconName::Image
+                                })
+                                .large(),
+                            ),
                     )
                     .child(
                         div()
@@ -570,9 +579,15 @@ impl LeCamApp {
                             .child(item.file_name.clone()),
                     )
                     .child(div().text_xs().text_color(rgb(0xa8a29e)).child(format!(
-                        "{} video · {} — opens in your system media player",
+                        "{} {} · {} — opens in your system {}",
                         item.extension_upper(),
-                        item.size_label()
+                        if is_video { "video" } else { "image" },
+                        item.size_label(),
+                        if is_video {
+                            "media player"
+                        } else {
+                            "image viewer"
+                        }
                     )))
                     .child(
                         div()
@@ -582,8 +597,12 @@ impl LeCamApp {
                             .child(
                                 Button::new("gal-vid-play")
                                     .primary()
-                                    .icon(IconName::Play)
-                                    .label("Play video")
+                                    .icon(if is_video {
+                                        IconName::Play
+                                    } else {
+                                        IconName::ExternalLink
+                                    })
+                                    .label(if is_video { "Play video" } else { "Open image" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Err(err) = open_path_externally(&p_play) {
                                             this.show_toast(

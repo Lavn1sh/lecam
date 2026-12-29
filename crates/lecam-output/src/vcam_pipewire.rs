@@ -1,4 +1,5 @@
 use std::{
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -10,7 +11,7 @@ use std::{
 use anyhow::Result;
 use parking_lot::Mutex;
 
-use crate::vcam_loopback::{generate_paused_bgra_frame, generate_paused_yuyv_frame};
+use crate::vcam_loopback::{build_paused_bgra_frame, build_paused_yuyv_frame};
 
 /// Active pixel format negotiated by a connected PipeWire consumer.
 /// When `Idle` (no consumer streaming), `lecam-engine` skips GPU→CPU readback and color
@@ -41,6 +42,7 @@ struct SharedPwFrame {
     bgra: Vec<u8>,
     yuyv: Vec<u8>,
     nv12: Vec<u8>,
+    paused_image_path: Option<PathBuf>,
     paused_bgra: Option<Vec<u8>>,
     paused_yuyv: Option<Vec<u8>>,
     paused_nv12: Option<Vec<u8>>,
@@ -70,8 +72,9 @@ impl SharedPwFrame {
     fn ensure_paused_yuyv(&mut self) -> &[u8] {
         let w = self.width;
         let h = self.height;
+        let custom = self.paused_image_path.clone();
         self.paused_yuyv
-            .get_or_insert_with(|| generate_paused_yuyv_frame(w, h))
+            .get_or_insert_with(|| build_paused_yuyv_frame(w, h, custom.as_deref()))
     }
 
     #[cfg(feature = "pipewire")]
@@ -79,9 +82,10 @@ impl SharedPwFrame {
         let w = self.width;
         let h = self.height;
         if self.paused_nv12.is_none() {
+            let custom = self.paused_image_path.clone();
             let yuyv = self
                 .paused_yuyv
-                .get_or_insert_with(|| generate_paused_yuyv_frame(w, h));
+                .get_or_insert_with(|| build_paused_yuyv_frame(w, h, custom.as_deref()));
             let nv12 = yuyv_to_nv12(yuyv, w, h);
             self.paused_nv12 = Some(nv12);
         }
@@ -92,8 +96,9 @@ impl SharedPwFrame {
     fn ensure_paused_bgra(&mut self) -> &[u8] {
         let w = self.width;
         let h = self.height;
+        let custom = self.paused_image_path.clone();
         self.paused_bgra
-            .get_or_insert_with(|| generate_paused_bgra_frame(w, h))
+            .get_or_insert_with(|| build_paused_bgra_frame(w, h, custom.as_deref()))
     }
 }
 
@@ -108,7 +113,7 @@ pub struct PipeWireVirtualCam {
 
 impl PipeWireVirtualCam {
     #[cfg(feature = "pipewire")]
-    pub fn start(width: u32, height: u32, fps: u32) -> Result<Self> {
+    pub fn start(width: u32, height: u32, fps: u32, paused_image: Option<&Path>) -> Result<Self> {
         let width = (width & !1).max(64);
         let height = (height & !1).max(64);
         let fps = fps.clamp(5, 120);
@@ -120,6 +125,7 @@ impl PipeWireVirtualCam {
             bgra: Vec::new(),
             yuyv: Vec::new(),
             nv12: Vec::new(),
+            paused_image_path: paused_image.map(Path::to_path_buf),
             paused_bgra: None,
             paused_yuyv: None,
             paused_nv12: None,
@@ -171,13 +177,29 @@ impl PipeWireVirtualCam {
     }
 
     #[cfg(not(feature = "pipewire"))]
-    pub fn start(_width: u32, _height: u32, _fps: u32) -> Result<Self> {
+    pub fn start(
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+        _paused_image: Option<&Path>,
+    ) -> Result<Self> {
         let _ = (
-            generate_paused_bgra_frame,
-            generate_paused_yuyv_frame,
+            build_paused_bgra_frame,
+            build_paused_yuyv_frame,
             Duration::ZERO,
         );
         anyhow::bail!("PipeWire virtual camera support was disabled at compile time")
+    }
+
+    pub fn set_paused_image(&self, paused_image: Option<&Path>) {
+        let next = paused_image.map(Path::to_path_buf);
+        let mut g = self.shared.lock();
+        if g.paused_image_path != next {
+            g.paused_image_path = next;
+            g.paused_bgra = None;
+            g.paused_yuyv = None;
+            g.paused_nv12 = None;
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -665,6 +687,7 @@ mod tests {
             bgra: vec![1; 16 * 16 * 4],
             yuyv: vec![2; 16 * 16 * 2],
             nv12: vec![3; 16 * 16 * 3 / 2],
+            paused_image_path: None,
             paused_bgra: None,
             paused_yuyv: None,
             paused_nv12: None,

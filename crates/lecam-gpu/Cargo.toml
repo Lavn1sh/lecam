@@ -12,6 +12,7 @@ golden = []
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
+image.workspace = true
 lecam-core.workspace = true
 naga.workspace = true
 notify.workspace = true

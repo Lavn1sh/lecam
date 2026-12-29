@@ -21,6 +21,15 @@ pub enum ThemePreference {
     Light,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompositionGuide {
+    #[default]
+    Off,
+    RuleOfThirds,
+    Crosshair,
+    Portrait9x16,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -35,6 +44,8 @@ pub struct AppSettings {
     pub compact_mode: bool,
     #[serde(default)]
     pub show_hud: bool,
+    #[serde(default)]
+    pub composition_guide: CompositionGuide,
     #[serde(default = "default_true")]
     pub panel_open: bool,
     #[serde(default = "default_true")]
@@ -59,6 +70,7 @@ impl Default for AppSettings {
             theme: ThemePreference::Dark,
             compact_mode: false,
             show_hud: false,
+            composition_guide: CompositionGuide::Off,
             panel_open: true,
             keep_running_when_vcam_active: true,
             window_width: None,

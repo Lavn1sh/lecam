@@ -3,6 +3,10 @@ struct BlitParams {
     split_compare: u32,
     split_pos: f32,
     swap_rb: u32,
+    uv_scale_x: f32,
+    uv_scale_y: f32,
+    _pad0: f32,
+    _pad1: f32,
 };
 
 struct VsOut {
@@ -31,7 +35,10 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    var sample_uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let sx = select(params.uv_scale_x, 1.0, params.uv_scale_x <= 0.0);
+    let sy = select(params.uv_scale_y, 1.0, params.uv_scale_y <= 0.0);
+    var sample_uv = (clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)) - vec2<f32>(0.5)) * vec2<f32>(sx, sy) + vec2<f32>(0.5);
+    sample_uv = clamp(sample_uv, vec2<f32>(0.0), vec2<f32>(1.0));
     if (params.mirror_horizontal != 0u) {
         sample_uv.x = 1.0 - sample_uv.x;
     }
@@ -42,7 +49,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             color = textureSampleLevel(raw_tex, linear_sampler, sample_uv, 0.0).rgb;
         }
         if (abs(in.uv.x - params.split_pos) < 0.002) {
-            color = vec3<f32>(0.95, 0.78, 0.22);
+            color = vec3<f32>(0.914, 0.757, 0.424);
         }
     }
 

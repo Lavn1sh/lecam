@@ -209,5 +209,35 @@ pub fn builtin_effects_catalog() -> Vec<EffectMeta> {
             ],
             compile_error: None,
         },
+        EffectMeta {
+            id: "image_overlay".to_owned(),
+            name: "Watermark & Frame Overlay".to_owned(),
+            category: EffectCategory::Geometry,
+            params: vec![
+                ParamDesc {
+                    key: "image_path".to_owned(),
+                    label: "PNG / WebP Image Path".to_owned(),
+                    kind: ParamKind::Path {
+                        extension: "png".to_owned(),
+                    },
+                },
+                choice_param(
+                    "mode",
+                    "Placement",
+                    &["Corner watermark", "Full-frame border"],
+                    0,
+                ),
+                choice_param(
+                    "corner",
+                    "Corner",
+                    &["Bottom-right", "Bottom-left", "Top-right", "Top-left"],
+                    0,
+                ),
+                float_param("scale", "Size", 0.05, 0.75, 0.01, 0.20),
+                float_param("margin", "Margin", 0.0, 0.15, 0.005, 0.03),
+                float_param("opacity", "Opacity", 0.0, 1.0, 0.02, 0.90),
+            ],
+            compile_error: None,
+        },
     ]
 }

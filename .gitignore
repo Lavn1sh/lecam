@@ -10,6 +10,7 @@
 # Local planning and roadmap docs (kept locally, not pushed to GitHub)
 docs/lecam_plan.md
 docs/production_roadmap.md
+docs/feature_sprints_plan.md
 packaging/flatpak/cargo-sources.json
 dist/
 build-flatpak/

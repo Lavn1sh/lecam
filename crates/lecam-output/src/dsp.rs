@@ -155,7 +155,7 @@ impl RnnoiseStereo {
     }
 }
 
-/// Lock-free shared noise-filter parameters so UI slider changes take effect immediately on the
+/// Lock-free shared microphone DSP parameters so UI changes take effect immediately on the
 /// live audio thread without restarting the GStreamer pipeline.
 #[derive(Debug)]
 pub struct SharedNoiseFilterParams {
@@ -163,6 +163,8 @@ pub struct SharedNoiseFilterParams {
     threshold_db: AtomicI32,
     highpass_hz: AtomicU32,
     ratio: AtomicU32,
+    compressor_enabled: AtomicBool,
+    limiter_enabled: AtomicBool,
 }
 
 impl SharedNoiseFilterParams {
@@ -172,6 +174,8 @@ impl SharedNoiseFilterParams {
             threshold_db: AtomicI32::new(filter.threshold_db),
             highpass_hz: AtomicU32::new(filter.highpass_hz),
             ratio: AtomicU32::new(filter.ratio),
+            compressor_enabled: AtomicBool::new(filter.compressor_enabled),
+            limiter_enabled: AtomicBool::new(filter.limiter_enabled),
         })
     }
 
@@ -182,6 +186,10 @@ impl SharedNoiseFilterParams {
         self.highpass_hz
             .store(filter.highpass_hz, Ordering::Relaxed);
         self.ratio.store(filter.ratio, Ordering::Relaxed);
+        self.compressor_enabled
+            .store(filter.compressor_enabled, Ordering::Relaxed);
+        self.limiter_enabled
+            .store(filter.limiter_enabled, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> MicNoiseFilter {
@@ -190,6 +198,8 @@ impl SharedNoiseFilterParams {
             threshold_db: self.threshold_db.load(Ordering::Relaxed),
             highpass_hz: self.highpass_hz.load(Ordering::Relaxed),
             ratio: self.ratio.load(Ordering::Relaxed),
+            compressor_enabled: self.compressor_enabled.load(Ordering::Relaxed),
+            limiter_enabled: self.limiter_enabled.load(Ordering::Relaxed),
         }
     }
 }
@@ -258,21 +268,26 @@ impl BiquadHighPass {
     }
 }
 
-/// Real-time stereo microphone processor: Butterworth HPF + bundled RNNoise AI + hysteresis gate.
+/// Real-time stereo microphone processor: Butterworth HPF + bundled RNNoise AI + hysteresis gate
+/// + soft-knee vocal compressor + `-1 dBFS` brickwall peak limiter.
 pub struct AudioNoiseGate {
     sample_rate: f32,
     hpf: BiquadHighPass,
     #[cfg(feature = "bundled-rnnoise")]
     rnnoise: Option<RnnoiseStereo>,
-    /// Running smoothed peak envelope of the signal.
+    /// Running smoothed peak envelope of the signal (for gate).
     envelope: f32,
-    /// Smoothed linear gain currently applied to output (`floor_gain ..= 1.0`).
+    /// Smoothed linear gain currently applied by gate (`floor_gain ..= 1.0`).
     gain: f32,
     /// Whether the gate is currently latched open (for hysteresis).
     gate_open: bool,
     /// Remaining hold samples before release begins after signal falls below close threshold.
     hold_remaining: u32,
-    was_enabled: bool,
+    /// Smoothed RMS/peak detector for the soft-knee vocal compressor.
+    comp_env: f32,
+    /// Smoothed gain reduction for the `-1 dBFS` brickwall peak limiter.
+    limiter_gain: f32,
+    was_noise_enabled: bool,
 }
 
 impl AudioNoiseGate {
@@ -289,7 +304,9 @@ impl AudioNoiseGate {
             gain: 1.0,
             gate_open: false,
             hold_remaining: 0,
-            was_enabled: false,
+            comp_env: 0.0,
+            limiter_gain: 1.0,
+            was_noise_enabled: false,
         }
     }
 
@@ -301,123 +318,190 @@ impl AudioNoiseGate {
         cfg: MicNoiseFilter,
     ) {
         let channels = channels.max(1);
-        if !cfg.enabled {
-            if self.was_enabled {
-                self.hpf.reset();
-                #[cfg(feature = "bundled-rnnoise")]
-                if let Some(rn) = &mut self.rnnoise {
-                    rn.reset();
-                }
-                self.envelope = 0.0;
-                self.gain = 1.0;
-                self.gate_open = false;
-                self.hold_remaining = 0;
-                self.was_enabled = false;
+        if !cfg.enabled && self.was_noise_enabled {
+            self.hpf.reset();
+            #[cfg(feature = "bundled-rnnoise")]
+            if let Some(rn) = &mut self.rnnoise {
+                rn.reset();
             }
-            return;
+            self.envelope = 0.0;
+            self.gain = 1.0;
+            self.gate_open = false;
+            self.hold_remaining = 0;
+            self.was_noise_enabled = false;
         }
-        self.was_enabled = true;
-
-        // 1. High-pass filter first to remove AC hum and low-end laptop fan rumble
-        let use_hpf = cfg.highpass_hz >= 20;
-        if use_hpf {
-            self.hpf.set_cutoff(cfg.highpass_hz as f32);
-        }
-        for frame in samples.chunks_exact_mut(channels) {
-            for (ch, sample) in frame.iter_mut().enumerate() {
-                let mut x = *sample;
-                if !x.is_finite() {
-                    x = 0.0;
-                }
-                if use_hpf && ch < 2 {
-                    x = self.hpf.process_sample(ch, x);
-                }
-                *sample = x;
-            }
-        }
-
-        // 2. Neural speech denoising (pure-Rust RNNoise + gentle neural VAD grace period) — strips
-        // background noise during speech and smoothly silences stationary fan/room hiss between phrases.
-        #[cfg(feature = "bundled-rnnoise")]
-        let has_rnnoise = if let Some(rn) = &mut self.rnnoise {
-            let (wet, vad_threshold, vad_floor_db) = match cfg.ratio {
-                0..=4 => (0.85, 0.15, -10.0), // Gentle: retains natural room feel
-                5..=8 => (1.00, 0.25, -20.0), // Balanced: crisp voice + quiet room floor
-                _ => (1.00, 0.40, -34.0),     // Strong: aggressive fan/keyboard suppression
-            };
-            rn.process_interleaved(
-                samples,
-                channels,
-                wet,
-                vad_threshold,
-                db_to_linear(vad_floor_db),
-            );
-            true
-        } else {
-            false
-        };
-        #[cfg(not(feature = "bundled-rnnoise"))]
-        let has_rnnoise = false;
-
-        // 3. Smooth hysteresis envelope gate for residual noise below threshold between phrases.
-        // If threshold is set all the way to -60 dB and RNNoise is active, bypass gating entirely.
-        if has_rnnoise && cfg.threshold_db <= -60 {
+        if !cfg.any_active() {
+            self.comp_env = 0.0;
+            self.limiter_gain = 1.0;
             return;
         }
 
-        let open_db = (cfg.threshold_db.clamp(-60, -6)) as f32;
-        let open_thresh = db_to_linear(open_db);
-        let close_thresh = db_to_linear(open_db - 4.0);
+        if cfg.enabled {
+            self.was_noise_enabled = true;
 
-        let floor_db = match cfg.ratio {
-            0..=4 => -14.0,
-            5..=8 => -26.0,
-            _ => -44.0,
-        };
-        let floor_gain = db_to_linear(floor_db);
-
-        let env_attack = coeff_for_ms(self.sample_rate, 3.0);
-        let env_decay = coeff_for_ms(self.sample_rate, 35.0);
-        let gain_attack = coeff_for_ms(self.sample_rate, 6.0);
-        let gain_release = coeff_for_ms(self.sample_rate, 180.0);
-        let hold_samples = (self.sample_rate * 0.130) as u32;
-
-        for frame in samples.chunks_exact_mut(channels) {
-            let mut peak = 0.0f32;
-            for &sample in frame.iter() {
-                peak = peak.max(sample.abs());
+            // 1. High-pass filter first to remove AC hum and low-end laptop fan rumble
+            let use_hpf = cfg.highpass_hz >= 20;
+            if use_hpf {
+                self.hpf.set_cutoff(cfg.highpass_hz as f32);
+            }
+            for frame in samples.chunks_exact_mut(channels) {
+                for (ch, sample) in frame.iter_mut().enumerate() {
+                    let mut x = *sample;
+                    if !x.is_finite() {
+                        x = 0.0;
+                    }
+                    if use_hpf && ch < 2 {
+                        x = self.hpf.process_sample(ch, x);
+                    }
+                    *sample = x;
+                }
             }
 
-            let env_coeff = if peak > self.envelope {
-                env_attack
+            // 2. Neural speech denoising (pure-Rust RNNoise + gentle neural VAD grace period)
+            #[cfg(feature = "bundled-rnnoise")]
+            let has_rnnoise = if let Some(rn) = &mut self.rnnoise {
+                let (wet, vad_threshold, vad_floor_db) = match cfg.ratio {
+                    0..=4 => (0.85, 0.15, -10.0), // Gentle: retains natural room feel
+                    5..=8 => (1.00, 0.25, -20.0), // Balanced: crisp voice + quiet room floor
+                    _ => (1.00, 0.40, -34.0),     // Strong: aggressive fan/keyboard suppression
+                };
+                rn.process_interleaved(
+                    samples,
+                    channels,
+                    wet,
+                    vad_threshold,
+                    db_to_linear(vad_floor_db),
+                );
+                true
             } else {
-                env_decay
+                false
             };
-            self.envelope = env_coeff * self.envelope + (1.0 - env_coeff) * peak;
+            #[cfg(not(feature = "bundled-rnnoise"))]
+            let has_rnnoise = false;
 
-            if self.envelope >= open_thresh {
-                self.gate_open = true;
-                self.hold_remaining = hold_samples;
-            } else if self.gate_open {
-                if self.envelope >= close_thresh {
-                    self.hold_remaining = hold_samples;
-                } else if self.hold_remaining > 0 {
-                    self.hold_remaining -= 1;
+            // 3. Smooth hysteresis envelope gate for residual noise below threshold between phrases.
+            if !(has_rnnoise && cfg.threshold_db <= -60) {
+                let open_db = (cfg.threshold_db.clamp(-60, -6)) as f32;
+                let open_thresh = db_to_linear(open_db);
+                let close_thresh = db_to_linear(open_db - 4.0);
+
+                let floor_db = match cfg.ratio {
+                    0..=4 => -14.0,
+                    5..=8 => -26.0,
+                    _ => -44.0,
+                };
+                let floor_gain = db_to_linear(floor_db);
+
+                let env_attack = coeff_for_ms(self.sample_rate, 3.0);
+                let env_decay = coeff_for_ms(self.sample_rate, 35.0);
+                let gain_attack = coeff_for_ms(self.sample_rate, 6.0);
+                let gain_release = coeff_for_ms(self.sample_rate, 180.0);
+                let hold_samples = (self.sample_rate * 0.130) as u32;
+
+                for frame in samples.chunks_exact_mut(channels) {
+                    let mut peak = 0.0f32;
+                    for &sample in frame.iter() {
+                        peak = peak.max(sample.abs());
+                    }
+
+                    let env_coeff = if peak > self.envelope {
+                        env_attack
+                    } else {
+                        env_decay
+                    };
+                    self.envelope = env_coeff * self.envelope + (1.0 - env_coeff) * peak;
+
+                    if self.envelope >= open_thresh {
+                        self.gate_open = true;
+                        self.hold_remaining = hold_samples;
+                    } else if self.gate_open {
+                        if self.envelope >= close_thresh {
+                            self.hold_remaining = hold_samples;
+                        } else if self.hold_remaining > 0 {
+                            self.hold_remaining -= 1;
+                        } else {
+                            self.gate_open = false;
+                        }
+                    }
+
+                    let target_gain = if self.gate_open { 1.0 } else { floor_gain };
+                    let g_coeff = if target_gain > self.gain {
+                        gain_attack
+                    } else {
+                        gain_release
+                    };
+                    self.gain = g_coeff * self.gain + (1.0 - g_coeff) * target_gain;
+
+                    for sample in frame.iter_mut() {
+                        *sample *= self.gain;
+                    }
+                }
+            }
+        }
+
+        // 4. Soft-knee vocal dynamics compressor (-18 dBFS threshold, 3:1 ratio, 6 dB knee, +3 dB makeup)
+        if cfg.compressor_enabled {
+            let comp_attack = coeff_for_ms(self.sample_rate, 8.0);
+            let comp_release = coeff_for_ms(self.sample_rate, 120.0);
+            let threshold_db = -18.0f32;
+            let knee_db = 6.0f32;
+            let ratio = 3.0f32;
+            let makeup_lin = db_to_linear(3.0);
+
+            for frame in samples.chunks_exact_mut(channels) {
+                let mut peak = 0.0f32;
+                for &s in frame.iter() {
+                    if s.is_finite() {
+                        peak = peak.max(s.abs());
+                    }
+                }
+                let coeff = if peak > self.comp_env {
+                    comp_attack
                 } else {
-                    self.gate_open = false;
+                    comp_release
+                };
+                self.comp_env = coeff * self.comp_env + (1.0 - coeff) * peak;
+
+                let level_db = 20.0 * self.comp_env.max(1e-6).log10();
+                let over = level_db - threshold_db;
+                let gain_reduction_db = if over <= -knee_db * 0.5 {
+                    0.0
+                } else if over >= knee_db * 0.5 {
+                    over * (1.0 - 1.0 / ratio)
+                } else {
+                    let x = over + knee_db * 0.5;
+                    (1.0 - 1.0 / ratio) * (x * x) / (2.0 * knee_db)
+                };
+                let total_gain = db_to_linear(-gain_reduction_db) * makeup_lin;
+                for s in frame.iter_mut() {
+                    *s = (*s * total_gain).clamp(-1.0, 1.0);
                 }
             }
+        }
 
-            let target_gain = if self.gate_open { 1.0 } else { floor_gain };
-            let g_coeff = if target_gain > self.gain {
-                gain_attack
-            } else {
-                gain_release
-            };
-            self.gain = g_coeff * self.gain + (1.0 - g_coeff) * target_gain;
+        // 5. -1.0 dBFS brickwall peak limiter (prevents digital clipping when laughing/leaning in)
+        if cfg.limiter_enabled {
+            let ceiling = db_to_linear(-1.0); // ~0.89125
+            let lim_release = coeff_for_ms(self.sample_rate, 60.0);
 
-            for sample in frame.iter_mut() {
-                *sample *= self.gain;
+            for frame in samples.chunks_exact_mut(channels) {
+                let mut peak = 0.0f32;
+                for &s in frame.iter() {
+                    if s.is_finite() {
+                        peak = peak.max(s.abs());
+                    }
+                }
+                let needed_gain = if peak > ceiling { ceiling / peak } else { 1.0 };
+                if needed_gain < self.limiter_gain {
+                    // Instantaneous attack so transients never exceed -1.0 dBFS
+                    self.limiter_gain = needed_gain;
+                } else {
+                    self.limiter_gain =
+                        lim_release * self.limiter_gain + (1.0 - lim_release) * needed_gain;
+                }
+                for s in frame.iter_mut() {
+                    *s = (*s * self.limiter_gain).clamp(-ceiling, ceiling);
+                }
             }
         }
     }
@@ -451,6 +535,8 @@ mod tests {
             threshold_db: -42,
             highpass_hz: 85,
             ratio: 6,
+            compressor_enabled: false,
+            limiter_enabled: false,
         };
 
         // 1. Feed 0.8s of realistic stationary laptop fan / room pink noise (~-30 dB RMS, well
@@ -502,6 +588,38 @@ mod tests {
         assert!(
             voice_db > -24.0,
             "expected vocal tone to pass cleanly without attenuation, got {voice_db:.1} dB"
+        );
+    }
+
+    #[test]
+    fn vocal_compressor_evens_dynamics_and_limiter_caps_peaks_at_minus_1_dbfs() {
+        let sr = 48_000u32;
+        let mut proc = AudioNoiseGate::new(sr);
+        let cfg = MicNoiseFilter {
+            enabled: false,
+            threshold_db: -38,
+            highpass_hz: 85,
+            ratio: 6,
+            compressor_enabled: true,
+            limiter_enabled: true,
+        };
+
+        // Feed loud +3 dBFS hot sine peaks and verify brickwall limiter clamps strictly <= -1.0 dBFS
+        let n_frames = (sr / 5) as usize;
+        let mut hot = vec![0.0f32; n_frames * 2];
+        for i in 0..n_frames {
+            let t = i as f32 / sr as f32;
+            let v = (2.0 * PI * 440.0 * t).sin() * 1.4;
+            hot[i * 2] = v;
+            hot[i * 2 + 1] = v;
+        }
+        proc.process_interleaved(&mut hot, 2, cfg);
+
+        let ceiling = db_to_linear(-1.0) + 1e-4;
+        let max_peak = hot.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_peak <= ceiling,
+            "expected limiter to cap peaks at <= {ceiling:.4} (-1 dBFS), got {max_peak:.4}"
         );
     }
 }

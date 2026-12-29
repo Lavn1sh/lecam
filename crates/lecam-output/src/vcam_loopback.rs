@@ -2,7 +2,7 @@ use std::{
     ffi::{CStr, CString},
     fs, io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -272,12 +272,19 @@ pub struct V4l2LoopbackSink {
     width: u32,
     height: u32,
     fps: u32,
+    paused_image_path: Option<PathBuf>,
     paused_frame: Vec<u8>,
     last_frame: Vec<u8>,
 }
 
 impl V4l2LoopbackSink {
-    pub fn open(path: &str, width: u32, height: u32, fps: u32) -> Result<Self> {
+    pub fn open(
+        path: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        paused_image: Option<&Path>,
+    ) -> Result<Self> {
         let width = (width & !1).max(16);
         let height = (height & !1).max(16);
         let fps = fps.clamp(5, 120);
@@ -297,6 +304,7 @@ impl V4l2LoopbackSink {
             width: 0,
             height: 0,
             fps,
+            paused_image_path: paused_image.map(Path::to_path_buf),
             paused_frame: Vec::new(),
             last_frame: Vec::new(),
         };
@@ -306,6 +314,20 @@ impl V4l2LoopbackSink {
         let _ = sink.write_keepalive(true);
         let _ = sink.write_keepalive(true);
         Ok(sink)
+    }
+
+    pub fn set_paused_image(&mut self, paused_image: Option<&Path>) {
+        let next = paused_image.map(Path::to_path_buf);
+        if self.paused_image_path != next {
+            self.paused_image_path = next;
+            if self.width >= 16 && self.height >= 16 {
+                self.paused_frame = build_paused_yuyv_frame(
+                    self.width,
+                    self.height,
+                    self.paused_image_path.as_deref(),
+                );
+            }
+        }
     }
 
     pub fn device_path(&self) -> &str {
@@ -353,7 +375,8 @@ impl V4l2LoopbackSink {
 
         self.width = width;
         self.height = height;
-        self.paused_frame = generate_paused_yuyv_frame(width, height);
+        self.paused_frame =
+            build_paused_yuyv_frame(width, height, self.paused_image_path.as_deref());
         self.last_frame.clear();
         Ok(())
     }
@@ -478,4 +501,61 @@ pub fn generate_paused_bgra_frame(width: u32, height: u32) -> Vec<u8> {
         }
     }
     buf
+}
+
+/// Loads and cover-scales an optional custom privacy slate image (PNG/JPEG/WebP) to BGRA8,
+/// falling back cleanly to the built-in geometric camera-off slate if absent or unreadable.
+pub fn build_paused_bgra_frame(width: u32, height: u32, custom_path: Option<&Path>) -> Vec<u8> {
+    let w = (width & !1).max(16);
+    let h = (height & !1).max(16);
+    if let Some(path) = custom_path
+        && let Ok(img) = image::open(path)
+    {
+        let resized = img
+            .resize_to_fill(w, h, image::imageops::FilterType::Triangle)
+            .to_rgba8();
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for px in resized.as_raw().as_chunks::<4>().0 {
+            bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        return bgra;
+    }
+    generate_paused_bgra_frame(w, h)
+}
+
+/// Builds a YUYV privacy slate from a custom image path when available, falling back to the
+/// built-in dark slate graphic.
+pub fn build_paused_yuyv_frame(width: u32, height: u32, custom_path: Option<&Path>) -> Vec<u8> {
+    let w = (width & !1).max(16);
+    let h = (height & !1).max(16);
+    if let Some(path) = custom_path
+        && let Ok(img) = image::open(path)
+    {
+        let resized = img
+            .resize_to_fill(w, h, image::imageops::FilterType::Triangle)
+            .to_rgb8();
+        let raw = resized.as_raw();
+        let mut out = vec![0u8; (w as usize) * (h as usize) * 2];
+        for row in 0..(h as usize) {
+            let src_row = row * (w as usize) * 3;
+            let dst_row = row * (w as usize) * 2;
+            for col in (0..(w as usize)).step_by(2) {
+                let i0 = src_row + col * 3;
+                let i1 = i0 + 3;
+                let (r0, g0, b0) = (raw[i0] as f32, raw[i0 + 1] as f32, raw[i0 + 2] as f32);
+                let (r1, g1, b1) = (raw[i1] as f32, raw[i1 + 1] as f32, raw[i1 + 2] as f32);
+                let y0 = (0.299 * r0 + 0.587 * g0 + 0.114 * b0).clamp(0.0, 255.0) as u8;
+                let y1 = (0.299 * r1 + 0.587 * g1 + 0.114 * b1).clamp(0.0, 255.0) as u8;
+                let rm = 0.5 * (r0 + r1);
+                let gm = 0.5 * (g0 + g1);
+                let bm = 0.5 * (b0 + b1);
+                let u = (-0.168736 * rm - 0.331264 * gm + 0.5 * bm + 128.0).clamp(0.0, 255.0) as u8;
+                let v = (0.5 * rm - 0.418688 * gm - 0.081312 * bm + 128.0).clamp(0.0, 255.0) as u8;
+                let d = dst_row + col * 2;
+                out[d..d + 4].copy_from_slice(&[y0, u, y1, v]);
+            }
+        }
+        return out;
+    }
+    generate_paused_yuyv_frame(w, h)
 }

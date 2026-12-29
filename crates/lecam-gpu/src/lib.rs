@@ -109,6 +109,22 @@ struct BlitParamsRaw {
     split_compare: u32,
     split_pos: f32,
     swap_rb: u32,
+    uv_scale_x: f32,
+    uv_scale_y: f32,
+    _pad0: f32,
+    _pad1: f32,
+}
+
+fn cover_crop_uv_scale(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (f32, f32) {
+    let src_ar = (src_w.max(1) as f32) / (src_h.max(1) as f32);
+    let dst_ar = (dst_w.max(1) as f32) / (dst_h.max(1) as f32);
+    if (src_ar - dst_ar).abs() < 0.005 {
+        (1.0, 1.0)
+    } else if src_ar > dst_ar {
+        ((dst_ar / src_ar).clamp(0.05, 1.0), 1.0)
+    } else {
+        (1.0, (src_ar / dst_ar).clamp(0.05, 1.0))
+    }
 }
 
 impl GpuBlitter {
@@ -154,6 +170,10 @@ impl GpuBlitter {
             split_compare: 0,
             split_pos: 0.5,
             swap_rb: 0,
+            uv_scale_x: 1.0,
+            uv_scale_y: 1.0,
+            _pad0: 0.0,
+            _pad1: 0.0,
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("lecam_ui_blit_uniform"),
@@ -309,6 +329,7 @@ pub struct GpuProcessor {
 
     sampler: wgpu::Sampler,
     dummy_r8_view: wgpu::TextureView,
+    dummy_rgba_view: wgpu::TextureView,
 
     convert_bgl: wgpu::BindGroupLayout,
     convert_pipeline: wgpu::RenderPipeline,
@@ -328,6 +349,13 @@ pub struct GpuProcessor {
     lut_teal: (wgpu::TextureView, u32),
     lut_warm: (wgpu::TextureView, u32),
     custom_lut_cache: Option<(String, wgpu::TextureView, u32)>,
+    custom_overlay_cache: Option<(
+        String,
+        Option<std::time::SystemTime>,
+        wgpu::TextureView,
+        u32,
+        u32,
+    )>,
 
     planes: [Option<CachedPlaneTex>; 3],
     rgb_scratch: Vec<u8>,
@@ -392,6 +420,35 @@ impl GpuProcessor {
         );
         let dummy_r8_view = dummy_r8.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let dummy_rgba = create_2d_texture(
+            &device,
+            "lecam_dummy_rgba",
+            1,
+            1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &dummy_rgba,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8, 0, 0, 0],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dummy_rgba_view = dummy_rgba.create_view(&wgpu::TextureViewDescriptor::default());
+
         // Convert pipeline
         let convert_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lecam_convert_shader"),
@@ -439,6 +496,7 @@ impl GpuProcessor {
                 tex_bgl_entry(1, wgpu::TextureViewDimension::D3),
                 sampler_bgl_entry(2),
                 uniform_bgl_entry(3, std::mem::size_of::<EffectUniformsRaw>() as u64),
+                tex_bgl_entry(4, wgpu::TextureViewDimension::D2),
             ],
         });
         let effect_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -523,6 +581,7 @@ impl GpuProcessor {
             decoder: MjpegDecoder::new(),
             sampler,
             dummy_r8_view,
+            dummy_rgba_view,
             convert_bgl,
             convert_pipeline,
             convert_uniform,
@@ -537,6 +596,7 @@ impl GpuProcessor {
             lut_teal,
             lut_warm,
             custom_lut_cache: None,
+            custom_overlay_cache: None,
             planes: [None, None, None],
             rgb_scratch: Vec::new(),
             targets: None,
@@ -685,15 +745,22 @@ impl GpuProcessor {
             );
         }
 
-        // Pre-load any custom .cube LUT referenced by active nodes before borrowing `self.targets`
+        // Pre-load any custom .cube LUT or PNG/WebP overlay referenced by active nodes before borrowing `self.targets`
         for node in &req.effects.nodes {
-            if node.enabled
-                && node.effect_id == "lut_3d"
+            if !node.enabled {
+                continue;
+            }
+            if node.effect_id == "lut_3d"
                 && node.params.get("preset").and_then(|v| v.as_choice()) == Some(2)
                 && let Some(path) = node.params.get("cube_path").and_then(|v| v.as_path())
                 && !path.is_empty()
             {
                 self.ensure_custom_lut(path);
+            } else if node.effect_id == "image_overlay"
+                && let Some(path) = node.params.get("image_path").and_then(|v| v.as_path())
+                && !path.is_empty()
+            {
+                self.ensure_custom_overlay(path);
             }
         }
 
@@ -745,6 +812,7 @@ impl GpuProcessor {
                         src_view,
                         dst_view,
                         &self.lut_teal.0,
+                        &self.dummy_rgba_view,
                         &uni,
                     );
                     cur_idx = dst_idx;
@@ -787,7 +855,7 @@ impl GpuProcessor {
                             );
                             cur_idx = dst_idx;
                         }
-                    } else if let Some((uni, lut_view)) =
+                    } else if let Some((uni, lut_view, overlay_view)) =
                         self.build_builtin_uniforms(node, width, height, time_s)
                     {
                         self.encode_builtin_effect(
@@ -795,6 +863,7 @@ impl GpuProcessor {
                             src_view,
                             dst_view,
                             lut_view,
+                            overlay_view,
                             &uni,
                         );
                         cur_idx = dst_idx;
@@ -820,6 +889,10 @@ impl GpuProcessor {
                 split_compare: u32::from(req.effects.split_compare),
                 split_pos: req.effects.split_pos.clamp(0.05, 0.95),
                 swap_rb: 0,
+                uv_scale_x: 1.0,
+                uv_scale_y: 1.0,
+                _pad0: 0.0,
+                _pad1: 0.0,
             };
             let blit_ubuf = self
                 .device
@@ -883,6 +956,7 @@ impl GpuProcessor {
                 &mut encoder,
                 final_src,
                 &targets.raw_view,
+                (width, height),
                 rb,
                 req.effects.mirror_horizontal,
             );
@@ -903,6 +977,7 @@ impl GpuProcessor {
                 &mut encoder,
                 final_src,
                 &targets.raw_view,
+                (width, height),
                 rb,
                 req.effects.mirror_horizontal,
             );
@@ -952,14 +1027,21 @@ impl GpuProcessor {
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
         raw_view: &wgpu::TextureView,
+        src_size: (u32, u32),
         rb: &ReadbackTarget,
         mirror_h: bool,
     ) {
+        let (uv_scale_x, uv_scale_y) =
+            cover_crop_uv_scale(src_size.0, src_size.1, rb.width, rb.height);
         let blit_params = BlitParamsRaw {
             mirror_horizontal: u32::from(mirror_h),
             split_compare: 0,
             split_pos: 0.5,
             swap_rb: 0,
+            uv_scale_x,
+            uv_scale_y,
+            _pad0: 0.0,
+            _pad1: 0.0,
         };
         let blit_ubuf = self
             .device
@@ -1026,6 +1108,7 @@ impl GpuProcessor {
         src_view: &wgpu::TextureView,
         dst_view: &wgpu::TextureView,
         lut_view: &wgpu::TextureView,
+        overlay_view: &wgpu::TextureView,
         uni: &EffectUniformsRaw,
     ) {
         let ubuf = self
@@ -1055,6 +1138,10 @@ impl GpuProcessor {
                     binding: 3,
                     resource: ubuf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(overlay_view),
+                },
             ],
         });
         run_pass(
@@ -1072,10 +1159,11 @@ impl GpuProcessor {
         width: u32,
         height: u32,
         time: f32,
-    ) -> Option<(EffectUniformsRaw, &wgpu::TextureView)> {
+    ) -> Option<(EffectUniformsRaw, &wgpu::TextureView, &wgpu::TextureView)> {
         let f = |key: &str, def: f32| node.params.get(key).and_then(|v| v.as_f32()).unwrap_or(def);
         let mut p1 = [0.0f32; 4];
         let mut lut_view = &self.lut_teal.0;
+        let mut overlay_view = &self.dummy_rgba_view;
 
         let (kind, p0) = match node.effect_id.as_str() {
             "color_grade" => {
@@ -1163,6 +1251,33 @@ impl GpuProcessor {
                     0.0,
                 ],
             ),
+            "image_overlay" => {
+                let path = node
+                    .params
+                    .get("image_path")
+                    .and_then(|v| v.as_path())
+                    .unwrap_or("");
+                let (ov_ar, has_ov) = if !path.is_empty()
+                    && let Some((cached, _, view, ow, oh)) = &self.custom_overlay_cache
+                    && cached == path
+                {
+                    overlay_view = view;
+                    ((*ow as f32) / (*oh as f32).max(1.0), 1.0)
+                } else {
+                    (1.0, 0.0)
+                };
+                let frame_ar = (width as f32) / (height.max(1) as f32);
+                p1 = [f("opacity", 0.90), ov_ar, frame_ar, has_ov];
+                (
+                    15,
+                    [
+                        f("mode", 0.0),
+                        f("corner", 0.0),
+                        f("scale", 0.20),
+                        f("margin", 0.03),
+                    ],
+                )
+            }
             _ => return None,
         };
 
@@ -1176,7 +1291,57 @@ impl GpuProcessor {
                 p1,
             },
             lut_view,
+            overlay_view,
         ))
+    }
+
+    fn ensure_custom_overlay(&mut self, path: &str) {
+        let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+        if self
+            .custom_overlay_cache
+            .as_ref()
+            .is_some_and(|(cached_path, cached_mt, _, _, _)| {
+                cached_path == path && *cached_mt == mtime
+            })
+        {
+            return;
+        }
+        if let Ok(img) = image::open(path) {
+            let rgba = img.to_rgba8();
+            let (ow, oh) = rgba.dimensions();
+            if ow == 0 || oh == 0 {
+                return;
+            }
+            let tex = create_2d_texture(
+                &self.device,
+                "lecam_custom_overlay",
+                ow,
+                oh,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            );
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rgba.as_raw(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ow * 4),
+                    rows_per_image: Some(oh),
+                },
+                wgpu::Extent3d {
+                    width: ow,
+                    height: oh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = tex.create_view(&Default::default());
+            self.custom_overlay_cache = Some((path.to_owned(), mtime, view, ow, oh));
+        }
     }
 
     fn ensure_custom_lut(&mut self, path: &str) {

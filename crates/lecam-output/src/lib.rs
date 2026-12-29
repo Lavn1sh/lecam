@@ -14,10 +14,10 @@ pub use recorder::{
 };
 pub use snapshot::save_snapshot_bgra;
 pub use vcam_loopback::{
-    LoopbackDeviceInfo, LoopbackModuleCheck, V4l2LoopbackSink, check_v4l2loopback_module,
-    discover_v4l2loopback_devices, generate_paused_bgra_frame, generate_paused_yuyv_frame,
-    load_v4l2loopback_via_pkexec, v4l2loopback_modprobe_command,
-    v4l2loopback_persistent_config_snippet,
+    LoopbackDeviceInfo, LoopbackModuleCheck, V4l2LoopbackSink, build_paused_bgra_frame,
+    build_paused_yuyv_frame, check_v4l2loopback_module, discover_v4l2loopback_devices,
+    generate_paused_bgra_frame, generate_paused_yuyv_frame, load_v4l2loopback_via_pkexec,
+    v4l2loopback_modprobe_command, v4l2loopback_persistent_config_snippet,
 };
 pub use vcam_pipewire::{PipeWireNegotiatedFormat, PipeWireVirtualCam};
 
@@ -37,6 +37,7 @@ mod tests {
             SnapshotFormat::Png,
             SnapshotFormat::Jpeg,
             SnapshotFormat::Webp,
+            SnapshotFormat::Avif,
         ] {
             let saved = save_snapshot_bgra(&bgra, 32, 24, fmt, &dir, false).expect("save snapshot");
             assert!(saved.exists(), "expected {} to exist", saved.display());

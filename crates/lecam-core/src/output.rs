@@ -8,6 +8,7 @@ pub enum SnapshotFormat {
     Png,
     Jpeg,
     Webp,
+    Avif,
 }
 
 impl SnapshotFormat {
@@ -16,6 +17,7 @@ impl SnapshotFormat {
             Self::Png => "png",
             Self::Jpeg => "jpg",
             Self::Webp => "webp",
+            Self::Avif => "avif",
         }
     }
 
@@ -24,6 +26,7 @@ impl SnapshotFormat {
             Self::Png => "PNG",
             Self::Jpeg => "JPEG",
             Self::Webp => "WebP",
+            Self::Avif => "AVIF",
         }
     }
 }
@@ -126,6 +129,10 @@ pub struct RecordSpec {
     pub noise_highpass_hz: u32,
     #[serde(default = "default_noise_reduction_ratio")]
     pub noise_reduction_ratio: u32,
+    #[serde(default)]
+    pub vocal_compressor_enabled: bool,
+    #[serde(default)]
+    pub limiter_enabled: bool,
     pub output_dir: Option<PathBuf>,
     pub filename_prefix: String,
 }
@@ -142,6 +149,8 @@ impl Default for RecordSpec {
             noise_threshold_db: default_noise_threshold_db(),
             noise_highpass_hz: default_noise_highpass_hz(),
             noise_reduction_ratio: default_noise_reduction_ratio(),
+            vocal_compressor_enabled: false,
+            limiter_enabled: false,
             output_dir: None,
             filename_prefix: "lecam".to_owned(),
         }
@@ -172,6 +181,8 @@ pub struct VcamSpec {
     pub output_height: Option<u32>,
     pub output_fps: Option<u32>,
     pub paused: bool,
+    #[serde(default)]
+    pub paused_image_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

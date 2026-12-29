@@ -44,7 +44,7 @@ gpui-kit = { version = "=1.2.0", default-features = false, features = [
 gpui_renderer_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.25" }
 gstreamer = "0.25"
 gstreamer-app = "0.25"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "avif"] }
 libc = "0.2"
 naga = { version = "=31.0.1", features = ["wgsl-in"] }
 nnnoiseless = { version = "0.5.2", default-features = false }

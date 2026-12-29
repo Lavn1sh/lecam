@@ -415,6 +415,8 @@ fn cmd_record(
                     noise_threshold_db: noise_threshold,
                     noise_highpass_hz: 85,
                     noise_reduction_ratio: 6,
+                    vocal_compressor_enabled: false,
+                    limiter_enabled: denoise,
                     output_dir: out_dir.clone(),
                     filename_prefix: "lecam_clip".to_owned(),
                 }));
@@ -470,11 +472,7 @@ fn cmd_vcam(
                 engine.send(Command::SetVirtualCam(VcamSpec {
                     enable_pipewire: true,
                     enable_v4l2loopback: enable_loopback,
-                    loopback_device: None,
-                    output_width: None,
-                    output_height: None,
-                    output_fps: None,
-                    paused: false,
+                    ..Default::default()
                 }));
             }
             Ok(Event::VcamStateChanged(st)) if started_at.is_none() && st.pipewire_active => {

@@ -18,7 +18,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lecam_config::{ConfigStore, DevicePreset, Profile, ThemePreference};
+use lecam_config::{CompositionGuide, ConfigStore, DevicePreset, Profile, ThemePreference};
 use lecam_core::{
     AudioSourceInfo, ControlDesc, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta, FormatCaps,
     FrameFormat, ParamValue, PipelineStats, RecordSpec, RecordingState, SnapshotSpec, VcamSpec,
@@ -105,6 +105,7 @@ pub struct LeCamApp {
     pub(crate) panel_open: bool,
     pub(crate) compact_mode: bool,
     pub(crate) show_hud: bool,
+    pub(crate) composition_guide: CompositionGuide,
     pub(crate) dark_mode: bool,
     pub(crate) show_camera_details: bool,
     pub(crate) show_effect_library: bool,
@@ -127,6 +128,8 @@ pub struct LeCamApp {
 
     pub(crate) preset_name_input: Entity<InputState>,
     pub(crate) lut_path_input: Entity<InputState>,
+    pub(crate) overlay_path_input: Entity<InputState>,
+    pub(crate) paused_slate_input: Entity<InputState>,
     control_sliders: HashMap<u32, (Entity<SliderState>, Subscription)>,
     effect_sliders: HashMap<(u64, String), (Entity<SliderState>, Subscription)>,
     noise_threshold_slider: Option<(Entity<SliderState>, Subscription)>,
@@ -175,6 +178,21 @@ impl LeCamApp {
         let logo_image = Arc::new(Image::from_bytes(ImageFormat::Png, LECAM_MARK_PNG.to_vec()));
         let preset_name_input = cx.new(|cx| InputState::new(window, cx));
         let lut_path_input = cx.new(|cx| InputState::new(window, cx));
+        let overlay_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/logo.png"));
+        let initial_slate = settings
+            .vcam
+            .paused_image_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let paused_slate_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("Optional PNG/JPEG/WebP path");
+            if !initial_slate.is_empty() {
+                st.set_value(initial_slate, window, cx);
+            }
+            st
+        });
 
         let evt_rx = engine.events().clone();
         let wake_rx = engine.preview_mailbox().wake_receiver();
@@ -289,6 +307,7 @@ impl LeCamApp {
             panel_open: settings.panel_open,
             compact_mode: settings.compact_mode,
             show_hud: settings.show_hud,
+            composition_guide: settings.composition_guide,
             dark_mode,
             show_camera_details: false,
             show_effect_library: true,
@@ -310,6 +329,8 @@ impl LeCamApp {
             _window_bounds_sub: window_bounds_sub,
             preset_name_input,
             lut_path_input,
+            overlay_path_input,
+            paused_slate_input,
             control_sliders: HashMap::new(),
             effect_sliders: HashMap::new(),
             noise_threshold_slider: None,
@@ -761,6 +782,7 @@ impl LeCamApp {
             };
             s.compact_mode = self.compact_mode;
             s.show_hud = self.show_hud;
+            s.composition_guide = self.composition_guide;
             s.panel_open = self.panel_open;
             s.keep_running_when_vcam_active = self.keep_running_when_vcam_active;
             s.window_width = Some(self.window_size.0.clamp(760.0, 3840.0));
@@ -1214,6 +1236,20 @@ impl LeCamApp {
             rgb(0x1c1917)
         };
 
+        // Compute non-recorded composition guide geometry aligned strictly to the video frame
+        let guide_rect =
+            if self.composition_guide != CompositionGuide::Off && cam_connected && has_frame {
+                self.current_video_rect().map(|(vp, video)| {
+                    let rel_x = f32::from(video.origin.x) - f32::from(vp.origin.x);
+                    let rel_y = f32::from(video.origin.y) - f32::from(vp.origin.y);
+                    let rel_w = f32::from(video.size.width).max(1.0);
+                    let rel_h = f32::from(video.size.height).max(1.0);
+                    (rel_x, rel_y, rel_w, rel_h, self.composition_guide)
+                })
+            } else {
+                None
+            };
+
         // Compute exact pixel placement for the directly draggable A/B split comparison line
         let split_overlay = if self.effects_chain.split_compare && cam_connected && has_frame {
             self.current_video_rect().map(|(vp, video)| {
@@ -1270,6 +1306,133 @@ impl LeCamApp {
                 }),
             )
             .child(video_canvas)
+            // Non-recorded composition guides overlay (never baked into virtual cam or recordings)
+            .when_some(guide_rect, |el, (rx, ry, rw, rh, mode)| {
+                let guide_line = rgba(0xf6f3ec55);
+                let gold_line = rgba(0xe9c16ccc);
+                let dim_mask = rgba(0x00000066);
+                let overlay: AnyElement = match mode {
+                    CompositionGuide::Off => div().into_any_element(),
+                    CompositionGuide::RuleOfThirds => div()
+                        .absolute()
+                        .left(px(rx))
+                        .top(px(ry))
+                        .w(px(rw))
+                        .h(px(rh))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(rw / 3.0))
+                                .w(px(1.0))
+                                .bg(guide_line),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(rw * 2.0 / 3.0))
+                                .w(px(1.0))
+                                .bg(guide_line),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(rh / 3.0))
+                                .h(px(1.0))
+                                .bg(guide_line),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(rh * 2.0 / 3.0))
+                                .h(px(1.0))
+                                .bg(guide_line),
+                        )
+                        .into_any_element(),
+                    CompositionGuide::Crosshair => div()
+                        .absolute()
+                        .left(px(rx))
+                        .top(px(ry))
+                        .w(px(rw))
+                        .h(px(rh))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(rw * 0.5))
+                                .w(px(1.0))
+                                .bg(guide_line),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(rh * 0.5))
+                                .h(px(1.0))
+                                .bg(guide_line),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(rw * 0.5 - 12.0))
+                                .top(px(rh * 0.5 - 12.0))
+                                .size(px(24.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(gold_line),
+                        )
+                        .into_any_element(),
+                    CompositionGuide::Portrait9x16 => {
+                        let crop_w = (rh * 9.0 / 16.0).min(rw);
+                        let side_w = ((rw - crop_w) * 0.5).max(0.0);
+                        div()
+                            .absolute()
+                            .left(px(rx))
+                            .top(px(ry))
+                            .w(px(rw))
+                            .h(px(rh))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(side_w))
+                                    .bg(dim_mask),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(side_w))
+                                    .bg(dim_mask),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(side_w))
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(crop_w))
+                                    .border_x_1()
+                                    .border_color(gold_line),
+                            )
+                            .into_any_element()
+                    }
+                };
+                el.child(overlay)
+            })
             // Directly draggable A/B comparison line & grab handle
             .when_some(
                 split_overlay,

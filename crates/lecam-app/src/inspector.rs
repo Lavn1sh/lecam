@@ -11,7 +11,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lecam_config::ConfigStore;
+use lecam_config::{CompositionGuide, ConfigStore};
 use lecam_core::{
     ContainerFormat, ControlGroup, ControlKind, EffectCategory, EffectNodeSpec, Fraction,
     FrameFormat, ParamKind, ParamValue, RecordingState, SnapshotFormat, VideoCodecPref,
@@ -210,6 +210,31 @@ impl LeCamApp {
             })
             .unwrap_or_default();
 
+        let guide_options = [
+            (CompositionGuide::Off, "Off"),
+            (CompositionGuide::RuleOfThirds, "Thirds"),
+            (CompositionGuide::Crosshair, "Center"),
+            (CompositionGuide::Portrait9x16, "9:16"),
+        ];
+        let guide_buttons: Vec<AnyElement> = guide_options
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mode, lbl))| {
+                let sel = self.composition_guide == mode;
+                let btn = Button::new(("guide-mode", i))
+                    .xsmall()
+                    .label(lbl)
+                    .selected(sel);
+                let btn = if sel { btn.primary() } else { btn.outline() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.composition_guide = mode;
+                    this.persist_ui_prefs();
+                    cx.notify();
+                }))
+                .into_any_element()
+            })
+            .collect();
+
         let mode_card = section_card(cx, "Capture mode")
             .child(
                 div()
@@ -226,7 +251,19 @@ impl LeCamApp {
                         .child(div().text_xs().text_color(muted).child("Frame rate"))
                         .child(div().h_flex().flex_wrap().gap_1().children(fps_buttons)),
                 )
-            });
+            })
+            .child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Framing guide (preview only)"),
+                    )
+                    .child(div().h_flex().flex_wrap().gap_1().children(guide_buttons)),
+            );
 
         // Hardware V4L2 controls only — software zoom/color fallbacks live in Effects to avoid duplicates
         let hw_controls: Vec<_> = self
@@ -1051,9 +1088,14 @@ impl LeCamApp {
                                     .into_any_element(),
                             );
                         }
-                        ParamKind::Path { .. } => {
+                        ParamKind::Path { extension } => {
                             let key_cb = key.clone();
-                            let lut_input = self.lut_path_input.clone();
+                            let is_cube = extension.eq_ignore_ascii_case("cube");
+                            let path_input = if is_cube {
+                                self.lut_path_input.clone()
+                            } else {
+                                self.overlay_path_input.clone()
+                            };
                             param_rows.push(
                                 div()
                                     .v_flex()
@@ -1082,20 +1124,26 @@ impl LeCamApp {
                                             .child(
                                                 div()
                                                     .flex_1()
-                                                    .child(Input::new(&lut_input).small()),
+                                                    .child(Input::new(&path_input).small()),
                                             )
                                             .child(
-                                                Button::new(("apply-lut-path", inst_id as usize))
+                                                Button::new(("apply-file-path", inst_id as usize))
                                                     .small()
                                                     .outline()
                                                     .label("Load")
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            let p_str = this
-                                                                .lut_path_input
-                                                                .read(cx)
-                                                                .value()
-                                                                .to_string();
+                                                            let p_str = if is_cube {
+                                                                this.lut_path_input
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .to_string()
+                                                            } else {
+                                                                this.overlay_path_input
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .to_string()
+                                                            };
                                                             if let Some(n) = this
                                                                 .effects_chain
                                                                 .nodes
@@ -1104,7 +1152,9 @@ impl LeCamApp {
                                                             {
                                                                 n.params.insert(
                                                                     key_cb.clone(),
-                                                                    ParamValue::Path(p_str),
+                                                                    ParamValue::Path(
+                                                                        p_str.trim().to_owned(),
+                                                                    ),
                                                                 );
                                                                 this.push_effects_chain(cx);
                                                             }
@@ -1352,6 +1402,7 @@ impl LeCamApp {
             (Some((1280, 720)), "720p"),
             (Some((1920, 1080)), "1080p"),
             (Some((640, 480)), "480p"),
+            (Some((720, 1280)), "9:16"),
         ];
         let cur_out_res = self
             .vcam_spec
@@ -1619,6 +1670,88 @@ impl LeCamApp {
                                     .send(Command::SetVirtualCam(this.vcam_spec.clone()));
                                 cx.notify();
                             })),
+                    ),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .when(self.vcam_spec.paused_image_path.is_some(), |d| {
+                                        d.child(modified_dot())
+                                    })
+                                    .child("Custom privacy slate image"),
+                            )
+                            .child(
+                                Button::new("clear-slate-img")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(self.vcam_spec.paused_image_path.is_none())
+                                    .icon(IconName::RotateCcw)
+                                    .tooltip("Revert to default slate graphic")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.vcam_spec.paused_image_path = None;
+                                        this.paused_slate_input.update(cx, |st, cx| {
+                                            st.set_value(String::new(), window, cx);
+                                        });
+                                        this.engine
+                                            .send(Command::SetVirtualCam(this.vcam_spec.clone()));
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().flex_1().child(Input::new(&self.paused_slate_input).small()))
+                            .child(
+                                Button::new("apply-slate-img")
+                                    .small()
+                                    .outline()
+                                    .label("Set")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let raw = this
+                                            .paused_slate_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_owned();
+                                        if raw.is_empty() {
+                                            this.vcam_spec.paused_image_path = None;
+                                        } else {
+                                            let path = std::path::PathBuf::from(&raw);
+                                            if !path.is_file() {
+                                                this.show_toast(
+                                                    format!("Slate image not found: {raw}"),
+                                                    true,
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            this.vcam_spec.paused_image_path = Some(path);
+                                        }
+                                        this.engine
+                                            .send(Command::SetVirtualCam(this.vcam_spec.clone()));
+                                        this.show_toast(
+                                            "Updated privacy slate image".to_owned(),
+                                            false,
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -1936,6 +2069,80 @@ impl LeCamApp {
                     })
                     .collect();
                 el.child(div().h_flex().flex_wrap().gap_1().children(pills))
+                    // Quick one-click studio audio presets
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child("Audio preset"))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("aud-preset-natural")
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(is_rec)
+                                            .label("Natural")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.record_spec.noise_filter_enabled = true;
+                                                this.record_spec.noise_highpass_hz = 85;
+                                                this.record_spec.noise_threshold_db = -42;
+                                                this.record_spec.noise_reduction_ratio = 3;
+                                                this.record_spec.vocal_compressor_enabled = false;
+                                                this.record_spec.limiter_enabled = true;
+                                                this.push_record_spec(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("aud-preset-broadcast")
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(is_rec)
+                                            .label("Broadcast")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.record_spec.noise_filter_enabled = true;
+                                                this.record_spec.noise_highpass_hz = 85;
+                                                this.record_spec.noise_threshold_db = -38;
+                                                this.record_spec.noise_reduction_ratio = 6;
+                                                this.record_spec.vocal_compressor_enabled = true;
+                                                this.record_spec.limiter_enabled = true;
+                                                this.push_record_spec(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("aud-preset-noisy")
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(is_rec)
+                                            .label("Noisy room")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.record_spec.noise_filter_enabled = true;
+                                                this.record_spec.noise_highpass_hz = 100;
+                                                this.record_spec.noise_threshold_db = -34;
+                                                this.record_spec.noise_reduction_ratio = 12;
+                                                this.record_spec.vocal_compressor_enabled = true;
+                                                this.record_spec.limiter_enabled = true;
+                                                this.push_record_spec(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("aud-preset-raw")
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(is_rec)
+                                            .label("Raw")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.record_spec.noise_filter_enabled = false;
+                                                this.record_spec.vocal_compressor_enabled = false;
+                                                this.record_spec.limiter_enabled = false;
+                                                this.push_record_spec(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
                     // Noise filter / denoiser section
                     .child(
                         div()
@@ -2158,7 +2365,80 @@ impl LeCamApp {
                                                 ),
                                         ),
                                 )
-                            }),
+                            })
+                            // Vocal dynamics (soft-knee compressor + -1 dBFS brickwall limiter)
+                            .child(
+                                div()
+                                    .pt_1p5()
+                                    .border_t_1()
+                                    .border_color(border.opacity(0.55))
+                                    .v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(
+                                                        self.record_spec.vocal_compressor_enabled,
+                                                        |el| el.child(modified_dot()),
+                                                    )
+                                                    .child("Vocal compressor (3:1)"),
+                                            )
+                                            .child(
+                                                Switch::new("rec-comp-sw")
+                                                    .checked(
+                                                        self.record_spec.vocal_compressor_enabled,
+                                                    )
+                                                    .disabled(is_rec)
+                                                    .accessibility_label("Vocal compressor")
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.record_spec
+                                                                .vocal_compressor_enabled =
+                                                                *checked;
+                                                            this.push_record_spec(cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(self.record_spec.limiter_enabled, |el| {
+                                                        el.child(modified_dot())
+                                                    })
+                                                    .child("Peak limiter (-1 dBFS)"),
+                                            )
+                                            .child(
+                                                Switch::new("rec-lim-sw")
+                                                    .checked(self.record_spec.limiter_enabled)
+                                                    .disabled(is_rec)
+                                                    .accessibility_label("Brickwall peak limiter")
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.record_spec.limiter_enabled =
+                                                                *checked;
+                                                            this.push_record_spec(cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            ),
                     )
                     // Live level bar with threshold marker
                     .child(
@@ -2221,6 +2501,7 @@ impl LeCamApp {
             SnapshotFormat::Png,
             SnapshotFormat::Jpeg,
             SnapshotFormat::Webp,
+            SnapshotFormat::Avif,
         ];
         let timers = [(0u32, "0s"), (3, "3s"), (5, "5s"), (10, "10s")];
         let bursts = [

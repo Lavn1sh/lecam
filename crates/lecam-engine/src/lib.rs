@@ -1216,8 +1216,12 @@ impl EngineWorker {
                     .loopback_sink
                     .as_ref()
                     .is_none_or(|s| s.device_path() != path);
+                let paused_img = spec
+                    .paused_image_path
+                    .as_deref()
+                    .filter(|p| !p.as_os_str().is_empty());
                 if needs_reopen {
-                    match V4l2LoopbackSink::open(&path, out_w, out_h, out_fps) {
+                    match V4l2LoopbackSink::open(&path, out_w, out_h, out_fps, paused_img) {
                         Ok(sink) => {
                             self.last_vcam_frame_at = Instant::now();
                             self.loopback_sink = Some(sink);
@@ -1227,6 +1231,8 @@ impl EngineWorker {
                             self.loopback_sink = None;
                         }
                     }
+                } else if let Some(sink) = self.loopback_sink.as_mut() {
+                    sink.set_paused_image(paused_img);
                 }
             } else {
                 self.loopback_sink = None;
@@ -1249,18 +1255,24 @@ impl EngineWorker {
 
         // 2. PipeWire virtual camera node
         if spec.enable_pipewire {
+            let paused_img = spec
+                .paused_image_path
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty());
             let needs_restart = self
                 .pw_vcam
                 .as_ref()
                 .is_none_or(|pw| !pw.is_alive() || pw.dimensions() != (out_w & !1, out_h & !1));
             if needs_restart {
                 self.pw_vcam = None;
-                match PipeWireVirtualCam::start(out_w, out_h, out_fps) {
+                match PipeWireVirtualCam::start(out_w, out_h, out_fps, paused_img) {
                     Ok(pw) => self.pw_vcam = Some(pw),
                     Err(err) => {
                         last_err = Some(err.to_string());
                     }
                 }
+            } else if let Some(pw) = &self.pw_vcam {
+                pw.set_paused_image(paused_img);
             }
         } else {
             self.pw_vcam = None;

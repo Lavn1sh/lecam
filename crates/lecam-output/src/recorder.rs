@@ -335,8 +335,8 @@ pub fn enumerate_audio_sources() -> Vec<AudioSourceInfo> {
     }
 }
 
-/// Real-time microphone noise filter configuration applied in both `MicLevelMonitor` (so the
-/// live level meter previews the denoised signal) and `GstRecorder` (for recorded video audio).
+/// Real-time microphone DSP configuration applied in both `MicLevelMonitor` (so the
+/// live level meter previews the processed signal) and `GstRecorder` (for recorded video audio).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MicNoiseFilter {
     pub enabled: bool,
@@ -346,6 +346,16 @@ pub struct MicNoiseFilter {
     pub highpass_hz: u32,
     /// Expander attenuation ratio (`2..=20`; e.g. `3` gentle, `6` balanced, `12` strong).
     pub ratio: u32,
+    /// Soft-knee vocal dynamics compressor (`-18 dBFS`, `3:1`, `+3 dB` makeup).
+    pub compressor_enabled: bool,
+    /// `-1 dBFS` brickwall peak limiter to prevent clipping.
+    pub limiter_enabled: bool,
+}
+
+impl MicNoiseFilter {
+    pub const fn any_active(self) -> bool {
+        self.enabled || self.compressor_enabled || self.limiter_enabled
+    }
 }
 
 impl Default for MicNoiseFilter {
@@ -355,6 +365,8 @@ impl Default for MicNoiseFilter {
             threshold_db: -38,
             highpass_hz: 85,
             ratio: 6,
+            compressor_enabled: false,
+            limiter_enabled: false,
         }
     }
 }
@@ -366,6 +378,8 @@ impl From<&RecordSpec> for MicNoiseFilter {
             threshold_db: spec.noise_threshold_db,
             highpass_hz: spec.noise_highpass_hz,
             ratio: spec.noise_reduction_ratio,
+            compressor_enabled: spec.vocal_compressor_enabled,
+            limiter_enabled: spec.limiter_enabled,
         }
     }
 }
@@ -391,7 +405,7 @@ fn attach_noise_gate_probe(
     let state = parking_lot::Mutex::new((AudioNoiseGate::new(48_000), Vec::<f32>::new()));
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let cfg = params.snapshot();
-        if !cfg.enabled {
+        if !cfg.any_active() {
             let mut guard = state.lock();
             guard.0.process_interleaved(&mut [], 2, cfg);
             return gst::PadProbeReturn::Ok;
@@ -801,8 +815,12 @@ impl GstRecorder {
         };
 
         let encoder_summary = if let Some(aud) = &probed_audio {
-            let filter_tag = if noise_filter.enabled {
+            let filter_tag = if noise_filter.enabled && noise_filter.compressor_enabled {
+                " (Denoise + Comp)"
+            } else if noise_filter.enabled {
                 " (Denoise)"
+            } else if noise_filter.compressor_enabled || noise_filter.limiter_enabled {
+                " (Dynamics)"
             } else {
                 ""
             };

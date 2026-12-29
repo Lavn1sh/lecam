@@ -16,6 +16,7 @@ struct VsOut {
 @group(0) @binding(1) var lut_tex: texture_3d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var<uniform> u: EffectUniforms;
+@group(0) @binding(4) var overlay_tex: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
@@ -236,6 +237,47 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let mask = smoothstep(u.p0.y, u.p0.y + max(u.p0.z, 0.02), dist);
             let bg = vec3<f32>(0.09, 0.11, 0.16);
             return vec4<f32>(mix(bg, c, mask), 1.0);
+        }
+        // 15: Image / Watermark / Frame Overlay
+        // p0: (mode 0=corner 1=full_frame, corner 0=BR 1=BL 2=TR 3=TL, scale, margin)
+        // p1: (opacity, overlay_aspect, frame_aspect, has_overlay)
+        case 15u: {
+            let base = textureSampleLevel(input_tex, linear_sampler, uv, 0.0).rgb;
+            if (u.p1.w < 0.5) {
+                return vec4<f32>(base, 1.0);
+            }
+            let opacity = clamp(u.p1.x, 0.0, 1.0);
+            if (u.p0.x >= 0.5) {
+                let ov = textureSampleLevel(overlay_tex, linear_sampler, uv, 0.0);
+                let a = clamp(ov.a * opacity, 0.0, 1.0);
+                return vec4<f32>(mix(base, ov.rgb, a), 1.0);
+            }
+            let scale = clamp(u.p0.z, 0.04, 1.0);
+            let margin = clamp(u.p0.w, 0.0, 0.25);
+            let ov_ar = max(u.p1.y, 0.1);
+            let fr_ar = max(u.p1.z, 0.1);
+            let box_w = scale;
+            let box_h = clamp(box_w * (fr_ar / ov_ar), 0.02, 1.0);
+            let corner = u32(round(u.p0.y)) % 4u;
+            var x0 = 1.0 - margin - box_w;
+            var y0 = 1.0 - margin - box_h;
+            if (corner == 1u) {
+                x0 = margin;
+                y0 = 1.0 - margin - box_h;
+            } else if (corner == 2u) {
+                x0 = 1.0 - margin - box_w;
+                y0 = margin;
+            } else if (corner == 3u) {
+                x0 = margin;
+                y0 = margin;
+            }
+            let local_uv = (uv - vec2<f32>(x0, y0)) / vec2<f32>(max(box_w, 0.001), max(box_h, 0.001));
+            if (local_uv.x >= 0.0 && local_uv.x <= 1.0 && local_uv.y >= 0.0 && local_uv.y <= 1.0) {
+                let ov = textureSampleLevel(overlay_tex, linear_sampler, local_uv, 0.0);
+                let a = clamp(ov.a * opacity, 0.0, 1.0);
+                return vec4<f32>(mix(base, ov.rgb, a), 1.0);
+            }
+            return vec4<f32>(base, 1.0);
         }
         default: {
             return textureSampleLevel(input_tex, linear_sampler, uv, 0.0);

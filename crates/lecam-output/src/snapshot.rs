@@ -52,6 +52,7 @@ pub fn save_snapshot_bgra(
         SnapshotFormat::Png => ImageFormat::Png,
         SnapshotFormat::Jpeg => ImageFormat::Jpeg,
         SnapshotFormat::Webp => ImageFormat::WebP,
+        SnapshotFormat::Avif => ImageFormat::Avif,
     };
 
     if format == SnapshotFormat::Jpeg {
