@@ -4,6 +4,7 @@ pub mod network;
 pub mod phone_link;
 pub mod pipewire;
 pub mod qr;
+pub mod rtmp_ingest;
 pub mod synthetic;
 pub mod v4l2;
 pub mod v4l2_sys;
@@ -25,6 +26,10 @@ pub use phone_link::{
 };
 pub use pipewire::{PipeWireNodeMatch, discover_pipewire_v4l2_nodes, find_pipewire_node_for_v4l2};
 pub use qr::QrMatrix;
+pub use rtmp_ingest::{
+    RTMP_INGEST_DEVICE_ID, RtmpIngestDevice, RtmpIngestHub, RtmpIngestServer,
+    rtmp_ingest_device_info,
+};
 pub use synthetic::{SYNTHETIC_DEVICE_ID, SyntheticBackend, SyntheticDevice};
 pub use v4l2::{V4l2Backend, V4l2Device};
 
@@ -108,6 +113,7 @@ pub struct CompositeCaptureBackend {
     include_synthetic: bool,
     network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
     phone_hub: Option<PhoneLinkHub>,
+    rtmp_hub: Option<RtmpIngestHub>,
 }
 
 impl CompositeCaptureBackend {
@@ -118,6 +124,7 @@ impl CompositeCaptureBackend {
             include_synthetic,
             network_cameras: Arc::new(RwLock::new(Vec::new())),
             phone_hub: None,
+            rtmp_hub: None,
         }
     }
 
@@ -125,6 +132,7 @@ impl CompositeCaptureBackend {
         include_synthetic: bool,
         network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
         phone_hub: PhoneLinkHub,
+        rtmp_hub: RtmpIngestHub,
     ) -> Self {
         Self {
             v4l2: V4l2Backend::new(),
@@ -132,6 +140,7 @@ impl CompositeCaptureBackend {
             include_synthetic,
             network_cameras,
             phone_hub: Some(phone_hub),
+            rtmp_hub: Some(rtmp_hub),
         }
     }
 }
@@ -147,6 +156,11 @@ impl CaptureBackend for CompositeCaptureBackend {
         {
             list.push(phone_link_device_info(None));
         }
+        if let Some(hub) = &self.rtmp_hub
+            && (hub.publishers() > 0 || hub.frames_received() > 0)
+        {
+            list.push(rtmp_ingest_device_info(None));
+        }
         if self.include_synthetic || list.is_empty() {
             list.extend(self.synthetic.enumerate()?);
         }
@@ -161,6 +175,12 @@ impl CaptureBackend for CompositeCaptureBackend {
                 .phone_hub
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Phone Link is not active"))?;
+            Ok(Box::new(hub.open_device()))
+        } else if id.as_str() == RTMP_INGEST_DEVICE_ID {
+            let hub = self
+                .rtmp_hub
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("RTMP Ingest is not active"))?;
             Ok(Box::new(hub.open_device()))
         } else if let Some(spec) = self
             .network_cameras

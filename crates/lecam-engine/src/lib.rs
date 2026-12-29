@@ -15,7 +15,8 @@ use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use lecam_capture::{
     CaptureBackend, CaptureDevice, CaptureEvent, CompositeCaptureBackend, PHONE_LINK_DEVICE_ID,
-    PhoneLinkHub, PhoneLinkServer, StreamHandle, is_adb_available,
+    PhoneLinkHub, PhoneLinkServer, RTMP_INGEST_DEVICE_ID, RtmpIngestHub, RtmpIngestServer,
+    StreamHandle, is_adb_available,
 };
 use lecam_config::{
     AppSettings, ConfigStore, DeviceConfig, DevicePreset, Profile, default_preset_id_for_profile,
@@ -23,9 +24,10 @@ use lecam_config::{
 use lecam_core::{
     AudioSourceInfo, ControlDesc, ControlFlags, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta,
     FormatCaps, Frame, FrameFormat, NetworkCameraSpec, PhoneLinkState, PipelineStats, RecordSpec,
-    RecordingState, SW_CTRL_BRIGHTNESS, SW_CTRL_PAN, SW_CTRL_TILT, SW_CTRL_WB_TEMP, SW_CTRL_ZOOM,
-    SnapshotSpec, VcamSpec, VcamState, choose_preferred_format, is_software_control_id,
-    slugify_control_name, sort_preset_controls, validate_network_stream_url,
+    RecordingState, RtmpIngestState, SW_CTRL_BRIGHTNESS, SW_CTRL_PAN, SW_CTRL_TILT,
+    SW_CTRL_WB_TEMP, SW_CTRL_ZOOM, SnapshotSpec, VcamSpec, VcamState, choose_preferred_format,
+    is_software_control_id, slugify_control_name, sort_preset_controls,
+    validate_network_stream_url,
 };
 use lecam_gpu::{
     GpuBlitter, GpuInit, GpuProcessor, MjpegDecoder, ProcessRequest, SharedGpuFrame,
@@ -137,6 +139,8 @@ pub enum Command {
     StartPhoneLink,
     StopPhoneLink,
     SetPhoneLinkUsbReverse(bool),
+    StartRtmpIngest,
+    StopRtmpIngest,
     GpuReset(GpuInit),
     Shutdown,
 }
@@ -186,6 +190,7 @@ pub enum Event {
     AudioSourcesChanged(Vec<AudioSourceInfo>),
     NetworkCamerasChanged(Vec<NetworkCameraSpec>),
     PhoneLinkStateChanged(PhoneLinkState),
+    RtmpIngestStateChanged(RtmpIngestState),
     Stats(PipelineStats),
     InfoMessage(String),
     Error(String),
@@ -239,10 +244,12 @@ impl EngineHandle {
                     .unwrap_or_default();
                 let network_cameras = Arc::new(RwLock::new(initial_net));
                 let phone_hub = PhoneLinkHub::new();
+                let rtmp_hub = RtmpIngestHub::new();
                 let backend = Box::new(CompositeCaptureBackend::with_network_and_phone(
                     opts.include_synthetic_camera,
                     Arc::clone(&network_cameras),
                     phone_hub.clone(),
+                    rtmp_hub.clone(),
                 ));
                 let mut worker = EngineWorker::new(
                     backend,
@@ -255,6 +262,7 @@ impl EngineHandle {
                     preview_worker,
                     network_cameras,
                     phone_hub,
+                    rtmp_hub,
                 );
                 worker.run();
             })?;
@@ -356,6 +364,9 @@ struct EngineWorker {
     phone_hub: PhoneLinkHub,
     phone_server: Option<PhoneLinkServer>,
     last_phone_clients: u32,
+    rtmp_hub: RtmpIngestHub,
+    rtmp_server: Option<RtmpIngestServer>,
+    last_rtmp_publishers: u32,
 
     pending_snap: Option<PendingSnapshots>,
     fps_measure: Option<FpsMeasurement>,
@@ -391,6 +402,7 @@ impl EngineWorker {
         preview: PreviewMailbox,
         network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
         phone_hub: PhoneLinkHub,
+        rtmp_hub: RtmpIngestHub,
     ) -> Self {
         let settings = store.load_settings().unwrap_or_default();
         let profiles = store.list_profiles().unwrap_or_default();
@@ -437,6 +449,9 @@ impl EngineWorker {
             phone_hub,
             phone_server: None,
             last_phone_clients: 0,
+            rtmp_hub,
+            rtmp_server: None,
+            last_rtmp_publishers: 0,
             pending_snap: None,
             fps_measure: None,
             recorder: None,
@@ -469,6 +484,7 @@ impl EngineWorker {
             adb_available: is_adb_available(),
             ..Default::default()
         }));
+        worker.emit(Event::RtmpIngestStateChanged(RtmpIngestState::default()));
         worker.emit_vcam_state(None);
         worker.refresh_devices();
 
@@ -540,6 +556,9 @@ impl EngineWorker {
         self.loopback_sink = None;
         self.pw_vcam = None;
         if let Some(mut srv) = self.phone_server.take() {
+            srv.stop();
+        }
+        if let Some(mut srv) = self.rtmp_server.take() {
             srv.stop();
         }
     }
@@ -729,6 +748,8 @@ impl EngineWorker {
             Command::StartPhoneLink => self.start_phone_link(),
             Command::StopPhoneLink => self.stop_phone_link(),
             Command::SetPhoneLinkUsbReverse(enable) => self.set_phone_link_usb_reverse(enable),
+            Command::StartRtmpIngest => self.start_rtmp_ingest(),
+            Command::StopRtmpIngest => self.stop_rtmp_ingest(),
             Command::GpuReset(init) => match GpuProcessor::new(init) {
                 Ok(mut proc) => {
                     if let Some(w) = &self.shader_watcher {
@@ -879,6 +900,45 @@ impl EngineWorker {
                 self.emit(Event::Error(msg));
             }
         }
+    }
+
+    fn start_rtmp_ingest(&mut self) {
+        if let Some(srv) = &self.rtmp_server {
+            self.emit(Event::RtmpIngestStateChanged(srv.state(None)));
+            return;
+        }
+        match RtmpIngestServer::start(self.rtmp_hub.clone()) {
+            Ok(srv) => {
+                let st = srv.state(None);
+                self.last_rtmp_publishers = st.connected_publishers;
+                self.rtmp_server = Some(srv);
+                self.emit(Event::RtmpIngestStateChanged(st));
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.emit(Event::RtmpIngestStateChanged(RtmpIngestState {
+                    last_error: Some(msg.clone()),
+                    ..Default::default()
+                }));
+                self.emit(Event::Error(format!("Failed starting RTMP ingest: {msg}")));
+            }
+        }
+    }
+
+    fn stop_rtmp_ingest(&mut self) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.device.info().id.as_str() == RTMP_INGEST_DEVICE_ID)
+        {
+            self.close_current_device(false);
+        }
+        if let Some(mut srv) = self.rtmp_server.take() {
+            srv.stop();
+        }
+        self.last_rtmp_publishers = 0;
+        self.emit(Event::RtmpIngestStateChanged(RtmpIngestState::default()));
+        self.refresh_devices();
     }
 
     /// Starts or stops the live microphone level monitor strictly on demand so LeCam never
@@ -1824,6 +1884,25 @@ impl EngineWorker {
                         .is_none_or(|s| s.device.info().id.as_str() != PHONE_LINK_DEVICE_ID)
                 {
                     self.open_device(DeviceId::new(PHONE_LINK_DEVICE_ID));
+                }
+            }
+        }
+
+        // 1c. Monitor RTMP push ingest publishers (Larix Broadcaster / OBS / Moblin)
+        if let Some(srv) = &self.rtmp_server {
+            let cur = self.rtmp_hub.publishers();
+            if cur != self.last_rtmp_publishers {
+                let newly_connected = cur > self.last_rtmp_publishers;
+                self.last_rtmp_publishers = cur;
+                self.emit(Event::RtmpIngestStateChanged(srv.state(None)));
+                self.refresh_devices();
+                if newly_connected
+                    && self
+                        .session
+                        .as_ref()
+                        .is_none_or(|s| s.device.info().id.as_str() != RTMP_INGEST_DEVICE_ID)
+                {
+                    self.open_device(DeviceId::new(RTMP_INGEST_DEVICE_ID));
                 }
             }
         }

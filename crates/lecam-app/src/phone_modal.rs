@@ -11,7 +11,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lecam_capture::{PHONE_LINK_DEVICE_ID, QrMatrix};
+use lecam_capture::{PHONE_LINK_DEVICE_ID, QrMatrix, RTMP_INGEST_DEVICE_ID};
 use lecam_core::DeviceId;
 use lecam_engine::Command;
 
@@ -23,6 +23,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PhoneModalTab {
     QrLink,
+    LarixRtmp,
     NetworkStream,
 }
 
@@ -32,15 +33,20 @@ impl LeCamApp {
         self.phone_modal_tab = tab;
         if tab == PhoneModalTab::QrLink && !self.phone_link_state.running {
             self.engine.send(Command::StartPhoneLink);
+        } else if tab == PhoneModalTab::LarixRtmp && !self.rtmp_ingest_state.running {
+            self.engine.send(Command::StartRtmpIngest);
         }
         cx.notify();
     }
 
     pub(crate) fn close_phone_modal(&mut self, cx: &mut Context<Self>) {
         self.phone_modal_open = false;
-        // Zero open ports when unused: stop the local server if no phone is connected.
+        // Zero open ports when unused: stop local servers if no phone/publisher is connected.
         if self.phone_link_state.running && self.phone_link_state.connected_clients == 0 {
             self.engine.send(Command::StopPhoneLink);
+        }
+        if self.rtmp_ingest_state.running && self.rtmp_ingest_state.connected_publishers == 0 {
+            self.engine.send(Command::StopRtmpIngest);
         }
         cx.notify();
     }
@@ -79,12 +85,29 @@ impl LeCamApp {
                 }))
             })
             .child({
+                let sel = active_tab == PhoneModalTab::LarixRtmp;
+                let b = Button::new("pm-tab-rtmp")
+                    .small()
+                    .flex_1()
+                    .icon(IconName::Radio)
+                    .label("Larix / RTMP")
+                    .selected(sel);
+                let b = if sel { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(|this, _, _, cx| {
+                    this.phone_modal_tab = PhoneModalTab::LarixRtmp;
+                    if !this.rtmp_ingest_state.running {
+                        this.engine.send(Command::StartRtmpIngest);
+                    }
+                    cx.notify();
+                }))
+            })
+            .child({
                 let sel = active_tab == PhoneModalTab::NetworkStream;
                 let b = Button::new("pm-tab-net")
                     .small()
                     .flex_1()
                     .icon(IconName::Globe)
-                    .label("Network Stream")
+                    .label("Pull Stream")
                     .selected(sel);
                 let b = if sel { b.primary() } else { b.ghost() };
                 b.on_click(cx.listener(|this, _, _, cx| {
@@ -301,7 +324,7 @@ impl LeCamApp {
                                     )
                                     .child(div().text_xs().text_color(muted).child(
                                         if st.adb_available {
-                                            "Streams over USB cable via http://127.0.0.1 with zero Wi-Fi jitter"
+                                            "Streams over USB cable via http://localhost with zero Wi-Fi jitter"
                                         } else {
                                             "Install `android-tools` (adb) to enable wired USB mode"
                                         },
@@ -344,6 +367,172 @@ impl LeCamApp {
                             )
                             .child(
                                 Button::new("pm-done-qr")
+                                    .small()
+                                    .primary()
+                                    .label("Done")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_phone_modal(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            PhoneModalTab::LarixRtmp => {
+                let st = self.rtmp_ingest_state.clone();
+                let connected = st.connected_publishers > 0;
+                let is_rtmp_active = self
+                    .active_device
+                    .as_ref()
+                    .is_some_and(|d| d.id.as_str() == RTMP_INGEST_DEVICE_ID);
+
+                div()
+                    .v_flex()
+                    .gap_3()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .size(px(8.0))
+                                    .rounded_full()
+                                    .bg(if connected {
+                                        success
+                                    } else if st.running {
+                                        Hsla::from(rgb(0xe9c16c))
+                                    } else {
+                                        muted
+                                    }),
+                            )
+                            .child(div().text_xs().font_semibold().child(if connected {
+                                "Receiving H.264 hardware stream".to_owned()
+                            } else if st.running {
+                                "Listening for Larix Broadcaster / RTMP push…".to_owned()
+                            } else {
+                                "Ingest server stopped".to_owned()
+                            })),
+                    )
+                    .when_some(st.ingest_url.clone(), |d, url| {
+                        let url_copy = url.clone();
+                        d.child(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .w_full()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Outgoing connection URL (paste into Larix / OBS)"),
+                                )
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .w_full()
+                                        .min_w_0()
+                                        .p_2()
+                                        .rounded_lg()
+                                        .bg(well_bg)
+                                        .border_1()
+                                        .border_color(border)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_medium()
+                                                .truncate()
+                                                .child(url),
+                                        )
+                                        .child(
+                                            Button::new("pm-copy-rtmp-url")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::Copy)
+                                                .label("Copy")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(url_copy.clone()),
+                                                    );
+                                                    this.show_toast(
+                                                        "Copied RTMP ingest URL".to_owned(),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .p_2p5()
+                            .rounded_lg()
+                            .bg(well_bg)
+                            .border_1()
+                            .border_color(border)
+                            .v_flex()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(fg)
+                                    .child("Larix Broadcaster setup (Android & iOS):"),
+                            )
+                            .child("1. Open Settings → Connections → New Connection.")
+                            .child("2. Paste the rtmp:// URL above as URL (Mode: Video only, Codec: H.264 / AVC).")
+                            .child("3. Save, tap the red Start button — LeCam switches to your phone automatically with hardware decoding."),
+                    )
+                    .when(connected && !is_rtmp_active, |d| {
+                        d.child(
+                            Button::new("pm-switch-rtmp")
+                                .small()
+                                .primary()
+                                .icon(IconName::Radio)
+                                .label("Switch to Larix / RTMP Ingest")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.engine
+                                        .send(Command::OpenDevice(DeviceId::new(RTMP_INGEST_DEVICE_ID)));
+                                    this.phone_modal_open = false;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when_some(st.last_error, |d, err| {
+                        d.child(div().text_xs().text_color(warning).child(err))
+                    })
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new("pm-toggle-rtmp")
+                                    .small()
+                                    .outline()
+                                    .label(if st.running {
+                                        "Stop ingest"
+                                    } else {
+                                        "Start ingest"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        if st.running {
+                                            this.engine.send(Command::StopRtmpIngest);
+                                        } else {
+                                            this.engine.send(Command::StartRtmpIngest);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("pm-done-rtmp")
                                     .small()
                                     .primary()
                                     .label("Done")

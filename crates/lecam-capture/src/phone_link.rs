@@ -289,23 +289,71 @@ impl PhoneLinkServer {
     }
 
     pub fn set_usb_reverse(&mut self, enable: bool) -> Result<()> {
+        self.adb_available = is_adb_available();
         if !self.adb_available {
             bail!("`adb` (android-tools) is not installed on PATH");
         }
         let port_spec = format!("tcp:{}", self.port);
         if enable {
-            let out = ProcessCommand::new("adb")
-                .args(["reverse", &port_spec, &port_spec])
+            // Check connected adb devices first so we can target the USB device (-d) cleanly
+            // and give actionable messages if USB debugging is unauthorized or unplugged.
+            let dev_out = ProcessCommand::new("adb")
+                .arg("devices")
                 .output()
+                .context("failed running `adb devices`")?;
+            let dev_stdout = String::from_utf8_lossy(&dev_out.stdout);
+            let mut has_authorized = false;
+            let mut has_unauthorized = false;
+            for line in dev_stdout.lines().skip(1) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    match parts[1] {
+                        "device" => has_authorized = true,
+                        "unauthorized" => has_unauthorized = true,
+                        _ => {}
+                    }
+                }
+            }
+            if !has_authorized {
+                if has_unauthorized {
+                    bail!(
+                        "Android phone is unauthorized — tap 'Allow USB debugging' on your phone screen, then toggle USB mode again."
+                    );
+                }
+                bail!(
+                    "No Android USB device detected — plug in your USB cable and enable USB debugging in Developer Options."
+                );
+            }
+
+            // Try targeting the USB device explicitly (-d) first so wireless adb or emulators
+            // don't trigger "more than one device/emulator"; fall back to plain `adb reverse`.
+            let out = ProcessCommand::new("adb")
+                .args(["-d", "reverse", &port_spec, &port_spec])
+                .output()
+                .or_else(|_| {
+                    ProcessCommand::new("adb")
+                        .args(["reverse", &port_spec, &port_spec])
+                        .output()
+                })
                 .context("failed running `adb reverse`")?;
             if !out.status.success() {
+                let fallback = ProcessCommand::new("adb")
+                    .args(["reverse", &port_spec, &port_spec])
+                    .output();
+                if let Ok(fb) = fallback
+                    && fb.status.success()
+                {
+                    self.usb_reverse_active = true;
+                    return Ok(());
+                }
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                bail!(
-                    "adb reverse failed (connect Android phone with USB debugging enabled): {stderr}"
-                );
+                bail!("adb reverse failed: {stderr}");
             }
             self.usb_reverse_active = true;
         } else {
+            let _ = ProcessCommand::new("adb")
+                .args(["-d", "reverse", "--remove", &port_spec])
+                .output();
             let _ = ProcessCommand::new("adb")
                 .args(["reverse", "--remove", &port_spec])
                 .output();
@@ -319,7 +367,9 @@ impl PhoneLinkServer {
             let scheme = if self.tls_enabled { "https" } else { "http" };
             format!("{scheme}://{ip}:{}", self.port)
         });
-        let usb_url = Some(format!("http://127.0.0.1:{}", self.port));
+        // Use `http://localhost:<port>` (always a W3C Secure Context on Android Chrome/Firefox
+        // without HTTPS-First redirect issues).
+        let usb_url = Some(format!("http://localhost:{}", self.port));
         PhoneLinkState {
             running: true,
             lan_url,

@@ -22,7 +22,7 @@ use lecam_config::{CompositionGuide, ConfigStore, DevicePreset, Profile, ThemePr
 use lecam_core::{
     AudioSourceInfo, BackendKind, ControlDesc, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta,
     FormatCaps, FrameFormat, NetworkCameraSpec, ParamValue, PhoneLinkState, PipelineStats,
-    RecordSpec, RecordingState, SnapshotSpec, VcamSpec, VcamState,
+    RecordSpec, RecordingState, RtmpIngestState, SnapshotSpec, VcamSpec, VcamState,
 };
 use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
 
@@ -102,6 +102,7 @@ pub struct LeCamApp {
     pub(crate) audio_sources: Vec<AudioSourceInfo>,
     pub(crate) network_cameras: Vec<NetworkCameraSpec>,
     pub(crate) phone_link_state: PhoneLinkState,
+    pub(crate) rtmp_ingest_state: RtmpIngestState,
     pub(crate) phone_modal_open: bool,
     pub(crate) phone_modal_tab: PhoneModalTab,
     pub(crate) stats: PipelineStats,
@@ -336,6 +337,7 @@ impl LeCamApp {
             audio_sources: Vec::new(),
             network_cameras: settings.network_cameras,
             phone_link_state: PhoneLinkState::default(),
+            rtmp_ingest_state: RtmpIngestState::default(),
             phone_modal_open: false,
             phone_modal_tab: PhoneModalTab::QrLink,
             stats: PipelineStats::default(),
@@ -615,6 +617,9 @@ impl LeCamApp {
             }
             Event::PhoneLinkStateChanged(st) => {
                 self.phone_link_state = st;
+            }
+            Event::RtmpIngestStateChanged(st) => {
+                self.rtmp_ingest_state = st;
             }
             Event::Stats(st) => {
                 self.stats = st;
@@ -1251,12 +1256,16 @@ impl LeCamApp {
                     })
                     .children(camera_pills)
                     .child({
-                        let active = self.phone_modal_open || self.phone_link_state.running;
+                        let active = self.phone_modal_open
+                            || self.phone_link_state.running
+                            || self.rtmp_ingest_state.running;
                         let b = Button::new("hdr-phone-link")
                             .small()
                             .icon(IconName::Smartphone)
                             .selected(active)
-                            .tooltip("Connect phone (QR) or network stream (RTSP / HTTP / SRT)");
+                            .tooltip(
+                                "Connect phone (QR), Larix RTMP ingest, or network stream (HTTP / RTSP / SRT)",
+                            );
                         let b = if active { b.primary() } else { b.outline() };
                         b.on_click(cx.listener(|this, _, _, cx| {
                             if this.phone_modal_open {

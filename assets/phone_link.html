@@ -276,13 +276,22 @@
     try {
       let blob = null;
       if (typeof OffscreenCanvas !== 'undefined') {
-        if (!offscreen || offscreen.width !== w || offscreen.height !== h) {
-          offscreen = new OffscreenCanvas(w, h);
-          offCtx = offscreen.getContext('2d', { alpha: false, desynchronized: true });
+        try {
+          if (!offscreen || offscreen.width !== w || offscreen.height !== h) {
+            offscreen = new OffscreenCanvas(w, h);
+            offCtx = offscreen.getContext('2d', { alpha: false }) || offscreen.getContext('2d');
+          }
+          if (offCtx && typeof offscreen.convertToBlob === 'function') {
+            offCtx.drawImage(video, 0, 0, w, h);
+            blob = await offscreen.convertToBlob({ type: 'image/jpeg', quality: jpegQuality });
+          }
+        } catch (_) {
+          offscreen = null;
+          offCtx = null;
+          blob = null;
         }
-        offCtx.drawImage(video, 0, 0, w, h);
-        blob = await offscreen.convertToBlob({ type: 'image/jpeg', quality: jpegQuality });
-      } else {
+      }
+      if (!blob) {
         if (canvas.width !== w || canvas.height !== h) {
           canvas.width = w;
           canvas.height = h;
@@ -297,7 +306,8 @@
       lastKb = Math.round(buf.byteLength / 1024);
       ws.send(buf);
       framesSent++;
-    } catch (_) {
+    } catch (e) {
+      showError('Frame encode error: ' + (e && e.message ? e.message : String(e)));
     } finally {
       encoding = false;
     }

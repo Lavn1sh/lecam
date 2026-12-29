@@ -153,6 +153,16 @@ pub struct PhoneLinkState {
     pub last_error: Option<String>,
 }
 
+/// Live status of the on-demand RTMP push ingest server (for Larix Broadcaster, OBS, Moblin).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtmpIngestState {
+    pub running: bool,
+    pub ingest_url: Option<String>,
+    pub port: u16,
+    pub connected_publishers: u32,
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub id: DeviceId,
