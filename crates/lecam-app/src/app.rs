@@ -188,6 +188,17 @@ pub(crate) fn clean_device_display_name(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+fn truncate_pill_label(raw: &str, max_chars: usize) -> String {
+    let count = raw.chars().count();
+    if count <= max_chars {
+        raw.to_owned()
+    } else {
+        let mut s: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
 impl LeCamApp {
     pub fn new(
         include_synthetic: bool,
@@ -1293,21 +1304,34 @@ impl LeCamApp {
             _ => None,
         };
 
-        let camera_pills: Vec<AnyElement> = self
-            .devices
+        // Include transient active sources (such as Screen / Window Share) in the top bar
+        // so the user can see them active and click to toggle them off directly.
+        let mut top_bar_devices = self.devices.clone();
+        if let Some(active) = &self.active_device
+            && !top_bar_devices.iter().any(|d| d.id == active.id)
+        {
+            top_bar_devices.push(active.clone());
+        }
+
+        let camera_pills: Vec<AnyElement> = top_bar_devices
             .iter()
             .enumerate()
             .map(|(i, dev)| {
                 let is_active = active_dev_id.as_ref() == Some(&dev.id);
                 let id_clone = dev.id.clone();
-                let label = clean_device_display_name(&dev.name);
+                let full_name = clean_device_display_name(&dev.name);
+                let label = truncate_pill_label(&full_name, 24);
                 let tooltip = if is_active {
-                    format!(
-                        "{} ({}) — click to release for OBS/browser",
-                        dev.name, dev.path
-                    )
+                    if dev.backend == BackendKind::VirtualSource {
+                        format!("{full_name} ({}) — click to stop", dev.path)
+                    } else {
+                        format!(
+                            "{full_name} ({}) — click to release for OBS/browser",
+                            dev.path
+                        )
+                    }
                 } else {
-                    format!("Switch to {} ({})", dev.name, dev.path)
+                    format!("Switch to {full_name} ({})", dev.path)
                 };
                 let b = Button::new(("hdr-dev", i))
                     .small()

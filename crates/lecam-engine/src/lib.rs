@@ -1027,7 +1027,12 @@ impl EngineWorker {
         };
         let base_slug = {
             let s = slugify_control_name(&clean_name);
-            if s.is_empty() { "vsrc".to_owned() } else { s }
+            let capped: String = s.chars().take(32).collect();
+            if capped.is_empty() {
+                "vsrc".to_owned()
+            } else {
+                capped
+            }
         };
         let mut id = base_slug.clone();
         let mut n = 2usize;
@@ -1877,11 +1882,27 @@ impl EngineWorker {
 
         // When recording, always read back at the recorder's exact negotiated dimensions so
         // dynamic phone rotations or resolution changes never drop frames or yield 0-byte files.
+        // When streaming to a virtual camera, match the active virtual camera sink's exact
+        // negotiated dimensions so arbitrarily sized screenshots/images scale cleanly on GPU.
         let sink_size = if let Some((rw, rh)) = rec_dims {
             Some((rw.max(16), rh.max(16)))
         } else if need_vcam {
-            let w = self.vcam_spec.output_width.unwrap_or(frame.format.width) & !1;
-            let h = self.vcam_spec.output_height.unwrap_or(frame.format.height) & !1;
+            let active_vcam_dims = self
+                .pw_vcam
+                .as_ref()
+                .filter(|p| p.is_alive())
+                .map(PipeWireVirtualCam::dimensions)
+                .or_else(|| {
+                    self.loopback_sink
+                        .as_ref()
+                        .map(V4l2LoopbackSink::dimensions)
+                });
+            let (w, h) = active_vcam_dims.unwrap_or_else(|| {
+                (
+                    self.vcam_spec.output_width.unwrap_or(frame.format.width) & !1,
+                    self.vcam_spec.output_height.unwrap_or(frame.format.height) & !1,
+                )
+            });
             Some((w.max(16), h.max(16)))
         } else {
             None

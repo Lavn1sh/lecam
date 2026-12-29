@@ -146,12 +146,15 @@ impl CaptureDevice for ImageFileDevice {
     }
 
     fn formats(&self) -> Result<Vec<FormatCaps>> {
-        let (w, h) = image::image_dimensions(&self.path)
-            .map(|(w, h)| ((w.min(1920) & !1).max(16), (h.min(1080) & !1).max(16)))
+        let (w, h) = image::ImageReader::open(&self.path)
+            .ok()
+            .and_then(|r| r.with_guessed_format().ok())
+            .and_then(|r| r.into_dimensions().ok())
+            .map(|(w, h)| compute_even_image_dims(w, h))
             .unwrap_or((1280, 720));
         Ok(vec![FormatCaps {
-            fourcc: PixelFormat::Nv12,
-            description: "Static Image (NV12)".to_owned(),
+            fourcc: PixelFormat::Rgba,
+            description: "Static Image (RGBA lossless)".to_owned(),
             sizes: vec![SizeCaps {
                 width: w,
                 height: h,
@@ -174,21 +177,27 @@ impl CaptureDevice for ImageFileDevice {
     }
 
     fn start(&mut self, _fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle> {
-        let img = image::open(&self.path)
-            .with_context(|| format!("failed opening image source {}", self.path.display()))?;
-        let (orig_w, orig_h) = (img.width(), img.height());
-        let resized = if orig_w > 1920 || orig_h > 1080 {
-            img.resize(1920, 1080, image::imageops::FilterType::Triangle)
+        let mut reader = image::ImageReader::open(&self.path)
+            .with_context(|| format!("failed opening image source {}", self.path.display()))?
+            .with_guessed_format()
+            .with_context(|| {
+                format!("could not detect image format for {}", self.path.display())
+            })?;
+        reader.no_limits();
+        let img = reader
+            .decode()
+            .with_context(|| format!("failed decoding image {}", self.path.display()))?;
+
+        let (w, h) = compute_even_image_dims(img.width(), img.height());
+        let prepared = if img.width() != w || img.height() != h {
+            img.resize_exact(w, h, image::imageops::FilterType::Triangle)
         } else {
             img
         };
-        let rgba = resized.to_rgba8();
-        let w = (rgba.width() & !1).max(16);
-        let h = (rgba.height() & !1).max(16);
-        let nv12 = Arc::new(rgba_to_nv12(rgba.as_raw(), rgba.width(), rgba.height()));
+        let rgba = Arc::new(prepared.to_rgba8().into_raw());
 
         let negotiated = FrameFormat {
-            fourcc: PixelFormat::Nv12,
+            fourcc: PixelFormat::Rgba,
             width: w,
             height: h,
             interval: Fraction::from_fps(30),
@@ -204,7 +213,7 @@ impl CaptureDevice for ImageFileDevice {
             .spawn(move || {
                 let mut seq = 0u64;
                 while !stop_worker.load(Ordering::Acquire) {
-                    let data = pool.acquire_from_slice(&nv12);
+                    let data = pool.acquire_from_slice(&rgba);
                     sink(CaptureEvent::Frame(Frame {
                         format: negotiated,
                         data,
@@ -223,6 +232,16 @@ impl CaptureDevice for ImageFileDevice {
             join,
         ))
     }
+}
+
+/// Computes aspect-preserving even `(width, height)` clamped safely into `16..=1920` × `16..=1080`.
+fn compute_even_image_dims(orig_w: u32, orig_h: u32) -> (u32, u32) {
+    let ow = orig_w.max(1) as f64;
+    let oh = orig_h.max(1) as f64;
+    let scale = (1920.0 / ow).min(1080.0 / oh).min(1.0);
+    let w = (((ow * scale).round() as u32) & !1).clamp(16, 1920);
+    let h = (((oh * scale).round() as u32) & !1).clamp(16, 1080);
+    (w, h)
 }
 
 pub struct VideoFileDevice {
@@ -566,6 +585,14 @@ fn gst_nv12_sample_to_frame(sample: &gst::Sample, pool: &FramePool, seq: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_even_image_dims_clamps_odd_and_oversized_screenshots() {
+        assert_eq!(compute_even_image_dims(604, 140), (604, 140));
+        assert_eq!(compute_even_image_dims(1365, 767), (1364, 766));
+        assert_eq!(compute_even_image_dims(3840, 2160), (1920, 1080));
+        assert_eq!(compute_even_image_dims(3000, 10), (1920, 16));
+    }
 
     #[test]
     fn rgba_to_nv12_produces_exact_plane_size_and_luma() {

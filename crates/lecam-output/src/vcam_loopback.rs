@@ -334,6 +334,10 @@ impl V4l2LoopbackSink {
         &self.path
     }
 
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub fn configure_format(&mut self, width: u32, height: u32) -> Result<()> {
         let width = (width & !1).max(16);
         let height = (height & !1).max(16);
