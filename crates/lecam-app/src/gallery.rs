@@ -1,8 +1,10 @@
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
-    time::SystemTime,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use gpui_kit::{
@@ -17,6 +19,104 @@ use gpui_kit::{
 };
 
 use crate::app::LeCamApp;
+
+const THUMB_WIDTH: u32 = 160;
+const THUMB_HEIGHT: u32 = 116;
+
+/// Bounded in-memory + disk-backed cache of downscaled `160×116` JPEG thumbnails so the gallery
+/// filmstrip uses `< 3 MB` of VRAM across dozens of high-res snapshots and opens with zero UI lag.
+pub struct ThumbnailCache {
+    cache_dir: PathBuf,
+    entries: HashMap<PathBuf, Arc<Image>>,
+    in_flight: HashSet<PathBuf>,
+}
+
+impl ThumbnailCache {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self {
+            cache_dir,
+            entries: HashMap::new(),
+            in_flight: HashSet::new(),
+        }
+    }
+
+    pub fn get(&self, path: &Path) -> Option<&Arc<Image>> {
+        self.entries.get(path)
+    }
+
+    pub fn prune_to(&mut self, keep: &HashSet<PathBuf>) {
+        self.entries.retain(|k, _| keep.contains(k));
+        self.in_flight.retain(|k| keep.contains(k));
+    }
+
+    pub fn remove_item(&mut self, item: &CapturedMedia) {
+        self.entries.remove(&item.path);
+        self.in_flight.remove(&item.path);
+        let cache_file = thumbnail_cache_path(&self.cache_dir, item);
+        let _ = fs::remove_file(cache_file);
+    }
+}
+
+fn thumbnail_cache_path(cache_dir: &Path, item: &CapturedMedia) -> PathBuf {
+    let mtime_secs = item
+        .modified
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in item.path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for byte in item.size_bytes.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for byte in mtime_secs.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    cache_dir.join(format!("{hash:016x}.jpg"))
+}
+
+/// Loads a cached `160×116` JPEG thumbnail from disk or generates and caches it off the UI thread.
+pub(crate) fn generate_or_load_thumbnail(
+    cache_dir: &Path,
+    item: &CapturedMedia,
+) -> Option<Vec<u8>> {
+    let cache_file = thumbnail_cache_path(cache_dir, item);
+    if let Ok(bytes) = fs::read(&cache_file)
+        && !bytes.is_empty()
+    {
+        return Some(bytes);
+    }
+
+    let decoded = image::open(&item.path).ok()?;
+    let resized = decoded.resize_to_fill(
+        THUMB_WIDTH,
+        THUMB_HEIGHT,
+        image::imageops::FilterType::Triangle,
+    );
+    let rgb = resized.to_rgb8();
+    let mut out = Vec::with_capacity(8192);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
+    encoder
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+
+    if fs::create_dir_all(cache_dir).is_ok() {
+        let tmp = cache_file.with_extension("jpg.tmp");
+        if fs::write(&tmp, &out).is_ok() {
+            let _ = fs::rename(&tmp, &cache_file);
+        }
+    }
+
+    Some(out)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
@@ -165,6 +265,76 @@ pub fn reveal_in_file_manager(path: &Path) -> anyhow::Result<()> {
 }
 
 impl LeCamApp {
+    /// Schedules background generation of downscaled `160×116` filmstrip thumbnails for any
+    /// snapshots not yet cached, keeping gallery memory bounded and UI frame times smooth.
+    pub(crate) fn ensure_thumbnails_queued(&mut self, cx: &mut Context<Self>) {
+        let keep: HashSet<PathBuf> = self
+            .recent_captures
+            .iter()
+            .filter(|c| c.kind == MediaKind::Photo)
+            .map(|c| c.path.clone())
+            .collect();
+        self.thumb_cache.prune_to(&keep);
+
+        let pending: Vec<CapturedMedia> = self
+            .recent_captures
+            .iter()
+            .filter(|c| {
+                c.kind == MediaKind::Photo
+                    && !self.thumb_cache.entries.contains_key(&c.path)
+                    && !self.thumb_cache.in_flight.contains(&c.path)
+            })
+            .cloned()
+            .collect();
+
+        if pending.is_empty() {
+            return;
+        }
+        for item in &pending {
+            self.thumb_cache.in_flight.insert(item.path.clone());
+        }
+
+        let cache_dir = self.thumb_cache.cache_dir.clone();
+        cx.spawn(async move |this, cx| {
+            // Process in small batches so thumbnails appear progressively without blocking UI.
+            for batch in pending.chunks(4) {
+                let batch_vec = batch.to_vec();
+                let dir = cache_dir.clone();
+                let decoded_batch: Vec<(PathBuf, Option<Vec<u8>>)> = smol::unblock(move || {
+                    batch_vec
+                        .into_iter()
+                        .map(|item| {
+                            let bytes = generate_or_load_thumbnail(&dir, &item);
+                            (item.path, bytes)
+                        })
+                        .collect()
+                })
+                .await;
+
+                let ok = this
+                    .update(cx, |app, cx| {
+                        let mut changed = false;
+                        for (path, maybe_bytes) in decoded_batch {
+                            app.thumb_cache.in_flight.remove(&path);
+                            if let Some(bytes) = maybe_bytes {
+                                let img = Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes));
+                                app.thumb_cache.entries.insert(path, img);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Renders the hybrid in-app Gallery & Photo Lightbox overlay directly over the camera stage:
     /// - **Photos**: Full GPU-rendered image preview with Previous/Next navigation for burst review
     /// - **Videos**: Instant Play-in-system-player & Reveal-in-folder handoff (zero playback bloat)
@@ -224,7 +394,7 @@ impl LeCamApp {
             .when_some(active_for_actions, |d, item| {
                 let p_folder = item.path.clone();
                 let p_open = item.path.clone();
-                let p_del = item.path.clone();
+                let del_item = item.clone();
                 let is_video = item.kind == MediaKind::Video;
                 d.child(
                     Button::new("gal-open-ext")
@@ -267,9 +437,10 @@ impl LeCamApp {
                         .icon(IconName::Trash)
                         .tooltip("Delete file from disk")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            match fs::remove_file(&p_del) {
+                            match fs::remove_file(&del_item.path) {
                                 Ok(()) => {
-                                    this.recent_captures.retain(|c| c.path != p_del);
+                                    this.thumb_cache.remove_item(&del_item);
+                                    this.recent_captures.retain(|c| c.path != del_item.path);
                                     if this.gallery_index >= this.recent_captures.len()
                                         && !this.recent_captures.is_empty()
                                     {
@@ -497,7 +668,8 @@ impl LeCamApp {
                 .into_any_element(),
         };
 
-        // Bottom thumbnail filmstrip (photos show GPU thumbnails, videos show crisp film cards)
+        // Bottom thumbnail filmstrip (photos show downscaled 160×116 cached thumbnails, videos
+        // show crisp film cards — preventing VRAM spikes across large snapshot libraries)
         let filmstrip_items: Vec<AnyElement> = self
             .recent_captures
             .iter()
@@ -506,10 +678,24 @@ impl LeCamApp {
                 let is_sel = idx == selected_idx;
                 let border_col = if is_sel { primary } else { border };
                 let inner: AnyElement = match item.kind {
-                    MediaKind::Photo => img(item.path.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .into_any_element(),
+                    MediaKind::Photo => {
+                        if let Some(thumb) = self.thumb_cache.get(&item.path) {
+                            img(ImageSource::Image(Arc::clone(thumb)))
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size_full()
+                                .h_flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(bg)
+                                .text_color(muted)
+                                .child(Icon::new(IconName::Image).xsmall())
+                                .into_any_element()
+                        }
+                    }
                     MediaKind::Video => div()
                         .size_full()
                         .v_flex()
@@ -585,5 +771,45 @@ impl LeCamApp {
                         .children(filmstrip_items),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{
+        CapturedMedia, MediaKind, THUMB_HEIGHT, THUMB_WIDTH, generate_or_load_thumbnail,
+        thumbnail_cache_path,
+    };
+
+    #[test]
+    fn generates_and_reuses_downscaled_jpeg_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("lecam-thumb-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache_dir = dir.join("thumbs");
+        fs::create_dir_all(&dir).unwrap();
+
+        let photo_path = dir.join("sample.png");
+        let img = image::RgbImage::from_fn(640, 480, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        img.save(&photo_path).unwrap();
+
+        let item = CapturedMedia::from_path(photo_path, MediaKind::Photo).expect("captured media");
+        let bytes1 = generate_or_load_thumbnail(&cache_dir, &item).expect("generated thumbnail");
+        let decoded = image::load_from_memory(&bytes1).expect("valid jpeg thumbnail");
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (THUMB_WIDTH, THUMB_HEIGHT)
+        );
+
+        let cached_file = thumbnail_cache_path(&cache_dir, &item);
+        assert!(cached_file.exists(), "thumbnail should be cached on disk");
+
+        let bytes2 = generate_or_load_thumbnail(&cache_dir, &item).expect("loaded cached thumb");
+        assert_eq!(bytes1, bytes2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

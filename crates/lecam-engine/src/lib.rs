@@ -31,8 +31,8 @@ use lecam_gpu::{
     full_effects_catalog,
 };
 use lecam_output::{
-    GstRecorder, MicLevelMonitor, MicNoiseFilter, PipeWireVirtualCam, V4l2LoopbackSink,
-    VideoRecordFrame, check_v4l2loopback_module, discover_v4l2loopback_devices,
+    GstRecorder, MicLevelMonitor, MicNoiseFilter, PipeWireNegotiatedFormat, PipeWireVirtualCam,
+    V4l2LoopbackSink, VideoRecordFrame, check_v4l2loopback_module, discover_v4l2loopback_devices,
     enumerate_audio_sources, save_snapshot_bgra,
 };
 use parking_lot::Mutex;
@@ -1370,11 +1370,12 @@ impl EngineWorker {
             .is_none_or(|p| p.spec.apply_effects);
 
         let need_recorder = self.recorder.is_some();
-        let need_vcam = self.loopback_sink.is_some()
-            || self
-                .pw_vcam
-                .as_ref()
-                .is_some_and(PipeWireVirtualCam::is_alive);
+        let pw_active_fmt = self.pw_vcam.as_ref().filter(|p| p.is_alive()).map_or(
+            PipeWireNegotiatedFormat::Idle,
+            PipeWireVirtualCam::active_format,
+        );
+        let need_vcam =
+            self.loopback_sink.is_some() || pw_active_fmt != PipeWireNegotiatedFormat::Idle;
 
         let sink_size = if need_recorder {
             Some((frame.format.width & !1, frame.format.height & !1))
@@ -1515,8 +1516,10 @@ impl EngineWorker {
     }
 
     fn fanout_cpu_sinks(&mut self, bgra: &[u8], width: u32, height: u32, ts: Duration) {
+        let mut nv12_ready = false;
         if let Some(rec) = &self.recorder {
             bgra_to_nv12(bgra, width, height, &mut self.nv12_scratch);
+            nv12_ready = true;
             rec.submit_frame(VideoRecordFrame {
                 nv12: self.nv12_scratch.clone(),
                 width: width & !1,
@@ -1526,15 +1529,20 @@ impl EngineWorker {
         }
 
         let has_loopback = self.loopback_sink.is_some();
-        let has_pw = self
-            .pw_vcam
-            .as_ref()
-            .is_some_and(PipeWireVirtualCam::is_alive);
-        if has_loopback || has_pw {
-            bgra_to_yuyv(bgra, width, height, &mut self.yuyv_scratch);
-            if has_pw && self.recorder.is_none() {
+        let pw_fmt = self.pw_vcam.as_ref().filter(|p| p.is_alive()).map_or(
+            PipeWireNegotiatedFormat::Idle,
+            PipeWireVirtualCam::active_format,
+        );
+
+        if has_loopback || pw_fmt != PipeWireNegotiatedFormat::Idle {
+            let need_yuyv = has_loopback || pw_fmt == PipeWireNegotiatedFormat::Yuy2;
+            if need_yuyv {
+                bgra_to_yuyv(bgra, width, height, &mut self.yuyv_scratch);
+            }
+            if pw_fmt == PipeWireNegotiatedFormat::Nv12 && !nv12_ready {
                 bgra_to_nv12(bgra, width, height, &mut self.nv12_scratch);
             }
+
             let paused = self.vcam_spec.paused;
             if let Some(lb) = self.loopback_sink.as_mut() {
                 if let Err(err) = lb.write_yuyv(&self.yuyv_scratch, width, height, paused) {
@@ -1543,8 +1551,17 @@ impl EngineWorker {
                     self.last_vcam_frame_at = Instant::now();
                 }
             }
-            if let Some(pw) = &self.pw_vcam {
-                pw.push_frame(bgra, &self.yuyv_scratch, &self.nv12_scratch, paused);
+            if pw_fmt != PipeWireNegotiatedFormat::Idle
+                && let Some(pw) = &self.pw_vcam
+            {
+                pw.push_frame(
+                    (pw_fmt == PipeWireNegotiatedFormat::Bgra).then_some(bgra),
+                    (pw_fmt == PipeWireNegotiatedFormat::Yuy2)
+                        .then_some(self.yuyv_scratch.as_slice()),
+                    (pw_fmt == PipeWireNegotiatedFormat::Nv12)
+                        .then_some(self.nv12_scratch.as_slice()),
+                    paused,
+                );
             }
         }
     }

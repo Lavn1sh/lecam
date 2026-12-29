@@ -402,6 +402,14 @@ impl ConfigStore {
         PathBuf::from("lecam.log")
     }
 
+    /// Disk cache directory for downscaled gallery photo thumbnails (`~/.cache/lecam/thumbs`).
+    pub fn thumbs_cache_dir() -> PathBuf {
+        if let Some(proj) = ProjectDirs::from("org", "lecam", "lecam") {
+            return proj.cache_dir().join("thumbs");
+        }
+        PathBuf::from(".lecam-cache/thumbs")
+    }
+
     pub fn settings_path(&self) -> PathBuf {
         self.root.join("settings.toml")
     }

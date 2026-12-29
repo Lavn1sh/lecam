@@ -28,7 +28,7 @@ use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
 
 use crate::{
     gallery::{
-        CapturedMedia, MediaKind, open_path_externally, reveal_in_file_manager,
+        CapturedMedia, MediaKind, ThumbnailCache, open_path_externally, reveal_in_file_manager,
         scan_recent_captures,
     },
     preview_sink::{AdaptivePreviewSink, aspect_fit_bounds},
@@ -112,6 +112,7 @@ pub struct LeCamApp {
     pub(crate) gallery_open: bool,
     pub(crate) gallery_index: usize,
     pub(crate) recent_captures: Vec<CapturedMedia>,
+    pub(crate) thumb_cache: ThumbnailCache,
     pub(crate) dragging_split: bool,
     pub(crate) snapshot_countdown: Option<u32>,
     pub(crate) last_measured_fps: Option<(f32, f32)>,
@@ -295,6 +296,7 @@ impl LeCamApp {
             gallery_open: false,
             gallery_index: 0,
             recent_captures,
+            thumb_cache: ThumbnailCache::new(ConfigStore::thumbs_cache_dir()),
             dragging_split: false,
             snapshot_countdown: None,
             last_measured_fps: None,
@@ -389,6 +391,7 @@ impl LeCamApp {
         }
         self.gallery_open = true;
         self.toast = None;
+        self.ensure_thumbnails_queued(cx);
         cx.notify();
     }
 
@@ -500,6 +503,9 @@ impl LeCamApp {
                     self.recent_captures.retain(|c| c.path != item.path);
                     self.recent_captures.insert(0, item);
                     self.recent_captures.truncate(40);
+                    if self.gallery_open {
+                        self.ensure_thumbnails_queued(cx);
+                    }
                 }
                 self.show_capture_toast(
                     format!("Saved snapshot: {file_name}"),
@@ -1106,6 +1112,7 @@ impl LeCamApp {
                             this.gallery_open = !this.gallery_open;
                             if this.gallery_open {
                                 this.refresh_recent_captures();
+                                this.ensure_thumbnails_queued(cx);
                             }
                             cx.notify();
                         }))
@@ -1939,6 +1946,7 @@ impl Render for LeCamApp {
                 this.gallery_open = !this.gallery_open;
                 if this.gallery_open {
                     this.refresh_recent_captures();
+                    this.ensure_thumbnails_queued(cx);
                 }
                 cx.notify();
             }))

@@ -19,7 +19,7 @@ pub use vcam_loopback::{
     load_v4l2loopback_via_pkexec, v4l2loopback_modprobe_command,
     v4l2loopback_persistent_config_snippet,
 };
-pub use vcam_pipewire::PipeWireVirtualCam;
+pub use vcam_pipewire::{PipeWireNegotiatedFormat, PipeWireVirtualCam};
 
 #[cfg(test)]
 mod tests {
