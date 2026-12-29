@@ -45,12 +45,12 @@ recommends = "gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, v4l2loopback-
 assets = [
     ["target/release/lecam", "usr/bin/lecam", "755"],
     ["target/release/lecam-cli", "usr/bin/lecam-cli", "755"],
-    ["assets/org.lecam.LeCam.desktop", "usr/share/applications/org.lecam.LeCam.desktop", "644"],
-    ["assets/org.lecam.LeCam.metainfo.xml", "usr/share/metainfo/org.lecam.LeCam.metainfo.xml", "644"],
-    ["assets/lecam-mark.png", "usr/share/icons/hicolor/256x256/apps/org.lecam.LeCam.png", "644"],
-    ["assets/lecam-logo.png", "usr/share/icons/hicolor/512x512/apps/org.lecam.LeCam.png", "644"],
-    ["assets/org.lecam.LeCam.svg", "usr/share/icons/hicolor/scalable/apps/org.lecam.LeCam.svg", "644"],
-    ["LICENSE", "usr/share/doc/lecam/LICENSE", "644"],
+    ["../../assets/org.lecam.LeCam.desktop", "usr/share/applications/org.lecam.LeCam.desktop", "644"],
+    ["../../assets/org.lecam.LeCam.metainfo.xml", "usr/share/metainfo/org.lecam.LeCam.metainfo.xml", "644"],
+    ["../../assets/lecam-mark.png", "usr/share/icons/hicolor/256x256/apps/org.lecam.LeCam.png", "644"],
+    ["../../assets/lecam-logo.png", "usr/share/icons/hicolor/512x512/apps/org.lecam.LeCam.png", "644"],
+    ["../../assets/org.lecam.LeCam.svg", "usr/share/icons/hicolor/scalable/apps/org.lecam.LeCam.svg", "644"],
+    ["../../LICENSE", "usr/share/doc/lecam/LICENSE", "644"],
 ]
 
 [package.metadata.generate-rpm]
