@@ -28,6 +28,7 @@ lecam-gpu = { path = "crates/lecam-gpu" }
 lecam-output = { path = "crates/lecam-output" }
 lecam-ai = { path = "crates/lecam-ai" }
 lecam-engine = { path = "crates/lecam-engine" }
+lecam-cli = { path = "crates/lecam-cli" }
 
 anyhow = "1"
 arboard = { version = "3", features = ["wayland-data-control"] }
@@ -84,3 +85,9 @@ opt-level = 3
 
 [profile.dev.package.tract-core]
 opt-level = 3
+
+# Slim, fast production release binaries (thin LTO + symbol stripping)
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

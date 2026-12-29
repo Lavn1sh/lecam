@@ -55,4 +55,4 @@ jobs:
           bash -n packaging/install-local.sh
 
       - name: Synthetic pipeline throughput check
-        run: cargo run --bin lecam-cli -- --synthetic bench --seconds 2
+        run: cargo run --bin lecam -- --synthetic bench --seconds 2

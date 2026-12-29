@@ -59,8 +59,8 @@ jobs:
           desktop-file-validate assets/org.lecam.LeCam.desktop
           appstreamcli validate --pedantic --no-net assets/org.lecam.LeCam.metainfo.xml
 
-      - name: Build release binaries
-        run: cargo build --release --locked --bin lecam --bin lecam-cli
+      - name: Build release binary
+        run: cargo build --release --locked --bin lecam
 
       - name: Package portable Linux x86_64 tarball (for AUR lecam-bin & direct install)
         run: |
@@ -73,7 +73,7 @@ jobs:
             "${STAGE}/share/icons/hicolor/512x512/apps" \
             "${STAGE}/share/icons/hicolor/scalable/apps"
           install -m755 target/release/lecam "${STAGE}/bin/lecam"
-          install -m755 target/release/lecam-cli "${STAGE}/bin/lecam-cli"
+          ln -sf lecam "${STAGE}/bin/lecam-cli"
           install -m644 LICENSE "${STAGE}/LICENSE"
           install -m644 assets/org.lecam.LeCam.desktop "${STAGE}/share/applications/org.lecam.LeCam.desktop"
           install -m644 assets/org.lecam.LeCam.metainfo.xml "${STAGE}/share/metainfo/org.lecam.LeCam.metainfo.xml"

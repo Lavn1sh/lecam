@@ -32,9 +32,9 @@ modules:
         LIBCLANG_PATH: /usr/lib/sdk/llvm21/lib
         TURBOJPEG_STATIC: '1'
     build-commands:
-      - cargo --offline build --release --locked --bin lecam --bin lecam-cli
+      - cargo --offline build --release --locked --bin lecam
       - install -Dm755 target/release/lecam /app/bin/lecam
-      - install -Dm755 target/release/lecam-cli /app/bin/lecam-cli
+      - ln -sf lecam /app/bin/lecam-cli
       - install -Dm644 LICENSE /app/share/licenses/org.lecam.LeCam/LICENSE
       - install -Dm644 assets/org.lecam.LeCam.desktop /app/share/applications/org.lecam.LeCam.desktop
       - install -Dm644 assets/org.lecam.LeCam.metainfo.xml /app/share/metainfo/org.lecam.LeCam.metainfo.xml

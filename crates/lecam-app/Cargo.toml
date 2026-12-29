@@ -19,6 +19,7 @@ gpui-kit.workspace = true
 gpui_renderer_wgpu = { workspace = true }
 image.workspace = true
 lecam-capture.workspace = true
+lecam-cli.workspace = true
 lecam-config.workspace = true
 lecam-core.workspace = true
 lecam-engine.workspace = true
@@ -46,7 +47,7 @@ depends = "$auto, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreame
 recommends = "gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, v4l2loopback-dkms"
 assets = [
     ["target/release/lecam", "usr/bin/lecam", "755"],
-    ["target/release/lecam-cli", "usr/bin/lecam-cli", "755"],
+    ["../../packaging/lecam-cli-shim", "usr/bin/lecam-cli", "755"],
     ["../../assets/org.lecam.LeCam.desktop", "usr/share/applications/org.lecam.LeCam.desktop", "644"],
     ["../../assets/org.lecam.LeCam.metainfo.xml", "usr/share/metainfo/org.lecam.LeCam.metainfo.xml", "644"],
     ["../../assets/lecam-mark.png", "usr/share/icons/hicolor/256x256/apps/org.lecam.LeCam.png", "644"],
@@ -59,7 +60,7 @@ assets = [
 name = "lecam"
 assets = [
     { source = "target/release/lecam", dest = "/usr/bin/lecam", mode = "755" },
-    { source = "target/release/lecam-cli", dest = "/usr/bin/lecam-cli", mode = "755" },
+    { source = "packaging/lecam-cli-shim", dest = "/usr/bin/lecam-cli", mode = "755" },
     { source = "assets/org.lecam.LeCam.desktop", dest = "/usr/share/applications/org.lecam.LeCam.desktop", mode = "644" },
     { source = "assets/org.lecam.LeCam.metainfo.xml", dest = "/usr/share/metainfo/org.lecam.LeCam.metainfo.xml", mode = "644" },
     { source = "assets/lecam-mark.png", dest = "/usr/share/icons/hicolor/256x256/apps/org.lecam.LeCam.png", mode = "644" },

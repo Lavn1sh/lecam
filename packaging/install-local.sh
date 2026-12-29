@@ -5,11 +5,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 
 echo "Building LeCam (release)..."
-cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin lecam --bin lecam-cli
+cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin lecam
 
 echo "Installing to $PREFIX..."
 install -Dm755 "$ROOT_DIR/target/release/lecam" "$PREFIX/bin/lecam"
-install -Dm755 "$ROOT_DIR/target/release/lecam-cli" "$PREFIX/bin/lecam-cli"
+ln -sf lecam "$PREFIX/bin/lecam-cli"
 install -Dm644 "$ROOT_DIR/assets/org.lecam.LeCam.desktop" "$PREFIX/share/applications/org.lecam.LeCam.desktop"
 install -Dm644 "$ROOT_DIR/assets/org.lecam.LeCam.metainfo.xml" "$PREFIX/share/metainfo/org.lecam.LeCam.metainfo.xml"
 install -Dm644 "$ROOT_DIR/assets/lecam-mark.png" "$PREFIX/share/icons/hicolor/256x256/apps/org.lecam.LeCam.png"

@@ -4338,6 +4338,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "lecam-capture",
+ "lecam-cli",
  "lecam-config",
  "lecam-core",
  "lecam-engine",
