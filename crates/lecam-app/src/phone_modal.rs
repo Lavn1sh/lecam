@@ -111,16 +111,18 @@ impl LeCamApp {
 
                 let qr_widget: AnyElement = if let Some(matrix) = qr_matrix {
                     div()
+                        .flex_shrink_0()
                         .p_3()
                         .rounded_xl()
                         .bg(rgb(0xffffff))
                         .border_1()
                         .border_color(border)
-                        .child(render_qr_canvas(matrix, 184.0))
+                        .child(render_qr_canvas(matrix, 176.0))
                         .into_any_element()
                 } else {
                     div()
-                        .size(px(208.0))
+                        .flex_shrink_0()
+                        .size(px(200.0))
                         .rounded_xl()
                         .bg(well_bg)
                         .border_1()
@@ -143,15 +145,21 @@ impl LeCamApp {
                 div()
                     .v_flex()
                     .gap_3()
+                    .w_full()
+                    .min_w_0()
                     .child(
                         div()
                             .h_flex()
                             .items_center()
                             .gap_4()
+                            .w_full()
+                            .min_w_0()
                             .child(qr_widget)
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .v_flex()
                                     .gap_2()
                                     .child(
@@ -198,6 +206,8 @@ impl LeCamApp {
                                                 .h_flex()
                                                 .items_center()
                                                 .gap_1p5()
+                                                .w_full()
+                                                .min_w_0()
                                                 .p_1p5()
                                                 .rounded_lg()
                                                 .bg(well_bg)
@@ -206,9 +216,10 @@ impl LeCamApp {
                                                 .child(
                                                     div()
                                                         .flex_1()
+                                                        .min_w_0()
                                                         .text_xs()
                                                         .font_medium()
-                                                        .overflow_hidden()
+                                                        .truncate()
                                                         .child(url),
                                                 )
                                                 .child(
@@ -268,6 +279,8 @@ impl LeCamApp {
                             .when(!st.adb_available, |d| d.opacity(0.48))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .v_flex()
                                     .gap_0p5()
                                     .child(
@@ -367,15 +380,18 @@ impl LeCamApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .v_flex()
                                     .gap_0p5()
                                     .overflow_hidden()
-                                    .child(div().text_xs().font_semibold().child(spec.name))
+                                    .child(
+                                        div().text_xs().font_semibold().truncate().child(spec.name),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(muted)
-                                            .overflow_hidden()
+                                            .truncate()
                                             .child(spec.url),
                                     ),
                             )
@@ -533,6 +549,8 @@ impl LeCamApp {
             .child(
                 div()
                     .w(px(520.0))
+                    .max_w_full()
+                    .overflow_hidden()
                     .p_5()
                     .rounded_xl()
                     .bg(card_bg)

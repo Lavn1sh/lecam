@@ -76,7 +76,8 @@ struct PhoneLinkHubInner {
 
 impl PhoneLinkHub {
     pub fn new() -> Self {
-        let (frame_tx, frame_rx) = bounded(2);
+        // Strict single-slot latest-wins channel: zero multi-frame queue latency.
+        let (frame_tx, frame_rx) = bounded(1);
         Self {
             inner: Arc::new(PhoneLinkHubInner {
                 frame_tx,

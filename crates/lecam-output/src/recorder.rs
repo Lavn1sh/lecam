@@ -608,6 +608,8 @@ enum RecorderControlMsg {
 
 pub struct GstRecorder {
     path: PathBuf,
+    width: u32,
+    height: u32,
     encoder_name: String,
     fallback_notice: Option<String>,
     started_at: Instant,
@@ -882,21 +884,26 @@ impl GstRecorder {
                     }
                 }
 
-                // Ensure pipeline is Playing so EOS propagates through both appsrc and pipewiresrc
-                let _ = pipeline.set_state(gst::State::Playing);
-                let _ = appsrc.end_of_stream();
-                let _ = pipeline.send_event(gst::event::Eos::new());
-                if let Some(bus) = &bus {
-                    let _ = bus.timed_pop_filtered(
-                        gst::ClockTime::from_seconds(3),
-                        &[gst::MessageType::Eos, gst::MessageType::Error],
-                    );
+                // Only wait for EOS finalization if at least one video frame reached the pipeline;
+                // waiting on an empty appsrc stalls shutdown and leaves a 0-byte file.
+                if fw_bg.load(Ordering::Relaxed) > 0 {
+                    let _ = pipeline.set_state(gst::State::Playing);
+                    let _ = appsrc.end_of_stream();
+                    let _ = pipeline.send_event(gst::event::Eos::new());
+                    if let Some(bus) = &bus {
+                        let _ = bus.timed_pop_filtered(
+                            gst::ClockTime::from_seconds(2),
+                            &[gst::MessageType::Eos, gst::MessageType::Error],
+                        );
+                    }
                 }
                 let _ = pipeline.set_state(gst::State::Null);
             })?;
 
         Ok(Self {
             path,
+            width,
+            height,
             encoder_name: encoder_summary,
             fallback_notice,
             started_at: Instant::now(),
@@ -925,6 +932,14 @@ impl GstRecorder {
             bounded::<RecorderControlMsg>,
         );
         bail!("GStreamer recording support was disabled at compile time")
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn frames_written(&self) -> u64 {
+        self.frames_written.load(Ordering::Relaxed)
     }
 
     pub fn submit_frame(&self, frame: VideoRecordFrame) {

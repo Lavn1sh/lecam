@@ -693,10 +693,23 @@ impl EngineWorker {
             }
             Command::StopRecording => {
                 if let Some(rec) = self.recorder.take() {
-                    let path = rec.stop();
-                    self.sync_mic_monitor(false);
+                    let evt_tx = self.evt_tx.clone();
                     self.emit(Event::RecordingStateChanged(RecordingState::Idle));
-                    self.emit(Event::RecordingFinished(path));
+                    let _ = thread::Builder::new()
+                        .name("lecam-rec-finalize".to_owned())
+                        .spawn(move || {
+                            let written = rec.frames_written();
+                            let path = rec.stop();
+                            if written == 0 {
+                                let _ = std::fs::remove_file(&path);
+                                let _ = evt_tx.send(Event::Error(
+                                    "Recording stopped with 0 video frames captured — ensure the camera stream is active.".to_owned(),
+                                ));
+                            } else {
+                                let _ = evt_tx.send(Event::RecordingFinished(path));
+                            }
+                        });
+                    self.sync_mic_monitor(false);
                 }
             }
             Command::SetVirtualCam(spec) => self.configure_virtual_cam(spec),
@@ -1533,6 +1546,25 @@ impl EngineWorker {
             }
         }
 
+        // Sync live format metadata when dynamic sources (Phone Link / RTSP / HTTP-MJPEG) report
+        // their real resolution/orientation so UI status and recording dimensions always match.
+        let mut format_changed_ev = None;
+        if let Some(sess) = self.session.as_mut()
+            && frame.format.width >= 16
+            && frame.format.height >= 16
+            && (sess.active_format.width != frame.format.width
+                || sess.active_format.height != frame.format.height
+                || sess.active_format.fourcc != frame.format.fourcc)
+        {
+            sess.active_format.width = frame.format.width;
+            sess.active_format.height = frame.format.height;
+            sess.active_format.fourcc = frame.format.fourcc;
+            format_changed_ev = Some(sess.active_format);
+        }
+        if let Some(new_fmt) = format_changed_ev {
+            self.emit(Event::FormatChanged(new_fmt));
+        }
+
         let Some(sess) = self.session.as_ref() else {
             return;
         };
@@ -1549,7 +1581,8 @@ impl EngineWorker {
             .as_ref()
             .is_none_or(|p| p.spec.apply_effects);
 
-        let need_recorder = self.recorder.is_some();
+        let rec_dims = self.recorder.as_ref().map(GstRecorder::dimensions);
+        let need_recorder = rec_dims.is_some();
         let pw_active_fmt = self.pw_vcam.as_ref().filter(|p| p.is_alive()).map_or(
             PipeWireNegotiatedFormat::Idle,
             PipeWireVirtualCam::active_format,
@@ -1557,8 +1590,10 @@ impl EngineWorker {
         let need_vcam =
             self.loopback_sink.is_some() || pw_active_fmt != PipeWireNegotiatedFormat::Idle;
 
-        let sink_size = if need_recorder {
-            Some((frame.format.width & !1, frame.format.height & !1))
+        // When recording, always read back at the recorder's exact negotiated dimensions so
+        // dynamic phone rotations or resolution changes never drop frames or yield 0-byte files.
+        let sink_size = if let Some((rw, rh)) = rec_dims {
+            Some((rw.max(16), rh.max(16)))
         } else if need_vcam {
             let w = self.vcam_spec.output_width.unwrap_or(frame.format.width) & !1;
             let h = self.vcam_spec.output_height.unwrap_or(frame.format.height) & !1;

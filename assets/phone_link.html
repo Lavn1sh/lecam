@@ -132,9 +132,9 @@
     <div class="row between">
       <span class="lbl">Quality</span>
       <div class="group" id="qualGroup">
-        <button class="sm" data-q="0.70">Fast</button>
-        <button class="sm active" data-q="0.82">Balanced</button>
-        <button class="sm" data-q="0.91">Crisp</button>
+        <button class="sm" data-q="0.62">Ultra-Fast</button>
+        <button class="sm active" data-q="0.75">Balanced</button>
+        <button class="sm" data-q="0.88">Crisp</button>
       </div>
     </div>
   </div>
@@ -161,12 +161,15 @@
   let running = false;
   let facingMode = 'environment';
   let targetW = 1280, targetH = 720;
-  let jpegQuality = 0.82;
+  let jpegQuality = 0.75;
   let torchOn = false;
   let wakeLock = null;
-  let inFlight = false;
-  let lastSendAt = 0;
+  let encoding = false;
+  let offscreen = null;
+  let offCtx = null;
   let framesSent = 0;
+  let lastEncodeMs = 0;
+  let lastKb = 0;
   let fpsTimer = null;
 
   function setStatus(text, cls) {
@@ -233,12 +236,12 @@
       sock.binaryType = 'arraybuffer';
       sock.onopen = () => { ws = sock; resolve(); };
       sock.onerror = () => reject(new Error('WebSocket connection to LeCam failed'));
-      sock.onmessage = () => { inFlight = false; };
+      sock.onmessage = () => {};
       sock.onclose = () => {
         if (running) {
           setStatus('Reconnecting…', 'err');
           ws = null;
-          inFlight = false;
+          encoding = false;
           setTimeout(() => {
             if (running) connectWs().then(() => setStatus('Streaming', 'live')).catch(() => {});
           }, 1200);
@@ -247,32 +250,57 @@
     });
   }
 
-  function pumpLoop() {
+  function scheduleNextFrame() {
     if (!running) return;
-    requestAnimationFrame(pumpLoop);
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
-
-    const now = performance.now();
-    // Backpressure: wait for 1-byte server ACK (with 350ms timeout safety)
-    if (inFlight && (now - lastSendAt) < 350) return;
-    if ((now - lastSendAt) < 30) return; // cap ~33 fps
-
-    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      video.requestVideoFrameCallback(onVideoFrame);
+    } else {
+      requestAnimationFrame(onVideoFrame);
     }
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    inFlight = true;
-    lastSendAt = now;
-    canvas.toBlob(blob => {
-      if (!running || !ws || ws.readyState !== WebSocket.OPEN || !blob) {
-        inFlight = false;
-        return;
+  }
+
+  async function onVideoFrame() {
+    if (!running) return;
+    scheduleNextFrame();
+
+    if (encoding || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+    // Drop-on-backpressure: if WebSocket send buffer already has >96 KB queued, skip this frame
+    // instead of building up latency.
+    if (ws.bufferedAmount > 98304) return;
+
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    encoding = true;
+    const t0 = performance.now();
+    try {
+      let blob = null;
+      if (typeof OffscreenCanvas !== 'undefined') {
+        if (!offscreen || offscreen.width !== w || offscreen.height !== h) {
+          offscreen = new OffscreenCanvas(w, h);
+          offCtx = offscreen.getContext('2d', { alpha: false, desynchronized: true });
+        }
+        offCtx.drawImage(video, 0, 0, w, h);
+        blob = await offscreen.convertToBlob({ type: 'image/jpeg', quality: jpegQuality });
+      } else {
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        ctx.drawImage(video, 0, 0, w, h);
+        blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', jpegQuality));
       }
-      ws.send(blob);
+      if (!running || !ws || ws.readyState !== WebSocket.OPEN || !blob) return;
+      const buf = await blob.arrayBuffer();
+      if (!running || !ws || ws.readyState !== WebSocket.OPEN) return;
+      lastEncodeMs = Math.round(performance.now() - t0);
+      lastKb = Math.round(buf.byteLength / 1024);
+      ws.send(buf);
       framesSent++;
-    }, 'image/jpeg', jpegQuality);
+    } catch (_) {
+    } finally {
+      encoding = false;
+    }
   }
 
   async function startStreaming() {
@@ -283,17 +311,17 @@
       await connectWs();
       await requestWakeLock();
       running = true;
-      inFlight = false;
+      encoding = false;
       framesSent = 0;
       startBtn.textContent = 'Stop Camera';
       startBtn.classList.add('stop');
       hud.style.display = 'block';
       setStatus('Streaming', 'live');
       fpsTimer = setInterval(() => {
-        hud.textContent = `${video.videoWidth}×${video.videoHeight} · ${framesSent} fps`;
+        hud.textContent = `${video.videoWidth}×${video.videoHeight} · ${framesSent} fps · ${lastEncodeMs}ms · ${lastKb}KB`;
         framesSent = 0;
       }, 1000);
-      requestAnimationFrame(pumpLoop);
+      scheduleNextFrame();
     } catch (e) {
       stopStreaming();
       setStatus('Error', 'err');
@@ -303,7 +331,7 @@
 
   function stopStreaming() {
     running = false;
-    inFlight = false;
+    encoding = false;
     if (fpsTimer) { clearInterval(fpsTimer); fpsTimer = null; }
     if (ws) { try { ws.close(); } catch (_) {} ws = null; }
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }

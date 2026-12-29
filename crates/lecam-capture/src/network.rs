@@ -145,18 +145,18 @@ pub fn build_network_pipeline_desc(
                 );
             }
             Ok(format!(
-                "souphttpsrc location={q} is-live=true do-timestamp=true timeout=8 ! multipartdemux ! image/jpeg ! appsink name=sink sync=false max-buffers=1 drop=true"
+                "souphttpsrc location={q} is-live=true do-timestamp=true timeout=8 blocksize=65536 ! multipartdemux ! image/jpeg ! appsink name=sink sync=false max-buffers=1 drop=true enable-last-sample=false"
             ))
         }
         NetworkScheme::HttpMjpeg => Ok(format!(
-            "uridecodebin uri={q} ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false max-buffers=1 drop=true"
+            "uridecodebin uri={q} ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false max-buffers=1 drop=true enable-last-sample=false"
         )),
         NetworkScheme::Rtsp => {
             if gst::ElementFactory::find("rtspsrc").is_none() {
                 bail!("GStreamer plugin `rtspsrc` (gst-plugins-good) is required for RTSP streams");
             }
             Ok(format!(
-                "rtspsrc location={q} latency=40 drop-on-latency=true ! decodebin ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false max-buffers=1 drop=true"
+                "rtspsrc location={q} latency=25 drop-on-latency=true ! decodebin ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false max-buffers=1 drop=true enable-last-sample=false"
             ))
         }
         NetworkScheme::Srt => {
@@ -166,7 +166,7 @@ pub fn build_network_pipeline_desc(
                 );
             }
             Ok(format!(
-                "srtsrc uri={q} latency=40 ! tsdemux ! decodebin ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false max-buffers=1 drop=true"
+                "srtsrc uri={q} latency=25 ! tsdemux ! decodebin ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false max-buffers=1 drop=true enable-last-sample=false"
             ))
         }
     }
@@ -292,12 +292,14 @@ fn run_network_capture_loop(
 
         let bus = pipeline.bus();
         let mut received_any_this_attempt = false;
+        let mut last_frame_at = Instant::now();
 
         while !stop.load(Ordering::Acquire) {
             if let Some(sample) = appsink.try_pull_sample(Some(gst::ClockTime::from_mseconds(200)))
             {
                 if let Some(frame) = sample_to_frame(&sample, &pool, seq) {
                     seq = seq.wrapping_add(1);
+                    last_frame_at = Instant::now();
                     if !received_any_this_attempt {
                         received_any_this_attempt = true;
                         backoff_ms = 1000;
@@ -306,6 +308,12 @@ fn run_network_capture_loop(
                     sink(CaptureEvent::Frame(frame));
                 }
                 continue;
+            }
+
+            // Watchdog: if an active stream stalls for >6s without EOS/error, reconnect cleanly
+            if received_any_this_attempt && last_frame_at.elapsed() >= Duration::from_secs(6) {
+                tracing::warn!("Network stream stalled for 6s ({url}) — reconnecting");
+                break;
             }
 
             if let Some(bus) = &bus
@@ -458,7 +466,7 @@ mod tests {
         )
         .expect("rtsp pipeline");
         assert!(rtsp.contains("rtspsrc"));
-        assert!(rtsp.contains("latency=40"));
+        assert!(rtsp.contains("latency=25"));
     }
 
     #[test]
