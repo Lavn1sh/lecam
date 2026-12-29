@@ -3,6 +3,16 @@ use gpui_kit::{
     *,
 };
 
+/// Applies LeCam's UI font scale (`0.85..=1.35`) to both GPUI's root `rem` size and GPUI Kit's
+/// `Theme::font_size` so every label, button, slider, and modal scales cleanly and proportionally.
+pub fn apply_ui_font_scale(scale: f32, window: &mut Window, cx: &mut App) {
+    let s = scale.clamp(0.85, 1.35);
+    window.set_rem_size(px(16.0 * s));
+    Theme::update(cx, |theme| {
+        theme.font_size = px(14.0 * s);
+    });
+}
+
 /// Applies LeCam's studio themes:
 /// - **Dark mode**: Pure neutral black/charcoal base from GPUI Kit with warm `#E9C16C` champagne
 ///   gold accents adjusted for dark surfaces (zero blue/violet tint).

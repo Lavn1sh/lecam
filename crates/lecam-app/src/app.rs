@@ -18,7 +18,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lecam_config::{CompositionGuide, ConfigStore, DevicePreset, Profile, ThemePreference};
+use lecam_config::{
+    CompositionGuide, ConfigStore, DevicePreset, PanelSide, Profile, ThemePreference,
+};
 use lecam_core::{
     AiModelKind, AiModelsStatus, AudioSourceInfo, AutoFrameConfig, BackendKind, ControlDesc,
     ControlKind, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta, FormatCaps, FrameFormat,
@@ -37,7 +39,7 @@ use crate::{
     phone_modal::PhoneModalTab,
     preview_sink::{AdaptivePreviewSink, aspect_fit_bounds},
     settings_modal::SettingsTab,
-    theme::apply_studio_theme,
+    theme::{apply_studio_theme, apply_ui_font_scale},
 };
 
 gpui_kit::actions!(
@@ -125,6 +127,10 @@ pub struct LeCamApp {
 
     pub(crate) active_tab: InspectorTab,
     pub(crate) panel_open: bool,
+    pub(crate) panel_side: PanelSide,
+    pub(crate) panel_width: f32,
+    pub(crate) resizing_panel: bool,
+    pub(crate) ui_font_scale: f32,
     pub(crate) compact_mode: bool,
     pub(crate) show_hud: bool,
     pub(crate) show_zebras: bool,
@@ -141,6 +147,7 @@ pub struct LeCamApp {
     pub(crate) show_rec_format: bool,
     pub(crate) show_audio_dsp: bool,
     pub(crate) show_snap_advanced: bool,
+    pub(crate) show_fx_hw_image: bool,
     pub(crate) show_effect_library: bool,
     pub(crate) expanded_effects: HashSet<u64>,
     pub(crate) keybindings: BTreeMap<String, String>,
@@ -245,7 +252,11 @@ impl LeCamApp {
         let settings = store.load_settings().unwrap_or_default();
 
         let dark_mode = settings.theme != ThemePreference::Light;
+        let ui_font_scale = settings.ui_font_scale.clamp(0.85, 1.35);
+        let panel_width = settings.panel_width.clamp(300.0, 560.0);
+        let panel_side = settings.panel_side;
         apply_studio_theme(dark_mode, Some(window), cx);
+        apply_ui_font_scale(ui_font_scale, window, cx);
 
         let engine = EngineHandle::spawn(EngineOptions {
             include_synthetic_camera: include_synthetic,
@@ -429,6 +440,10 @@ impl LeCamApp {
             stats: PipelineStats::default(),
             active_tab: InspectorTab::Camera,
             panel_open: settings.panel_open,
+            panel_side,
+            panel_width,
+            resizing_panel: false,
+            ui_font_scale,
             compact_mode: settings.compact_mode,
             show_hud: settings.show_hud,
             show_zebras: settings.show_zebras,
@@ -448,6 +463,7 @@ impl LeCamApp {
             show_rec_format: false,
             show_audio_dsp: false,
             show_snap_advanced: false,
+            show_fx_hw_image: false,
             show_effect_library: true,
             expanded_effects: HashSet::new(),
             keybindings: settings.keybindings,
@@ -1234,6 +1250,23 @@ impl LeCamApp {
                             .and_then(|n| n.to_str())
                             .unwrap_or("file")
                             .to_owned();
+                        if key != "cube_path" {
+                            let probe = image::ImageReader::open(&path)
+                                .and_then(|r| r.with_guessed_format())
+                                .map_err(|e| e.to_string())
+                                .and_then(|mut r| {
+                                    r.no_limits();
+                                    r.into_dimensions().map_err(|e| e.to_string())
+                                });
+                            if let Err(err) = probe {
+                                app.show_toast(
+                                    format!("Unsupported or unreadable image '{name}': {err}"),
+                                    true,
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
                         if let Some(inp) = app.effect_path_inputs.get(&(instance_id, key.clone())) {
                             inp.update(cx, |st, cx| {
                                 st.set_value(path_str.clone(), window, cx);
@@ -1414,6 +1447,9 @@ impl LeCamApp {
             s.show_histogram = self.show_histogram;
             s.composition_guide = self.composition_guide;
             s.panel_open = self.panel_open;
+            s.panel_side = self.panel_side;
+            s.panel_width = self.panel_width.clamp(300.0, 560.0);
+            s.ui_font_scale = self.ui_font_scale.clamp(0.85, 1.35);
             s.keep_running_when_vcam_active = self.keep_running_when_vcam_active;
             s.snapshot = self.snapshot_spec.clone();
             s.keybindings = self.keybindings.clone();
@@ -1684,6 +1720,9 @@ impl LeCamApp {
             // Left: Logo mark only (no redundant text) + Camera selector
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h_flex()
                     .items_center()
                     .gap_2p5()
@@ -1746,6 +1785,7 @@ impl LeCamApp {
             // Right: Live status pills + compact utility buttons
             .child(
                 div()
+                    .flex_shrink_0()
                     .h_flex()
                     .items_center()
                     .gap_1p5()
@@ -1882,15 +1922,16 @@ impl LeCamApp {
                         Button::new("hdr-panel-toggle")
                             .small()
                             .ghost()
-                            .icon(if self.panel_open {
-                                IconName::PanelRightClose
-                            } else {
-                                IconName::PanelRightOpen
+                            .icon(match (self.panel_side, self.panel_open) {
+                                (PanelSide::Right, true) => IconName::PanelRightClose,
+                                (PanelSide::Right, false) => IconName::PanelRightOpen,
+                                (PanelSide::Left, true) => IconName::PanelLeftClose,
+                                (PanelSide::Left, false) => IconName::PanelLeftOpen,
                             })
                             .tooltip(if self.panel_open {
-                                "Hide controls panel"
+                                "Hide controls sidebar"
                             } else {
-                                "Show controls panel"
+                                "Show controls sidebar"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.panel_open = !this.panel_open;
@@ -2493,11 +2534,11 @@ impl LeCamApp {
                         ),
                 )
             })
-            // Minimal floating shutter dock
+            // Tactile floating shutter dock with generous buttons
             .child(
                 div()
                     .absolute()
-                    .bottom_3()
+                    .bottom_4()
                     .left_0()
                     .right_0()
                     .h_flex()
@@ -2506,16 +2547,18 @@ impl LeCamApp {
                         div()
                             .h_flex()
                             .items_center()
-                            .gap_1p5()
-                            .px_3()
-                            .py_1p5()
+                            .gap_2()
+                            .px_4()
+                            .py_2()
                             .rounded_2xl()
                             .bg(dock_bg)
                             .border_1()
                             .border_color(border)
+                            .shadow_md()
                             // Snapshot (Camera icon) & Record (Video / Stop icon)
                             .child(
                                 Button::new("tb-snap")
+                                    .large()
                                     .primary()
                                     .icon(IconName::Camera)
                                     .disabled(!cam_connected)
@@ -2531,6 +2574,7 @@ impl LeCamApp {
                             )
                             .child({
                                 let b = Button::new("tb-rec")
+                                    .large()
                                     .icon(if is_rec {
                                         IconName::CircleStop
                                     } else {
@@ -2559,6 +2603,7 @@ impl LeCamApp {
                             .when(is_rec, |d| {
                                 d.child(
                                     Button::new("tb-rec-pause")
+                                        .large()
                                         .outline()
                                         .icon(if rec_paused {
                                             IconName::Play
@@ -2575,9 +2620,10 @@ impl LeCamApp {
                                         })),
                                 )
                             })
-                            .child(div().w(px(1.0)).h(px(20.0)).mx_1().bg(border))
+                            .child(div().w(px(1.0)).h(px(26.0)).mx_1().bg(border))
                             .child({
                                 let b = Button::new("tb-vcam")
+                                    .large()
                                     .icon(IconName::Radio)
                                     .selected(vcam_any)
                                     .accessibility_label("Toggle virtual camera")
@@ -2598,6 +2644,7 @@ impl LeCamApp {
                             .child({
                                 let mir = self.effects_chain.mirror_horizontal;
                                 let b = Button::new("tb-mirror")
+                                    .large()
                                     .icon(IconName::FlipHorizontal2)
                                     .selected(mir)
                                     .accessibility_label("Mirror horizontal")
@@ -2616,6 +2663,7 @@ impl LeCamApp {
                             .child({
                                 let sp = self.effects_chain.split_compare;
                                 let b = Button::new("tb-split")
+                                    .large()
                                     .icon(IconName::Columns2)
                                     .selected(sp)
                                     .accessibility_label("Split A/B comparison")
@@ -2634,6 +2682,7 @@ impl LeCamApp {
                             .child({
                                 let hud = self.show_hud;
                                 let b = Button::new("tb-hud")
+                                    .large()
                                     .icon(IconName::CircleGauge)
                                     .selected(hud)
                                     .accessibility_label("Toggle performance stats")
@@ -2651,6 +2700,7 @@ impl LeCamApp {
                             })
                             .child(
                                 Button::new("tb-compact")
+                                    .large()
                                     .ghost()
                                     .icon(if self.compact_mode {
                                         IconName::Minimize2
@@ -3001,16 +3051,95 @@ impl Render for LeCamApp {
             .v_flex()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .when(!compact, |el| el.child(self.render_top_bar(cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .h_flex()
-                    .overflow_hidden()
-                    .child(self.render_viewport(cx))
-                    .when(show_panel, |el| el.child(self.render_inspector(window, cx))),
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.resizing_panel {
+                    let vp_w = f32::from(window.viewport_size().width).max(760.0);
+                    let mx = f32::from(ev.position.x);
+                    let max_w = (vp_w * 0.52).clamp(320.0, 580.0);
+                    let desired = match this.panel_side {
+                        PanelSide::Right => vp_w - mx,
+                        PanelSide::Left => mx,
+                    };
+                    let clamped = desired.clamp(300.0, max_w);
+                    if (this.panel_width - clamped).abs() >= 1.0 {
+                        this.panel_width = clamped;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_panel {
+                        this.resizing_panel = false;
+                        this.persist_ui_prefs();
+                        cx.notify();
+                    }
+                }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_panel {
+                        this.resizing_panel = false;
+                        this.persist_ui_prefs();
+                        cx.notify();
+                    }
+                }),
+            )
+            .when(!compact, |el| el.child(self.render_top_bar(cx)))
+            .child({
+                let resize_border = cx.theme().border;
+                let resize_active = self.resizing_panel;
+                let panel_on_left = self.panel_side == PanelSide::Left;
+                let resize_handle = div()
+                    .id("panel-resize-sash")
+                    .w(px(6.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_col_resize()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(if resize_active {
+                        Hsla::from(rgb(0xe9c16c)).opacity(0.28)
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(|s| s.bg(Hsla::from(rgb(0xe9c16c)).opacity(0.18)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.resizing_panel = true;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.5))
+                            .h(px(40.0))
+                            .rounded_full()
+                            .bg(if resize_active {
+                                Hsla::from(rgb(0xe9c16c))
+                            } else {
+                                resize_border
+                            }),
+                    );
+
+                let main_row = div().flex_1().w_full().h_flex().overflow_hidden();
+                match (show_panel, panel_on_left) {
+                    (true, true) => main_row
+                        .child(self.render_inspector(window, cx))
+                        .child(resize_handle)
+                        .child(self.render_viewport(cx)),
+                    (true, false) => main_row
+                        .child(self.render_viewport(cx))
+                        .child(resize_handle)
+                        .child(self.render_inspector(window, cx)),
+                    (false, _) => main_row.child(self.render_viewport(cx)),
+                }
+            })
             .when(!compact, |el| el.child(self.render_status_bar(cx)))
             .when(self.phone_modal_open, |el| {
                 el.child(self.render_phone_modal(cx))

@@ -507,13 +507,22 @@ pub fn generate_paused_bgra_frame(width: u32, height: u32) -> Vec<u8> {
     buf
 }
 
+fn decode_custom_slate_image(path: &Path) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    reader.no_limits();
+    reader.decode().ok()
+}
+
 /// Loads and cover-scales an optional custom privacy slate image (PNG/JPEG/WebP) to BGRA8,
 /// falling back cleanly to the built-in geometric camera-off slate if absent or unreadable.
 pub fn build_paused_bgra_frame(width: u32, height: u32, custom_path: Option<&Path>) -> Vec<u8> {
     let w = (width & !1).max(16);
     let h = (height & !1).max(16);
     if let Some(path) = custom_path
-        && let Ok(img) = image::open(path)
+        && let Some(img) = decode_custom_slate_image(path)
     {
         let resized = img
             .resize_to_fill(w, h, image::imageops::FilterType::Triangle)
@@ -533,7 +542,7 @@ pub fn build_paused_yuyv_frame(width: u32, height: u32, custom_path: Option<&Pat
     let w = (width & !1).max(16);
     let h = (height & !1).max(16);
     if let Some(path) = custom_path
-        && let Ok(img) = image::open(path)
+        && let Some(img) = decode_custom_slate_image(path)
     {
         let resized = img
             .resize_to_fill(w, h, image::imageops::FilterType::Triangle)

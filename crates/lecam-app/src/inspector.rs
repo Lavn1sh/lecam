@@ -11,7 +11,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lecam_config::{CompositionGuide, ConfigStore};
+use lecam_config::{CompositionGuide, ConfigStore, PanelSide};
 use lecam_core::{
     AiModelKind, ContainerFormat, ControlGroup, ControlKind, EffectCategory, EffectNodeSpec,
     Fraction, FrameFormat, FramingTightness, ModelDownloadState, ParamKind, ParamValue,
@@ -86,14 +86,18 @@ impl LeCamApp {
             InspectorTab::Presets => self.render_presets_tab(cx).into_any_element(),
         };
 
+        let panel_w = self.panel_width.clamp(300.0, 580.0);
+        let panel_on_left = self.panel_side == PanelSide::Left;
+
         div()
-            .w(px(364.0))
+            .w(px(panel_w))
             .h_full()
             .flex_shrink_0()
             .v_flex()
             .bg(bg)
             .text_color(fg)
-            .border_l_1()
+            .when(panel_on_left, |d| d.border_r_1())
+            .when(!panel_on_left, |d| d.border_l_1())
             .border_color(border)
             .child(tab_bar)
             .child(
@@ -377,445 +381,22 @@ impl LeCamApp {
                     ),
             );
 
-        // Hardware V4L2 controls only — software zoom/color fallbacks live in Effects to avoid duplicates
-        let hw_controls: Vec<_> = self
-            .controls
-            .iter()
-            .filter(|c| !c.is_software)
-            .cloned()
-            .collect();
-
-        let groups = [
+        // Lens, sensor & framing hardware controls live in Camera;
+        // Image & White Balance tuning live in Effects alongside GPU color looks.
+        let lens_groups = [
             ControlGroup::Exposure,
             ControlGroup::Focus,
             ControlGroup::Gain,
-            ControlGroup::WhiteBalance,
             ControlGroup::Zoom,
             ControlGroup::PanTilt,
-            ControlGroup::Image,
             ControlGroup::Power,
             ControlGroup::Other,
         ];
-
-        let mut group_cards: Vec<AnyElement> = Vec::new();
-        for grp in groups {
-            let items: Vec<_> = hw_controls
-                .iter()
-                .filter(|c| c.group == grp)
-                .cloned()
-                .collect();
-            if items.is_empty() {
-                continue;
-            }
-
-            let mut rows: Vec<AnyElement> = Vec::new();
-            for ctrl in items {
-                let id = ctrl.id;
-                let writable = ctrl.flags.is_writable();
-                let is_default = ctrl.value == ctrl.default;
-                let desc = control_description(&ctrl.slug, ctrl.group);
-
-                match &ctrl.kind {
-                    ControlKind::Integer { min, max, step } => {
-                        let min_v = *min;
-                        let max_v = *max;
-                        let step_v = (*step).max(1);
-                        let cur_v = ctrl.value;
-                        let def_v = ctrl.default;
-                        let slider_entity =
-                            self.ensure_control_slider(id, min_v, max_v, step_v, cur_v, window, cx);
-                        let edit_target = NumericEditTarget::Control(id);
-                        let is_editing = self.active_numeric_edit.as_ref() == Some(&edit_target);
-                        let dec_val = (cur_v - step_v).clamp(min_v, max_v);
-                        let inc_val = (cur_v + step_v).clamp(min_v, max_v);
-
-                        let label_side = div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .min_w_0()
-                            .when(!is_default && writable, |d| d.child(modified_dot()))
-                            .when(!writable, |d| {
-                                d.child(Icon::new(IconName::Lock).xsmall().text_color(muted))
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .when(!writable, |d| d.text_color(muted))
-                                    .child(ctrl.name.clone()),
-                            )
-                            .child(info_tip(("info-ctrl", id as usize), desc))
-                            .when(!writable, |d| d.child(disabled_reason_pill(cx, "auto")));
-
-                        let value_side = div()
-                            .h_flex()
-                            .items_center()
-                            .gap_0p5()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new(("ctrl-dec", id as usize))
-                                    .xsmall()
-                                    .ghost()
-                                    .disabled(!writable || cur_v <= min_v)
-                                    .icon(IconName::Minus)
-                                    .tooltip(format!("Decrease by 1 level (-{step_v})"))
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.engine
-                                            .send(Command::SetControl { id, value: dec_val });
-                                    })),
-                            )
-                            .child(if is_editing {
-                                div()
-                                    .w(px(58.0))
-                                    .key_context("LeCamTextInput")
-                                    .child(Input::new(&self.numeric_edit_input).xsmall())
-                                    .into_any_element()
-                            } else {
-                                let target_click = edit_target.clone();
-                                let init_str = cur_v.to_string();
-                                Button::new(("ctrl-val", id as usize))
-                                    .xsmall()
-                                    .outline()
-                                    .disabled(!writable)
-                                    .label(format!("{cur_v}"))
-                                    .tooltip("Click to type an exact value")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.begin_numeric_edit(
-                                            target_click.clone(),
-                                            init_str.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .into_any_element()
-                            })
-                            .child(
-                                Button::new(("ctrl-inc", id as usize))
-                                    .xsmall()
-                                    .ghost()
-                                    .disabled(!writable || cur_v >= max_v)
-                                    .icon(IconName::Plus)
-                                    .tooltip(format!("Increase by 1 level (+{step_v})"))
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.engine
-                                            .send(Command::SetControl { id, value: inc_val });
-                                    })),
-                            )
-                            .child(
-                                Button::new(("reset-ctrl", id as usize))
-                                    .xsmall()
-                                    .ghost()
-                                    .disabled(!writable || is_default)
-                                    .when(!writable || is_default, |b| b.opacity(0.32))
-                                    .icon(IconName::RotateCcw)
-                                    .tooltip(format!("Reset to default ({def_v})"))
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.engine.send(Command::ResetControl { id });
-                                    })),
-                            );
-
-                        rows.push(
-                            div()
-                                .v_flex()
-                                .gap_1()
-                                .py_1()
-                                .when(!writable, |d| d.opacity(0.45))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_1()
-                                        .child(label_side)
-                                        .child(value_side),
-                                )
-                                .child(Slider::new(&slider_entity).disabled(!writable))
-                                .child(render_calibrated_scale(
-                                    min_v as f32,
-                                    max_v as f32,
-                                    step_v as f32,
-                                    def_v as f32,
-                                    "",
-                                    cx,
-                                ))
-                                .into_any_element(),
-                        );
-                    }
-                    ControlKind::Boolean => {
-                        let checked = ctrl.value != 0;
-                        rows.push(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .py_0p5()
-                                .when(!writable, |d| d.opacity(0.45))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .flex_1()
-                                        .when(!is_default && writable, |d| d.child(modified_dot()))
-                                        .when(!writable, |d| {
-                                            d.child(
-                                                Icon::new(IconName::Lock)
-                                                    .xsmall()
-                                                    .text_color(muted),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .when(!writable, |d| d.text_color(muted))
-                                                .child(ctrl.name.clone()),
-                                        )
-                                        .child(info_tip(("info-ctrl", id as usize), desc))
-                                        .when(!writable, |d| {
-                                            d.child(disabled_reason_pill(cx, "auto"))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new(("reset-ctrl", id as usize))
-                                                .xsmall()
-                                                .ghost()
-                                                .disabled(!writable || is_default)
-                                                .when(!writable || is_default, |b| b.opacity(0.32))
-                                                .icon(IconName::RotateCcw)
-                                                .tooltip("Reset to default")
-                                                .on_click(cx.listener(move |this, _, _, _| {
-                                                    this.engine.send(Command::ResetControl { id });
-                                                })),
-                                        )
-                                        .child(
-                                            Switch::new(("ctrl-sw", id as usize))
-                                                .checked(checked)
-                                                .disabled(!writable)
-                                                .accessibility_label(ctrl.name.clone())
-                                                .on_click(cx.listener(
-                                                    move |this, checked: &bool, _, _| {
-                                                        this.engine.send(Command::SetControl {
-                                                            id,
-                                                            value: i64::from(*checked),
-                                                        });
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                .into_any_element(),
-                        );
-                    }
-                    ControlKind::Menu(menu_items) => {
-                        let cur = ctrl.value;
-                        rows.push(
-                            div()
-                                .v_flex()
-                                .gap_1()
-                                .py_1()
-                                .when(!writable, |d| d.opacity(0.45))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .when(!is_default && writable, |d| {
-                                                    d.child(modified_dot())
-                                                })
-                                                .when(!writable, |d| {
-                                                    d.child(
-                                                        Icon::new(IconName::Lock)
-                                                            .xsmall()
-                                                            .text_color(muted),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .when(!writable, |d| d.text_color(muted))
-                                                        .child(ctrl.name.clone()),
-                                                )
-                                                .child(info_tip(("info-ctrl", id as usize), desc))
-                                                .when(!writable, |d| {
-                                                    d.child(disabled_reason_pill(cx, "auto"))
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new(("reset-ctrl", id as usize))
-                                                .xsmall()
-                                                .ghost()
-                                                .disabled(!writable || is_default)
-                                                .when(!writable || is_default, |b| b.opacity(0.32))
-                                                .icon(IconName::RotateCcw)
-                                                .tooltip("Reset to default")
-                                                .on_click(cx.listener(move |this, _, _, _| {
-                                                    this.engine.send(Command::ResetControl { id });
-                                                })),
-                                        ),
-                                )
-                                .child(div().h_flex().flex_wrap().gap_1().children(
-                                    menu_items.iter().map(|mi| {
-                                        let idx_val = i64::from(mi.index);
-                                        let sel = cur == idx_val;
-                                        let b = Button::new((
-                                            "ctrl-menu",
-                                            (id as usize).wrapping_mul(31) + mi.index as usize,
-                                        ))
-                                        .xsmall()
-                                        .disabled(!writable)
-                                        .selected(sel)
-                                        .label(mi.label.clone());
-                                        let b = if sel { b.primary() } else { b.outline() };
-                                        b.on_click(cx.listener(move |this, _, _, _| {
-                                            this.engine
-                                                .send(Command::SetControl { id, value: idx_val });
-                                        }))
-                                    }),
-                                ))
-                                .into_any_element(),
-                        );
-                    }
-                    ControlKind::IntegerMenu(int_items) => {
-                        let cur = ctrl.value;
-                        rows.push(
-                            div()
-                                .v_flex()
-                                .gap_1()
-                                .py_1()
-                                .when(!writable, |d| d.opacity(0.45))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .when(!is_default && writable, |d| {
-                                                    d.child(modified_dot())
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .child(ctrl.name.clone()),
-                                                )
-                                                .child(info_tip(("info-ctrl", id as usize), desc)),
-                                        )
-                                        .child(
-                                            Button::new(("reset-ctrl", id as usize))
-                                                .xsmall()
-                                                .ghost()
-                                                .disabled(!writable || is_default)
-                                                .when(!writable || is_default, |b| b.opacity(0.32))
-                                                .icon(IconName::RotateCcw)
-                                                .tooltip("Reset to default")
-                                                .on_click(cx.listener(move |this, _, _, _| {
-                                                    this.engine.send(Command::ResetControl { id });
-                                                })),
-                                        ),
-                                )
-                                .child(div().h_flex().flex_wrap().gap_1().children(
-                                    int_items.iter().map(|(mi_idx, mi_val)| {
-                                        let idx_val = i64::from(*mi_idx);
-                                        let sel = cur == idx_val;
-                                        let b = Button::new((
-                                            "ctrl-imenu",
-                                            (id as usize).wrapping_mul(31) + *mi_idx as usize,
-                                        ))
-                                        .xsmall()
-                                        .disabled(!writable)
-                                        .selected(sel)
-                                        .label(format!("{mi_val}"));
-                                        let b = if sel { b.primary() } else { b.outline() };
-                                        b.on_click(cx.listener(move |this, _, _, _| {
-                                            this.engine
-                                                .send(Command::SetControl { id, value: idx_val });
-                                        }))
-                                    }),
-                                ))
-                                .into_any_element(),
-                        );
-                    }
-                    ControlKind::Button => {
-                        rows.push(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .py_1()
-                                .when(!writable, |d| d.opacity(0.45))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_xs()
-                                        .font_medium()
-                                        .child(ctrl.name.clone())
-                                        .child(info_tip(("info-ctrl", id as usize), desc)),
-                                )
-                                .child(
-                                    Button::new(("ctrl-btn", id as usize))
-                                        .xsmall()
-                                        .outline()
-                                        .disabled(!writable)
-                                        .label("Trigger")
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.engine.send(Command::SetControl { id, value: 1 });
-                                        })),
-                                )
-                                .into_any_element(),
-                        );
-                    }
-                    ControlKind::Bitmask { .. } => {
-                        rows.push(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .py_1()
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(ctrl.name.clone())
-                                        .child(info_tip(("info-ctrl", id as usize), desc)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(muted)
-                                        .child(format!("0x{:08x}", ctrl.value)),
-                                )
-                                .into_any_element(),
-                        );
-                    }
-                }
-            }
-
-            group_cards.push(
-                section_card(cx, grp.label())
-                    .children(rows)
-                    .into_any_element(),
-            );
-        }
+        let (group_cards, lens_modified_count) =
+            self.render_hardware_control_groups(&lens_groups, window, cx);
+        let has_image_tuning_ctrls = self.controls.iter().any(|c| {
+            !c.is_software && matches!(c.group, ControlGroup::Image | ControlGroup::WhiteBalance)
+        });
 
         // Niche Pixel Format & Diagnostics link tucked cleanly into a collapsible card
         let details_open = self.show_camera_details;
@@ -943,9 +524,7 @@ impl LeCamApp {
             ))
             .when_some(details_body, |el, b| el.child(b));
 
-        let any_hw_modified = hw_controls
-            .iter()
-            .any(|c| c.flags.is_writable() && c.value != c.default);
+        let any_hw_modified = lens_modified_count > 0;
 
         // Smart Auto-Framing (Center Stage) card — on-demand UltraFace-320 face-tracking PTZ
         let af_enabled = self.auto_frame.enabled;
@@ -1275,10 +854,10 @@ impl LeCamApp {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(muted)
-                                .child("Hardware controls")
+                                .child("Lens & sensor controls")
                                 .child(info_tip(
                                     "info-hw-ctrls",
-                                    "Direct camera sensor controls exposed by your device driver. Click any value to type an exact number.",
+                                    "Direct camera lens, exposure, focus, and sensor controls exposed by your device driver. Brightness, Contrast, Sharpness & White Balance live in Effects.",
                                 )),
                         )
                         .child(
@@ -1295,7 +874,499 @@ impl LeCamApp {
                 )
             })
             .children(group_cards)
+            .when(has_image_tuning_ctrls, |el| {
+                el.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .p_2p5()
+                        .rounded_xl()
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .child("Brightness, Contrast, Sharpness & WB"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Moved to Effects alongside color looks"),
+                                ),
+                        )
+                        .child(
+                            Button::new("cam-jump-fx-image")
+                                .xsmall()
+                                .outline()
+                                .label("Effects →")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_tab = InspectorTab::Effects;
+                                    this.show_fx_hw_image = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(details_card)
+    }
+
+    /// Renders hardware V4L2 control groups as section cards, returning `(cards, modified_count)`.
+    fn render_hardware_control_groups(
+        &mut self,
+        groups: &[ControlGroup],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, usize) {
+        let muted = cx.theme().muted_foreground;
+        let hw_controls: Vec<_> = self
+            .controls
+            .iter()
+            .filter(|c| !c.is_software && groups.contains(&c.group))
+            .cloned()
+            .collect();
+
+        let modified_count = hw_controls
+            .iter()
+            .filter(|c| c.flags.is_writable() && c.value != c.default)
+            .count();
+
+        let mut group_cards: Vec<AnyElement> = Vec::new();
+        for &grp in groups {
+            let items: Vec<_> = hw_controls
+                .iter()
+                .filter(|c| c.group == grp)
+                .cloned()
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for ctrl in items {
+                let id = ctrl.id;
+                let writable = ctrl.flags.is_writable();
+                let is_default = ctrl.value == ctrl.default;
+                let desc = control_description(&ctrl.slug, ctrl.group);
+
+                match &ctrl.kind {
+                    ControlKind::Integer { min, max, step } => {
+                        let min_v = *min;
+                        let max_v = *max;
+                        let step_v = (*step).max(1);
+                        let cur_v = ctrl.value;
+                        let def_v = ctrl.default;
+                        let slider_entity =
+                            self.ensure_control_slider(id, min_v, max_v, step_v, cur_v, window, cx);
+                        let edit_target = NumericEditTarget::Control(id);
+                        let is_editing = self.active_numeric_edit.as_ref() == Some(&edit_target);
+                        let dec_val = (cur_v - step_v).clamp(min_v, max_v);
+                        let inc_val = (cur_v + step_v).clamp(min_v, max_v);
+
+                        let label_side = div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .when(!is_default && writable, |d| d.child(modified_dot()))
+                            .when(!writable, |d| {
+                                d.child(Icon::new(IconName::Lock).xsmall().text_color(muted))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .when(!writable, |d| d.text_color(muted))
+                                    .child(ctrl.name.clone()),
+                            )
+                            .child(info_tip(("info-ctrl", id as usize), desc))
+                            .when(!writable, |d| d.child(disabled_reason_pill(cx, "auto")));
+
+                        let value_side = div()
+                            .h_flex()
+                            .items_center()
+                            .gap_0p5()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(("ctrl-dec", id as usize))
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(!writable || cur_v <= min_v)
+                                    .icon(IconName::Minus)
+                                    .tooltip(format!("Decrease by 1 level (-{step_v})"))
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.engine
+                                            .send(Command::SetControl { id, value: dec_val });
+                                    })),
+                            )
+                            .child(if is_editing {
+                                div()
+                                    .w(px(58.0))
+                                    .key_context("LeCamTextInput")
+                                    .child(Input::new(&self.numeric_edit_input).xsmall())
+                                    .into_any_element()
+                            } else {
+                                let target_click = edit_target.clone();
+                                let init_str = cur_v.to_string();
+                                Button::new(("ctrl-val", id as usize))
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(!writable)
+                                    .label(format!("{cur_v}"))
+                                    .tooltip("Click to type an exact value")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.begin_numeric_edit(
+                                            target_click.clone(),
+                                            init_str.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .into_any_element()
+                            })
+                            .child(
+                                Button::new(("ctrl-inc", id as usize))
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(!writable || cur_v >= max_v)
+                                    .icon(IconName::Plus)
+                                    .tooltip(format!("Increase by 1 level (+{step_v})"))
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.engine
+                                            .send(Command::SetControl { id, value: inc_val });
+                                    })),
+                            )
+                            .child(
+                                Button::new(("reset-ctrl", id as usize))
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(!writable || is_default)
+                                    .when(!writable || is_default, |b| b.opacity(0.32))
+                                    .icon(IconName::RotateCcw)
+                                    .tooltip(format!("Reset to default ({def_v})"))
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.engine.send(Command::ResetControl { id });
+                                    })),
+                            );
+
+                        rows.push(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .py_1()
+                                .when(!writable, |d| d.opacity(0.45))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(label_side)
+                                        .child(value_side),
+                                )
+                                .child(Slider::new(&slider_entity).disabled(!writable))
+                                .child(render_calibrated_scale(
+                                    min_v as f32,
+                                    max_v as f32,
+                                    step_v as f32,
+                                    def_v as f32,
+                                    "",
+                                    cx,
+                                ))
+                                .into_any_element(),
+                        );
+                    }
+                    ControlKind::Boolean => {
+                        let checked = ctrl.value != 0;
+                        rows.push(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .py_0p5()
+                                .when(!writable, |d| d.opacity(0.45))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .when(!is_default && writable, |d| d.child(modified_dot()))
+                                        .when(!writable, |d| {
+                                            d.child(
+                                                Icon::new(IconName::Lock)
+                                                    .xsmall()
+                                                    .text_color(muted),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .when(!writable, |d| d.text_color(muted))
+                                                .child(ctrl.name.clone()),
+                                        )
+                                        .child(info_tip(("info-ctrl", id as usize), desc))
+                                        .when(!writable, |d| {
+                                            d.child(disabled_reason_pill(cx, "auto"))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Button::new(("reset-ctrl", id as usize))
+                                                .xsmall()
+                                                .ghost()
+                                                .disabled(!writable || is_default)
+                                                .when(!writable || is_default, |b| b.opacity(0.32))
+                                                .icon(IconName::RotateCcw)
+                                                .tooltip("Reset to default")
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    this.engine.send(Command::ResetControl { id });
+                                                })),
+                                        )
+                                        .child(
+                                            Switch::new(("ctrl-sw", id as usize))
+                                                .checked(checked)
+                                                .disabled(!writable)
+                                                .accessibility_label(ctrl.name.clone())
+                                                .on_click(cx.listener(
+                                                    move |this, checked: &bool, _, _| {
+                                                        this.engine.send(Command::SetControl {
+                                                            id,
+                                                            value: i64::from(*checked),
+                                                        });
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    ControlKind::Menu(menu_items) => {
+                        let cur = ctrl.value;
+                        rows.push(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .py_1()
+                                .when(!writable, |d| d.opacity(0.45))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .when(!is_default && writable, |d| {
+                                                    d.child(modified_dot())
+                                                })
+                                                .when(!writable, |d| {
+                                                    d.child(
+                                                        Icon::new(IconName::Lock)
+                                                            .xsmall()
+                                                            .text_color(muted),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .when(!writable, |d| d.text_color(muted))
+                                                        .child(ctrl.name.clone()),
+                                                )
+                                                .child(info_tip(("info-ctrl", id as usize), desc))
+                                                .when(!writable, |d| {
+                                                    d.child(disabled_reason_pill(cx, "auto"))
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new(("reset-ctrl", id as usize))
+                                                .xsmall()
+                                                .ghost()
+                                                .disabled(!writable || is_default)
+                                                .when(!writable || is_default, |b| b.opacity(0.32))
+                                                .icon(IconName::RotateCcw)
+                                                .tooltip("Reset to default")
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    this.engine.send(Command::ResetControl { id });
+                                                })),
+                                        ),
+                                )
+                                .child(div().h_flex().flex_wrap().gap_1().children(
+                                    menu_items.iter().map(|mi| {
+                                        let idx_val = i64::from(mi.index);
+                                        let sel = cur == idx_val;
+                                        let b = Button::new((
+                                            "ctrl-menu",
+                                            (id as usize).wrapping_mul(31) + mi.index as usize,
+                                        ))
+                                        .xsmall()
+                                        .disabled(!writable)
+                                        .selected(sel)
+                                        .label(mi.label.clone());
+                                        let b = if sel { b.primary() } else { b.outline() };
+                                        b.on_click(cx.listener(move |this, _, _, _| {
+                                            this.engine
+                                                .send(Command::SetControl { id, value: idx_val });
+                                        }))
+                                    }),
+                                ))
+                                .into_any_element(),
+                        );
+                    }
+                    ControlKind::IntegerMenu(int_items) => {
+                        let cur = ctrl.value;
+                        rows.push(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .py_1()
+                                .when(!writable, |d| d.opacity(0.45))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .when(!is_default && writable, |d| {
+                                                    d.child(modified_dot())
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .child(ctrl.name.clone()),
+                                                )
+                                                .child(info_tip(("info-ctrl", id as usize), desc)),
+                                        )
+                                        .child(
+                                            Button::new(("reset-ctrl", id as usize))
+                                                .xsmall()
+                                                .ghost()
+                                                .disabled(!writable || is_default)
+                                                .when(!writable || is_default, |b| b.opacity(0.32))
+                                                .icon(IconName::RotateCcw)
+                                                .tooltip("Reset to default")
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    this.engine.send(Command::ResetControl { id });
+                                                })),
+                                        ),
+                                )
+                                .child(div().h_flex().flex_wrap().gap_1().children(
+                                    int_items.iter().map(|(mi_idx, mi_val)| {
+                                        let idx_val = i64::from(*mi_idx);
+                                        let sel = cur == idx_val;
+                                        let b = Button::new((
+                                            "ctrl-imenu",
+                                            (id as usize).wrapping_mul(31) + *mi_idx as usize,
+                                        ))
+                                        .xsmall()
+                                        .disabled(!writable)
+                                        .selected(sel)
+                                        .label(format!("{mi_val}"));
+                                        let b = if sel { b.primary() } else { b.outline() };
+                                        b.on_click(cx.listener(move |this, _, _, _| {
+                                            this.engine
+                                                .send(Command::SetControl { id, value: idx_val });
+                                        }))
+                                    }),
+                                ))
+                                .into_any_element(),
+                        );
+                    }
+                    ControlKind::Button => {
+                        rows.push(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .py_1()
+                                .when(!writable, |d| d.opacity(0.45))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .font_medium()
+                                        .child(ctrl.name.clone())
+                                        .child(info_tip(("info-ctrl", id as usize), desc)),
+                                )
+                                .child(
+                                    Button::new(("ctrl-btn", id as usize))
+                                        .xsmall()
+                                        .outline()
+                                        .disabled(!writable)
+                                        .label("Trigger")
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.engine.send(Command::SetControl { id, value: 1 });
+                                        })),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    ControlKind::Bitmask { .. } => {
+                        rows.push(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .py_1()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(ctrl.name.clone())
+                                        .child(info_tip(("info-ctrl", id as usize), desc)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(muted)
+                                        .child(format!("0x{:08x}", ctrl.value)),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+
+            group_cards.push(
+                section_card(cx, grp.label())
+                    .children(rows)
+                    .into_any_element(),
+            );
+        }
+
+        (group_cards, modified_count)
     }
 
     /// Streamlined **Effects** tab:
@@ -2035,15 +2106,36 @@ impl LeCamApp {
                                                         .value()
                                                         .trim()
                                                         .to_owned();
-                                                    if !p_str.is_empty()
-                                                        && !std::path::Path::new(&p_str).is_file()
-                                                    {
-                                                        this.show_toast(
-                                                            format!("File not found: {p_str}"),
-                                                            true,
-                                                            cx,
-                                                        );
-                                                        return;
+                                                    if !p_str.is_empty() {
+                                                        if !std::path::Path::new(&p_str).is_file() {
+                                                            this.show_toast(
+                                                                format!("File not found: {p_str}"),
+                                                                true,
+                                                                cx,
+                                                            );
+                                                            return;
+                                                        }
+                                                        if !is_cube {
+                                                            let probe = image::ImageReader::open(
+                                                                &p_str,
+                                                            )
+                                                            .and_then(|r| r.with_guessed_format())
+                                                            .map_err(|e| e.to_string())
+                                                            .and_then(|r| {
+                                                                r.into_dimensions()
+                                                                    .map_err(|e| e.to_string())
+                                                            });
+                                                            if let Err(err) = probe {
+                                                                this.show_toast(
+                                                                    format!(
+                                                                        "Unsupported or unreadable image: {err}"
+                                                                    ),
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                                return;
+                                                            }
+                                                        }
                                                     }
                                                     if let Some(n) = this
                                                         .effects_chain
@@ -2185,9 +2277,111 @@ impl LeCamApp {
 
         let fx_filter_input = self.effect_filter_input.clone();
 
+        // Hardware image & color tuning controls (White Balance, Brightness, Contrast, Saturation,
+        // Hue, Gamma, Sharpness) live in Effects right below the shader stack.
+        let (hw_image_cards, hw_image_mod_count) = self.render_hardware_control_groups(
+            &[ControlGroup::WhiteBalance, ControlGroup::Image],
+            window,
+            cx,
+        );
+        let hw_image_open = self.show_fx_hw_image;
+        let hw_image_badge = if hw_image_mod_count > 0 {
+            format!("{hw_image_mod_count} modified")
+        } else {
+            "Hardware".to_owned()
+        };
+
+        let lib_toggle_btn = {
+            let b = Button::new("toggle-fx-lib")
+                .small()
+                .w_full()
+                .icon(if lib_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::Plus
+                })
+                .label(if lib_open {
+                    "Hide effect library"
+                } else {
+                    "Add effect"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_effect_library = !this.show_effect_library;
+                    cx.notify();
+                }));
+            if lib_open { b.ghost() } else { b.primary() }
+        };
+
+        let effect_library_card = div()
+            .v_flex()
+            .gap_2()
+            .p_3()
+            .rounded_xl()
+            .bg(card_bg)
+            .border_1()
+            .border_color(border)
+            .child(lib_toggle_btn)
+            .when(lib_open, |el| {
+                el.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(Icon::new(IconName::Search).xsmall().text_color(muted))
+                        .child(text_input_box(Input::new(&fx_filter_input).xsmall())),
+                )
+                .when(catalog_groups.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .py_2()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("No effects match your filter."),
+                    )
+                })
+                .children(catalog_groups)
+                .child(
+                    div()
+                        .pt_1p5()
+                        .border_t_1()
+                        .border_color(border.opacity(0.6))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            Button::new("reload-user-wgsl")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::RefreshCw)
+                                .label("Reload custom WGSL")
+                                .tooltip(
+                                    "Recompile custom .wgsl shaders in ~/.config/lecam/shaders",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.engine.send(Command::ReloadShaders);
+                                    this.show_toast(
+                                        "Reloaded custom WGSL shaders".to_owned(),
+                                        false,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("fx-open-settings-shaders")
+                                .xsmall()
+                                .ghost()
+                                .label("Folder →")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_settings_modal(SettingsTab::Diagnostics, cx);
+                                })),
+                        ),
+                )
+            });
+
         div()
             .v_flex()
             .gap_3()
+            .child(effect_library_card)
             .child(
                 div()
                     .v_flex()
@@ -2258,95 +2452,85 @@ impl LeCamApp {
                                 .border_color(border)
                                 .text_xs()
                                 .text_color(muted)
-                                .child("No effects applied. Pick a look from the library below — then toggle A/B compare on the dock and drag the divider across the video."),
+                                .child("No effects applied. Pick a look from the library above — then toggle A/B compare on the dock and drag the divider across the video."),
                         )
                     })
                     .children(node_cards),
             )
-            .child(
-                div()
-                    .v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded_xl()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        Button::new("toggle-fx-lib")
-                            .small()
-                            .w_full()
-                            .ghost()
-                            .icon(if lib_open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::Plus
-                            })
-                            .label(if lib_open {
-                                "Effect library"
-                            } else {
-                                "Add effect"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_effect_library = !this.show_effect_library;
+            .when(!hw_image_cards.is_empty(), |el| {
+                el.child(
+                    div()
+                        .v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded_xl()
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border)
+                        .child(collapsible_header(
+                            "toggle-fx-hw-image",
+                            "Camera image & color tuning",
+                            &hw_image_badge,
+                            hw_image_open,
+                            cx,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_fx_hw_image = !this.show_fx_hw_image;
                                 cx.notify();
-                            })),
-                    )
-                    .when(lib_open, |el| {
-                        el.child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(Icon::new(IconName::Search).xsmall().text_color(muted))
-                                .child(text_input_box(Input::new(&fx_filter_input).xsmall())),
-                        )
-                        .when(catalog_groups.is_empty(), |d| {
+                            }),
+                        ))
+                        .when(hw_image_open, |d| {
                             d.child(
                                 div()
-                                    .py_2()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("No effects match your filter."),
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(border.opacity(0.6))
+                                    .v_flex()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Sensor Brightness, Contrast, Sharpness & White Balance")
+                                            .when(hw_image_mod_count > 0, |row| {
+                                                row.child(
+                                                    Button::new("fx-reset-hw-image")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::RotateCcw)
+                                                        .label("Reset")
+                                                        .on_click(cx.listener(|this, _, _, _| {
+                                                            let ids: Vec<u32> = this
+                                                                .controls
+                                                                .iter()
+                                                                .filter(|c| {
+                                                                    !c.is_software
+                                                                        && matches!(
+                                                                            c.group,
+                                                                            ControlGroup::Image
+                                                                                | ControlGroup::WhiteBalance
+                                                                        )
+                                                                        && c.flags.is_writable()
+                                                                        && c.value != c.default
+                                                                })
+                                                                .map(|c| c.id)
+                                                                .collect();
+                                                            for id in ids {
+                                                                this.engine.send(
+                                                                    Command::ResetControl { id },
+                                                                );
+                                                            }
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                    .children(hw_image_cards),
                             )
-                        })
-                        .children(catalog_groups)
-                        .child(
-                            div()
-                                .pt_1p5()
-                                .border_t_1()
-                                .border_color(border.opacity(0.6))
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    Button::new("reload-user-wgsl")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::RefreshCw)
-                                        .label("Reload custom WGSL")
-                                        .tooltip("Recompile custom .wgsl shaders in ~/.config/lecam/shaders")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.engine.send(Command::ReloadShaders);
-                                            this.show_toast(
-                                                "Reloaded custom WGSL shaders".to_owned(),
-                                                false,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new("fx-open-settings-shaders")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Folder →")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_settings_modal(SettingsTab::Diagnostics, cx);
-                                        })),
-                                ),
-                        )
-                    }),
-            )
+                        }),
+                )
+            })
     }
 
     /// Clean, progressive **Output** tab:

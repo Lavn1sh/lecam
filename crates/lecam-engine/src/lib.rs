@@ -774,7 +774,7 @@ impl EngineWorker {
             }
             Command::ActivateProfile(profile_id) => {
                 self.settings.active_profile = profile_id.clone();
-                let _ = self.store.save_settings(&self.settings);
+                self.save_settings_if_enabled();
                 self.emit(Event::ProfilesChanged {
                     profiles: self.profiles.clone(),
                     active_profile: profile_id.clone(),
@@ -800,7 +800,7 @@ impl EngineWorker {
                 let _ = self.store.delete_profile(&profile_id);
                 if self.settings.active_profile.as_deref() == Some(profile_id.as_str()) {
                     self.settings.active_profile = None;
-                    let _ = self.store.save_settings(&self.settings);
+                    self.save_settings_if_enabled();
                 }
                 self.profiles = self.store.list_profiles().unwrap_or_default();
                 self.emit(Event::ProfilesChanged {
@@ -991,9 +991,26 @@ impl EngineWorker {
     }
 
     fn save_settings_if_enabled(&self) {
-        if self.persist_settings {
-            let _ = self.store.save_settings(&self.settings);
+        if !self.persist_settings {
+            return;
         }
+        // Merge only engine-owned fields onto the latest on-disk settings so UI preferences
+        // (theme, keybindings, font scale, sidebar width/side, window bounds) are never clobbered.
+        let mut merged = self
+            .store
+            .load_settings()
+            .unwrap_or_else(|_| self.settings.clone());
+        merged.last_device_id = self.settings.last_device_id.clone();
+        merged.active_profile = self.settings.active_profile.clone();
+        merged.show_zebras = self.settings.show_zebras;
+        merged.show_histogram = self.settings.show_histogram;
+        merged.snapshot = self.settings.snapshot.clone();
+        merged.record = self.settings.record.clone();
+        merged.vcam = self.settings.vcam.clone();
+        merged.network_cameras = self.settings.network_cameras.clone();
+        merged.virtual_sources = self.settings.virtual_sources.clone();
+        merged.auto_frame = self.settings.auto_frame;
+        let _ = self.store.save_settings(&merged);
     }
 
     fn add_network_camera(&mut self, name: String, url: String) {

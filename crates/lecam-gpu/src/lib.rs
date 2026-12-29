@@ -1571,43 +1571,68 @@ impl GpuProcessor {
         {
             return;
         }
-        if let Ok(img) = image::open(path) {
-            let rgba = img.to_rgba8();
-            let (ow, oh) = rgba.dimensions();
-            if ow == 0 || oh == 0 {
+        let decoded = match image::ImageReader::open(path)
+            .and_then(|r| r.with_guessed_format())
+            .map(|mut r| {
+                r.no_limits();
+                r
+            }) {
+            Ok(reader) => match reader.decode() {
+                Ok(img) => img,
+                Err(err) => {
+                    tracing::warn!("Failed decoding overlay/background image '{path}': {err}");
+                    return;
+                }
+            },
+            Err(err) => {
+                tracing::warn!("Failed opening overlay/background image '{path}': {err}");
                 return;
             }
-            let tex = create_2d_texture(
-                &self.device,
-                "lecam_custom_overlay",
-                ow,
-                oh,
-                wgpu::TextureFormat::Rgba8Unorm,
-                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            );
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                rgba.as_raw(),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(ow * 4),
-                    rows_per_image: Some(oh),
-                },
-                wgpu::Extent3d {
-                    width: ow,
-                    height: oh,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let view = tex.create_view(&Default::default());
-            self.overlay_cache
-                .insert(path.to_owned(), (mtime, view, ow, oh));
+        };
+
+        // Clamp huge 4K/8K wallpapers down to <= 2048px so GPU texture upload always succeeds
+        // cleanly and stays light on VRAM across all Vulkan/OpenGL adapters.
+        let max_dim = self.device.limits().max_texture_dimension_2d.min(2048);
+        let img = if decoded.width() > max_dim || decoded.height() > max_dim {
+            decoded.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+        } else {
+            decoded
+        };
+        let rgba = img.to_rgba8();
+        let (ow, oh) = rgba.dimensions();
+        if ow == 0 || oh == 0 {
+            return;
         }
+        let tex = create_2d_texture(
+            &self.device,
+            "lecam_custom_overlay",
+            ow,
+            oh,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba.as_raw(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ow * 4),
+                rows_per_image: Some(oh),
+            },
+            wgpu::Extent3d {
+                width: ow,
+                height: oh,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&Default::default());
+        self.overlay_cache
+            .insert(path.to_owned(), (mtime, view, ow, oh));
     }
 
     fn ensure_custom_lut(&mut self, path: &str) {

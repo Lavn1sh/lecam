@@ -12,7 +12,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lecam_core::EffectNodeSpec;
+use lecam_config::PanelSide;
+use lecam_core::{ControlGroup, EffectNodeSpec};
 use lecam_engine::Command;
 
 use crate::{
@@ -22,7 +23,7 @@ use crate::{
     keybinds::format_keycap_display,
     phone_modal::PhoneModalTab,
     settings_modal::SettingsTab,
-    theme::apply_studio_theme,
+    theme::{apply_studio_theme, apply_ui_font_scale},
 };
 
 #[derive(Clone, Debug)]
@@ -33,6 +34,7 @@ enum SearchTarget {
     JumpCameraTab {
         expand_advanced: bool,
     },
+    JumpEffectsHwImage,
     JumpOutputVcam {
         expand_advanced: bool,
     },
@@ -60,6 +62,8 @@ enum SearchTarget {
     ActionToggleCompact,
     ActionToggleGallery,
     ActionToggleTheme,
+    ActionTogglePanelSide,
+    ActionAdjustFontScale(f32),
     ActionToggleCameraConn,
     ActionRefreshDevices,
     ActionReloadShaders,
@@ -302,6 +306,52 @@ impl LeCamApp {
             target: SearchTarget::ActionToggleGallery,
         });
         items.push(SearchItem {
+            title: if self.panel_side == PanelSide::Right {
+                "Move Controls Sidebar to Left"
+            } else {
+                "Move Controls Sidebar to Right"
+            }
+            .to_owned(),
+            subtitle: "Swap sidebar between left and right edge (drag edge anytime to resize)"
+                .to_owned(),
+            category: "Layout",
+            keywords: "sidebar panel left right dock move layout resize".to_owned(),
+            icon: if self.panel_side == PanelSide::Right {
+                IconName::PanelLeft
+            } else {
+                IconName::PanelRight
+            },
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::ActionTogglePanelSide,
+        });
+        items.push(SearchItem {
+            title: "Increase Interface Font Size".to_owned(),
+            subtitle: format!(
+                "Make UI text larger (currently {}%)",
+                (self.ui_font_scale * 100.0).round() as i32
+            ),
+            category: "Layout",
+            keywords: "font size text bigger larger zoom readability scale".to_owned(),
+            icon: IconName::Plus,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::ActionAdjustFontScale(0.10),
+        });
+        items.push(SearchItem {
+            title: "Decrease Interface Font Size".to_owned(),
+            subtitle: format!(
+                "Make UI text smaller (currently {}%)",
+                (self.ui_font_scale * 100.0).round() as i32
+            ),
+            category: "Layout",
+            keywords: "font size text smaller compact scale".to_owned(),
+            icon: IconName::Minus,
+            shortcut_action: None,
+            active_badge: None,
+            target: SearchTarget::ActionAdjustFontScale(-0.10),
+        });
+        items.push(SearchItem {
             title: "Switch Dark / Light Theme".to_owned(),
             subtitle: "Toggle between pure-black dark mode and warm off-white light mode"
                 .to_owned(),
@@ -501,6 +551,7 @@ impl LeCamApp {
 
         // 4. Hardware Camera Controls on active device
         for ctrl in self.controls.iter().filter(|c| !c.is_software) {
+            let in_effects = matches!(ctrl.group, ControlGroup::Image | ControlGroup::WhiteBalance);
             items.push(SearchItem {
                 title: ctrl.name.clone(),
                 subtitle: control_description(&ctrl.slug, ctrl.group).to_owned(),
@@ -510,8 +561,12 @@ impl LeCamApp {
                 shortcut_action: None,
                 active_badge: (ctrl.value != ctrl.default && ctrl.flags.is_writable())
                     .then_some("Modified"),
-                target: SearchTarget::JumpCameraTab {
-                    expand_advanced: false,
+                target: if in_effects {
+                    SearchTarget::JumpEffectsHwImage
+                } else {
+                    SearchTarget::JumpCameraTab {
+                        expand_advanced: false,
+                    }
                 },
             });
         }
@@ -705,6 +760,13 @@ impl LeCamApp {
                 }
                 self.sync_mic_monitor();
             }
+            SearchTarget::JumpEffectsHwImage => {
+                self.panel_open = true;
+                self.compact_mode = false;
+                self.active_tab = InspectorTab::Effects;
+                self.show_fx_hw_image = true;
+                self.sync_mic_monitor();
+            }
             SearchTarget::JumpOutputVcam { expand_advanced } => {
                 self.panel_open = true;
                 self.compact_mode = false;
@@ -814,6 +876,19 @@ impl LeCamApp {
             SearchTarget::ActionToggleTheme => {
                 self.dark_mode = !self.dark_mode;
                 apply_studio_theme(self.dark_mode, Some(window), cx);
+                self.persist_ui_prefs();
+            }
+            SearchTarget::ActionTogglePanelSide => {
+                self.panel_side = match self.panel_side {
+                    PanelSide::Right => PanelSide::Left,
+                    PanelSide::Left => PanelSide::Right,
+                };
+                self.panel_open = true;
+                self.persist_ui_prefs();
+            }
+            SearchTarget::ActionAdjustFontScale(delta) => {
+                self.ui_font_scale = (self.ui_font_scale + delta).clamp(0.85, 1.35);
+                apply_ui_font_scale(self.ui_font_scale, window, cx);
                 self.persist_ui_prefs();
             }
             SearchTarget::ActionToggleCameraConn => {

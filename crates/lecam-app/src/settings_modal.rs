@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lecam_config::{ConfigStore, default_keybindings};
+use lecam_config::{ConfigStore, PanelSide, default_keybindings};
 use lecam_core::{AiModelKind, ModelDownloadState};
 use lecam_engine::{Command, SELFIE_SEG_SPEC, ULTRAFACE_SPEC, default_ipc_socket_path};
 
@@ -28,7 +28,7 @@ use crate::{
         SHORTCUT_ACTIONS, ShortcutCategory, apply_lecam_keybindings, find_shortcut_conflicts,
         format_keycap_display, keystroke_to_binding_string,
     },
-    theme::apply_studio_theme,
+    theme::{apply_studio_theme, apply_ui_font_scale},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,11 +223,21 @@ impl LeCamApp {
                 let snap_custom = self.snapshot_spec.output_dir.is_some();
                 let vid_custom = self.record_spec.output_dir.is_some();
 
+                let font_scale = self.ui_font_scale;
+                let font_pct = (font_scale * 100.0).round() as i32;
+                let font_presets = [
+                    (0.90f32, "Small"),
+                    (1.00, "Default"),
+                    (1.15, "Large"),
+                    (1.30, "XL"),
+                ];
+                let panel_side = self.panel_side;
+
                 div()
                     .v_flex()
                     .gap_3()
                     .child(
-                        settings_group(cx, "Appearance")
+                        settings_group(cx, "Appearance & Layout")
                             .child(
                                 div()
                                     .h_flex()
@@ -297,6 +307,199 @@ impl LeCamApp {
                                                     this.persist_ui_prefs();
                                                     cx.notify();
                                                 }))
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(border.opacity(0.5))
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .when((font_scale - 1.0).abs() > 0.01, |d| {
+                                                        d.child(modified_dot())
+                                                    })
+                                                    .child("Interface text size")
+                                                    .child(info_tip(
+                                                        "info-set-font-scale",
+                                                        "Scales all labels, controls, and menus proportionally (85%–135%) for comfortable readability.",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format!("Current scale: {font_pct}%")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("set-font-dec")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .disabled(font_scale <= 0.86)
+                                                    .icon(IconName::Minus)
+                                                    .tooltip("Decrease text size (-5%)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.ui_font_scale =
+                                                            (this.ui_font_scale - 0.05)
+                                                                .clamp(0.85, 1.35);
+                                                        apply_ui_font_scale(
+                                                            this.ui_font_scale,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        this.persist_ui_prefs();
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .children(font_presets.into_iter().enumerate().map(
+                                                |(i, (sc, lbl))| {
+                                                    let sel = (font_scale - sc).abs() < 0.03;
+                                                    let b = Button::new(("set-font-pre", i))
+                                                        .xsmall()
+                                                        .selected(sel)
+                                                        .label(lbl);
+                                                    let b = if sel {
+                                                        b.primary()
+                                                    } else {
+                                                        b.outline()
+                                                    };
+                                                    b.on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.ui_font_scale = sc;
+                                                            apply_ui_font_scale(sc, window, cx);
+                                                            this.persist_ui_prefs();
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                },
+                                            ))
+                                            .child(
+                                                Button::new("set-font-inc")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .disabled(font_scale >= 1.34)
+                                                    .icon(IconName::Plus)
+                                                    .tooltip("Increase text size (+5%)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.ui_font_scale =
+                                                            (this.ui_font_scale + 0.05)
+                                                                .clamp(0.85, 1.35);
+                                                        apply_ui_font_scale(
+                                                            this.ui_font_scale,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        this.persist_ui_prefs();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(border.opacity(0.5))
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .when(panel_side == PanelSide::Left, |d| {
+                                                        d.child(modified_dot())
+                                                    })
+                                                    .child("Controls sidebar position")
+                                                    .child(info_tip(
+                                                        "info-set-panel-side",
+                                                        "Dock the Camera/Effects/Output/Presets panel on the Left or Right. Drag its inner edge with your mouse anytime to resize its width.",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format!(
+                                                        "Width: {} px (drag edge to resize)",
+                                                        self.panel_width.round() as i32
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child({
+                                                let sel = panel_side == PanelSide::Left;
+                                                let b = Button::new("set-side-left")
+                                                    .xsmall()
+                                                    .icon(IconName::PanelLeft)
+                                                    .label("Left")
+                                                    .selected(sel);
+                                                let b = if sel { b.primary() } else { b.outline() };
+                                                b.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.panel_side = PanelSide::Left;
+                                                    this.persist_ui_prefs();
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .child({
+                                                let sel = panel_side == PanelSide::Right;
+                                                let b = Button::new("set-side-right")
+                                                    .xsmall()
+                                                    .icon(IconName::PanelRight)
+                                                    .label("Right")
+                                                    .selected(sel);
+                                                let b = if sel { b.primary() } else { b.outline() };
+                                                b.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.panel_side = PanelSide::Right;
+                                                    this.persist_ui_prefs();
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .when((self.panel_width - 364.0).abs() > 4.0, |d| {
+                                                d.child(
+                                                    Button::new("set-panel-reset-w")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::RotateCcw)
+                                                        .tooltip("Reset sidebar width to 364 px")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.panel_width = 364.0;
+                                                            this.persist_ui_prefs();
+                                                            cx.notify();
+                                                        })),
+                                                )
                                             }),
                                     ),
                             ),

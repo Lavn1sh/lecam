@@ -90,7 +90,16 @@ pub(crate) fn generate_or_load_thumbnail(
         return Some(bytes);
     }
 
-    let decoded = image::open(&item.path).ok()?;
+    let decoded = image::ImageReader::open(&item.path)
+        .ok()?
+        .with_guessed_format()
+        .ok()
+        .map(|mut r| {
+            r.no_limits();
+            r
+        })?
+        .decode()
+        .ok()?;
     let resized = decoded.resize_to_fill(
         THUMB_WIDTH,
         THUMB_HEIGHT,

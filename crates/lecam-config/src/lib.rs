@@ -30,8 +30,23 @@ pub enum CompositionGuide {
     Portrait9x16,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanelSide {
+    #[default]
+    Right,
+    Left,
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn default_panel_width() -> f32 {
+    364.0
+}
+
+fn default_ui_font_scale() -> f32 {
+    1.0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,6 +67,12 @@ pub struct AppSettings {
     pub composition_guide: CompositionGuide,
     #[serde(default = "default_true")]
     pub panel_open: bool,
+    #[serde(default)]
+    pub panel_side: PanelSide,
+    #[serde(default = "default_panel_width")]
+    pub panel_width: f32,
+    #[serde(default = "default_ui_font_scale")]
+    pub ui_font_scale: f32,
     #[serde(default = "default_true")]
     pub keep_running_when_vcam_active: bool,
     #[serde(default)]
@@ -118,6 +139,9 @@ impl Default for AppSettings {
             show_histogram: false,
             composition_guide: CompositionGuide::Off,
             panel_open: true,
+            panel_side: PanelSide::Right,
+            panel_width: default_panel_width(),
+            ui_font_scale: default_ui_font_scale(),
             keep_running_when_vcam_active: true,
             window_width: None,
             window_height: None,
@@ -610,10 +634,15 @@ impl ConfigStore {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("toml.tmp");
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = path.with_extension(format!("toml.{pid}.{n}.tmp"));
     fs::write(&tmp, bytes).with_context(|| format!("failed writing {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("failed renaming to {}", path.display()))?;
     Ok(())
