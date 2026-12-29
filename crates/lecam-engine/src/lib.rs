@@ -2092,7 +2092,16 @@ impl EngineWorker {
             } else {
                 None
             };
-        let readback_ai_size = self.ai_worker.is_some().then_some((320, 180));
+        let readback_ai_size = self.ai_worker.is_some().then(|| {
+            // Preserve the source frame's exact aspect ratio (e.g. 1280x720 -> 320x180,
+            // 720x1280 portrait phone -> 180x320) so AI models see the full uncropped FOV.
+            let fw = frame.format.width.max(32) as f32;
+            let fh = frame.format.height.max(32) as f32;
+            let scale = (320.0 / fw.max(fh)).min(1.0);
+            let aw = (((fw * scale).round() as u32).clamp(32, 320)) & !1;
+            let ah = (((fh * scale).round() as u32).clamp(32, 320)) & !1;
+            (aw.max(32), ah.max(32))
+        });
 
         // Process on GPU when available, otherwise use CPU fast-path
         if let Some(gpu) = self.gpu.as_mut() {

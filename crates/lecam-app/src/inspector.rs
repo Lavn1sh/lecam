@@ -1634,7 +1634,9 @@ impl LeCamApp {
                                                     .h_flex()
                                                     .items_center()
                                                     .gap_1()
+                                                    .flex_1()
                                                     .min_w_0()
+                                                    .overflow_hidden()
                                                     .when(!param_enabled, |d| d.text_color(muted))
                                                     .when(!applicable, |d| {
                                                         d.child(
@@ -4813,7 +4815,7 @@ fn effect_param_applicable(node: &EffectNodeSpec, key: &str) -> (bool, Option<&'
                 .and_then(|v| v.as_choice())
                 .unwrap_or(0);
             let uses_blur = mode == 0 || mode == 2;
-            (uses_blur, (!uses_blur).then_some("blur / desat mode only"))
+            (uses_blur, (!uses_blur).then_some("blur only"))
         }
         ("background_matte", "bg_image_path") => {
             let is_img = node
@@ -4822,7 +4824,7 @@ fn effect_param_applicable(node: &EffectNodeSpec, key: &str) -> (bool, Option<&'
                 .and_then(|v| v.as_choice())
                 .unwrap_or(0)
                 == 1;
-            (is_img, (!is_img).then_some("virtual image mode only"))
+            (is_img, (!is_img).then_some("image mode"))
         }
         _ => (true, None),
     }

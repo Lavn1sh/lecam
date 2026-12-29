@@ -22,8 +22,10 @@ pub struct SelfieSegmenter {
     plan: Arc<TypedRunnableModel>,
     layout: InputLayout,
     input_buf: Vec<f32>,
+    raw_fg: Vec<f32>,
     ema_mask: Vec<f32>,
     mask_u8: Vec<u8>,
+    last_src_dims: (u32, u32),
     initialized: bool,
 }
 
@@ -55,35 +57,50 @@ impl SelfieSegmenter {
             plan,
             layout,
             input_buf: vec![0.0; px_count * 3],
+            raw_fg: vec![0.0; px_count],
             ema_mask: vec![0.0; px_count],
             mask_u8: vec![255; px_count],
+            last_src_dims: (0, 0),
             initialized: false,
         })
     }
 
     /// Runs segmentation on an incoming BGRA frame (`width × height`) and returns a temporally
-    /// smoothed `SEG_W × SEG_H` (`256×144`) foreground alpha matte (`0 = background`, `255 = person`).
+    /// smoothed `SEG_W × SEG_H` (`256×144`) foreground alpha matte (`0 = background`, `255 = person`)
+    /// aligned 1:1 with the source frame's full UV coordinates.
+    ///
+    /// Automatically letterboxes portrait or non-16:9 frames inside `256×144` so the CNN sees an
+    /// upright, undistorted person, then bilinearly un-letterboxes the active mask region back to
+    /// full-frame UV space.
     pub fn infer_bgra(&mut self, bgra: &[u8], width: u32, height: u32) -> Result<&[u8]> {
         if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
             bail!("invalid BGRA buffer dimensions for segmentation");
+        }
+        if self.last_src_dims != (width, height) {
+            self.last_src_dims = (width, height);
+            self.initialized = false;
         }
 
         let src_w = width as usize;
         let src_h = height as usize;
         let plane_sz = SEG_W * SEG_H;
 
+        let lb = compute_letterbox(src_w, src_h, SEG_W, SEG_H);
+        self.input_buf.fill(0.0);
+
         match self.layout {
             InputLayout::Nchw => {
-                for y in 0..SEG_H {
-                    let sy = (y * src_h) / SEG_H;
+                for y in 0..lb.inner_h {
+                    let sy = ((y * src_h) / lb.inner_h).min(src_h - 1);
                     let row_off = sy * src_w * 4;
-                    for x in 0..SEG_W {
-                        let sx = (x * src_w) / SEG_W;
+                    let dy = lb.pad_y + y;
+                    for x in 0..lb.inner_w {
+                        let sx = ((x * src_w) / lb.inner_w).min(src_w - 1);
                         let off = row_off + sx * 4;
                         let b = f32::from(bgra[off]) * (1.0 / 255.0);
                         let g = f32::from(bgra[off + 1]) * (1.0 / 255.0);
                         let r = f32::from(bgra[off + 2]) * (1.0 / 255.0);
-                        let idx = y * SEG_W + x;
+                        let idx = dy * SEG_W + (lb.pad_x + x);
                         self.input_buf[idx] = r;
                         self.input_buf[plane_sz + idx] = g;
                         self.input_buf[2 * plane_sz + idx] = b;
@@ -91,16 +108,17 @@ impl SelfieSegmenter {
                 }
             }
             InputLayout::Nhwc => {
-                for y in 0..SEG_H {
-                    let sy = (y * src_h) / SEG_H;
+                for y in 0..lb.inner_h {
+                    let sy = ((y * src_h) / lb.inner_h).min(src_h - 1);
                     let row_off = sy * src_w * 4;
-                    for x in 0..SEG_W {
-                        let sx = (x * src_w) / SEG_W;
+                    let dy = lb.pad_y + y;
+                    for x in 0..lb.inner_w {
+                        let sx = ((x * src_w) / lb.inner_w).min(src_w - 1);
                         let off = row_off + sx * 4;
                         let b = f32::from(bgra[off]) * (1.0 / 255.0);
                         let g = f32::from(bgra[off + 1]) * (1.0 / 255.0);
                         let r = f32::from(bgra[off + 2]) * (1.0 / 255.0);
-                        let out = (y * SEG_W + x) * 3;
+                        let out = (dy * SEG_W + (lb.pad_x + x)) * 3;
                         self.input_buf[out] = r;
                         self.input_buf[out + 1] = g;
                         self.input_buf[out + 2] = b;
@@ -166,18 +184,39 @@ impl SelfieSegmenter {
                     v.clamp(0.0, 1.0)
                 }
             };
+            self.raw_fg[i] = fg_prob;
+        }
 
-            // Adaptive temporal EMA: calm smoothing on static edges, fast snap when subject moves
-            let smoothed = if !self.initialized {
-                fg_prob
-            } else {
-                let prev = self.ema_mask[i];
-                let delta = (fg_prob - prev).abs();
-                let alpha = if delta > 0.25 { 0.72 } else { 0.42 };
-                prev + (fg_prob - prev) * alpha
-            };
-            self.ema_mask[i] = smoothed;
-            self.mask_u8[i] = (smoothed.clamp(0.0, 1.0) * 255.0).round() as u8;
+        // Un-letterbox active region back into full-frame UV coordinates [0..1, 0..1]
+        let is_identity =
+            lb.pad_x == 0 && lb.pad_y == 0 && lb.inner_w == SEG_W && lb.inner_h == SEG_H;
+        for y in 0..SEG_H {
+            for x in 0..SEG_W {
+                let idx = y * SEG_W + x;
+                let fg_prob = if is_identity {
+                    self.raw_fg[idx]
+                } else {
+                    let u = (x as f32 + 0.5) / (SEG_W as f32);
+                    let v = (y as f32 + 0.5) / (SEG_H as f32);
+                    let mx = (lb.pad_x as f32 + u * (lb.inner_w as f32) - 0.5)
+                        .clamp(lb.pad_x as f32, (lb.pad_x + lb.inner_w - 1) as f32);
+                    let my = (lb.pad_y as f32 + v * (lb.inner_h as f32) - 0.5)
+                        .clamp(lb.pad_y as f32, (lb.pad_y + lb.inner_h - 1) as f32);
+                    sample_bilinear(&self.raw_fg, SEG_W, SEG_H, mx, my)
+                };
+
+                // Adaptive temporal EMA: calm smoothing on static edges, fast snap when subject moves
+                let smoothed = if !self.initialized {
+                    fg_prob
+                } else {
+                    let prev = self.ema_mask[idx];
+                    let delta = (fg_prob - prev).abs();
+                    let alpha = if delta > 0.25 { 0.72 } else { 0.42 };
+                    prev + (fg_prob - prev) * alpha
+                };
+                self.ema_mask[idx] = smoothed;
+                self.mask_u8[idx] = (smoothed.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
         }
         self.initialized = true;
         Ok(&self.mask_u8)
@@ -186,6 +225,65 @@ impl SelfieSegmenter {
     pub fn reset_temporal(&mut self) {
         self.initialized = false;
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LetterboxRect {
+    pub pad_x: usize,
+    pub pad_y: usize,
+    pub inner_w: usize,
+    pub inner_h: usize,
+}
+
+/// Computes an aspect-preserving centered letterbox rectangle inside `(dst_w, dst_h)`.
+pub(crate) fn compute_letterbox(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> LetterboxRect {
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+    let dw = dst_w.max(1) as f32;
+    let dh = dst_h.max(1) as f32;
+    let src_ar = sw / sh;
+    let dst_ar = dw / dh;
+    if (src_ar - dst_ar).abs() < 0.03 {
+        return LetterboxRect {
+            pad_x: 0,
+            pad_y: 0,
+            inner_w: dst_w,
+            inner_h: dst_h,
+        };
+    }
+    let scale = (dw / sw).min(dh / sh);
+    let inner_w = ((sw * scale).round() as usize).clamp(1, dst_w);
+    let inner_h = ((sh * scale).round() as usize).clamp(1, dst_h);
+    let pad_x = (dst_w - inner_w) / 2;
+    let pad_y = (dst_h - inner_h) / 2;
+    LetterboxRect {
+        pad_x,
+        pad_y,
+        inner_w,
+        inner_h,
+    }
+}
+
+#[inline]
+fn sample_bilinear(buf: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    let x0 = (x.floor() as usize).min(w - 1);
+    let y0 = (y.floor() as usize).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = (x - x0 as f32).clamp(0.0, 1.0);
+    let fy = (y - y0 as f32).clamp(0.0, 1.0);
+    let c00 = buf[y0 * w + x0];
+    let c10 = buf[y0 * w + x1];
+    let c01 = buf[y1 * w + x0];
+    let c11 = buf[y1 * w + x1];
+    let top = c00 + (c10 - c00) * fx;
+    let bot = c01 + (c11 - c01) * fx;
+    top + (bot - top) * fy
 }
 
 #[inline]
@@ -205,4 +303,29 @@ fn detect_input_layout(model: &InferenceModel) -> InputLayout {
         return InputLayout::Nhwc;
     }
     InputLayout::Nchw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letterbox_preserves_portrait_and_landscape_aspects() {
+        let land = compute_letterbox(320, 180, SEG_W, SEG_H);
+        assert_eq!(
+            land,
+            LetterboxRect {
+                pad_x: 0,
+                pad_y: 0,
+                inner_w: 256,
+                inner_h: 144,
+            }
+        );
+
+        let port = compute_letterbox(180, 320, SEG_W, SEG_H);
+        assert_eq!(port.inner_h, 144);
+        assert_eq!(port.inner_w, 81);
+        assert_eq!(port.pad_y, 0);
+        assert_eq!(port.pad_x, 87);
+    }
 }

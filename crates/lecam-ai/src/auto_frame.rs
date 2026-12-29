@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail};
 pub use lecam_core::{AutoFrameConfig, FramingTightness, TrackingSpeed};
 use tract_onnx::prelude::*;
 
+use crate::segmenter::compute_letterbox;
+
 pub const FACE_W: usize = 320;
 pub const FACE_H: usize = 240;
 
@@ -107,16 +109,21 @@ impl UltraFaceDetector {
         let plane_sz = FACE_W * FACE_H;
         const INV_128: f32 = 1.0 / 128.0;
 
-        for y in 0..FACE_H {
-            let sy = (y * src_h) / FACE_H;
+        // Aspect-preserving letterbox into 320×240 so portrait phone faces are never squished
+        let lb = compute_letterbox(src_w, src_h, FACE_W, FACE_H);
+        self.input_buf.fill(0.0);
+
+        for y in 0..lb.inner_h {
+            let sy = ((y * src_h) / lb.inner_h).min(src_h - 1);
             let row_off = sy * src_w * 4;
-            for x in 0..FACE_W {
-                let sx = (x * src_w) / FACE_W;
+            let dy = lb.pad_y + y;
+            for x in 0..lb.inner_w {
+                let sx = ((x * src_w) / lb.inner_w).min(src_w - 1);
                 let off = row_off + sx * 4;
                 let b = (f32::from(bgra[off]) - 127.0) * INV_128;
                 let g = (f32::from(bgra[off + 1]) - 127.0) * INV_128;
                 let r = (f32::from(bgra[off + 2]) - 127.0) * INV_128;
-                let idx = y * FACE_W + x;
+                let idx = dy * FACE_W + (lb.pad_x + x);
                 self.input_buf[idx] = r;
                 self.input_buf[plane_sz + idx] = g;
                 self.input_buf[2 * plane_sz + idx] = b;
@@ -142,16 +149,22 @@ impl UltraFaceDetector {
         let boxes = boxes_plain.as_slice::<f32>()?;
         let count = (scores.len() / 2).min(boxes.len() / 4);
 
+        let x_off = (lb.pad_x as f32) / (FACE_W as f32);
+        let y_off = (lb.pad_y as f32) / (FACE_H as f32);
+        let x_span = ((lb.inner_w as f32) / (FACE_W as f32)).max(1e-4);
+        let y_span = ((lb.inner_h as f32) / (FACE_H as f32)).max(1e-4);
+
         let mut candidates: Vec<FaceBox> = Vec::new();
         for i in 0..count {
             let face_score = scores[i * 2 + 1];
             if face_score < 0.68 {
                 continue;
             }
-            let x1 = boxes[i * 4].clamp(0.0, 1.0);
-            let y1 = boxes[i * 4 + 1].clamp(0.0, 1.0);
-            let x2 = boxes[i * 4 + 2].clamp(0.0, 1.0);
-            let y2 = boxes[i * 4 + 3].clamp(0.0, 1.0);
+            // Map box coordinates cleanly from letterboxed 320×240 space back to full source UV [0, 1]
+            let x1 = ((boxes[i * 4] - x_off) / x_span).clamp(0.0, 1.0);
+            let y1 = ((boxes[i * 4 + 1] - y_off) / y_span).clamp(0.0, 1.0);
+            let x2 = ((boxes[i * 4 + 2] - x_off) / x_span).clamp(0.0, 1.0);
+            let y2 = ((boxes[i * 4 + 3] - y_off) / y_span).clamp(0.0, 1.0);
             if x2 - x1 > 0.03 && y2 - y1 > 0.03 {
                 candidates.push(FaceBox {
                     x1,

@@ -1094,6 +1094,7 @@ impl GpuProcessor {
                 (width, height),
                 rb,
                 req.effects.mirror_horizontal,
+                false,
             );
         }
 
@@ -1115,6 +1116,7 @@ impl GpuProcessor {
                 (width, height),
                 rb,
                 req.effects.mirror_horizontal,
+                true,
             );
         }
 
@@ -1134,6 +1136,7 @@ impl GpuProcessor {
                 (width, height),
                 rb,
                 false,
+                false,
             );
         }
 
@@ -1143,14 +1146,15 @@ impl GpuProcessor {
             ensure_readback_target(&self.device, &mut self.ai_readback, ai_w, ai_h);
             let rb = self.ai_readback.as_ref().expect("ai_readback");
             let targets = self.targets.as_ref().expect("targets");
-            // Feed uncropped `raw_view` to AI models so face tracking sees the full sensor FOV
-            // and segmentation mask aligns 1:1 with `raw_view` coordinates!
+            // Feed full uncropped `raw_view` (cover_crop = false!) so portrait phones and
+            // arbitrary aspect ratios never get center-cropped before segmentation / face tracking.
             self.encode_bgra_readback(
                 &mut encoder,
                 &targets.raw_view,
                 &targets.raw_view,
                 (width, height),
                 rb,
+                false,
                 false,
             );
         }
@@ -1241,6 +1245,7 @@ impl GpuProcessor {
         encode_bgra_png(&bgra, sw, sh)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_bgra_readback(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1249,9 +1254,13 @@ impl GpuProcessor {
         src_size: (u32, u32),
         rb: &ReadbackTarget,
         mirror_h: bool,
+        cover_crop: bool,
     ) {
-        let (uv_scale_x, uv_scale_y) =
-            cover_crop_uv_scale(src_size.0, src_size.1, rb.width, rb.height);
+        let (uv_scale_x, uv_scale_y) = if cover_crop {
+            cover_crop_uv_scale(src_size.0, src_size.1, rb.width, rb.height)
+        } else {
+            (1.0, 1.0)
+        };
         let blit_params = BlitParamsRaw {
             mirror_horizontal: u32::from(mirror_h),
             split_compare: 0,
