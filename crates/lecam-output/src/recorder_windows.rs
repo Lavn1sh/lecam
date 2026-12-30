@@ -339,17 +339,16 @@ impl WasapiCaptureSession {
                         let bytes =
                             unsafe { std::slice::from_raw_parts(data_ptr, sample_count * 4) };
                         out_native_f32.reserve(sample_count);
-                        for chunk in bytes.chunks_exact(4) {
-                            out_native_f32
-                                .push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                        for &chunk in bytes.as_chunks::<4>().0 {
+                            out_native_f32.push(f32::from_le_bytes(chunk));
                         }
                     }
                     WasapiSampleFmt::Int16 => {
                         let bytes =
                             unsafe { std::slice::from_raw_parts(data_ptr, sample_count * 2) };
                         out_native_f32.reserve(sample_count);
-                        for chunk in bytes.chunks_exact(2) {
-                            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+                        for &chunk in bytes.as_chunks::<2>().0 {
+                            let s = i16::from_le_bytes(chunk);
                             out_native_f32.push(f32::from(s) / 32_768.0);
                         }
                     }
@@ -409,7 +408,7 @@ pub fn start_wasapi_level_monitor(
         .ok()
 }
 
-pub struct WindowsRecorderStart {
+pub(crate) struct WindowsRecorderStart {
     pub path: PathBuf,
     pub encoder_name: String,
     pub fallback_notice: Option<String>,
@@ -420,7 +419,7 @@ pub struct WindowsRecorderStart {
 /// Starts a native Windows Media Foundation `IMFSinkWriter` H.264/HEVC + WASAPI/RNNoise/AAC
 /// `.mp4` recording session.
 #[allow(clippy::too_many_arguments)]
-pub fn start_windows_recording(
+pub(crate) fn start_windows_recording(
     spec: &RecordSpec,
     width: u32,
     height: u32,
@@ -483,7 +482,13 @@ pub fn start_windows_recording(
                 bitrate_kbps,
                 audio_available,
             );
-            let (writer, video_stream, audio_stream, video_label, codec_note) = match setup {
+            let MfSinkSetup {
+                writer,
+                video_stream,
+                audio_stream,
+                video_label,
+                codec_note,
+            } = match setup {
                 Ok(v) => v,
                 Err(err) => {
                     let _ = init_tx.send(Err(err));
@@ -630,6 +635,14 @@ pub fn start_windows_recording(
     })
 }
 
+struct MfSinkSetup {
+    writer: IMFSinkWriter,
+    video_stream: u32,
+    audio_stream: Option<u32>,
+    video_label: String,
+    codec_note: Option<String>,
+}
+
 fn init_mf_sink_writer(
     path: &Path,
     width: u32,
@@ -638,7 +651,7 @@ fn init_mf_sink_writer(
     codec_pref: VideoCodecPref,
     bitrate_kbps: u32,
     include_audio: bool,
-) -> Result<(IMFSinkWriter, u32, Option<u32>, String, Option<String>)> {
+) -> Result<MfSinkSetup> {
     ensure_mf_out_started()?;
     let url_w = widen_os(path.as_os_str());
 
@@ -711,7 +724,13 @@ fn init_mf_sink_writer(
 
     unsafe { writer.BeginWriting() }.context("IMFSinkWriter::BeginWriting failed")?;
 
-    Ok((writer, video_stream, audio_stream, video_label, codec_note))
+    Ok(MfSinkSetup {
+        writer,
+        video_stream,
+        audio_stream,
+        video_label,
+        codec_note,
+    })
 }
 
 fn configure_video_stream(

@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 //! Pure-Rust on-demand RTMP 1.0 push-ingest server for Larix Broadcaster, OBS, Moblin, etc.
 //!
 //! - Listens on the first available TCP port in `1935..=1945` (`rtmp://<lan-ip>:<port>/live/lecam`)

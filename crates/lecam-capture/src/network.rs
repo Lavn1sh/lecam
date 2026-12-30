@@ -127,6 +127,7 @@ impl NetworkCameraDevice {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn gst_quote(s: &str) -> String {
     let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")

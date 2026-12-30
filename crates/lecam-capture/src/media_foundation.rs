@@ -804,6 +804,11 @@ impl CaptureDevice for MediaFoundationDevice {
         // Move a fresh IMFSourceReader handle into the capture worker thread.
         struct SendReader(IMFSourceReader);
         unsafe impl Send for SendReader {}
+        impl SendReader {
+            fn into_inner(self) -> IMFSourceReader {
+                self.0
+            }
+        }
         let send_reader = SendReader(reader);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -815,7 +820,7 @@ impl CaptureDevice for MediaFoundationDevice {
             .name("lecam-mf-capture".to_owned())
             .spawn(move || {
                 let _ = ensure_mf_started();
-                let SendReader(reader) = send_reader;
+                let reader = send_reader.into_inner();
                 let mut seq = 0u64;
                 while !stop_bg.load(Ordering::Acquire) {
                     let mut actual_idx = 0u32;
