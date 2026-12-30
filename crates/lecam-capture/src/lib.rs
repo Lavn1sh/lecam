@@ -2,17 +2,26 @@
 
 pub mod network;
 pub mod phone_link;
+#[cfg(target_os = "linux")]
 pub mod pipewire;
 pub mod qr;
 pub mod rtmp_ingest;
 pub mod sources;
 pub mod synthetic;
+#[cfg(target_os = "linux")]
 pub mod v4l2;
+#[cfg(target_os = "linux")]
 pub mod v4l2_sys;
 
-use std::{sync::Arc, thread::JoinHandle};
+use std::{
+    sync::{Arc, OnceLock},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
+#[cfg(not(target_os = "linux"))]
+use anyhow::bail;
 use crossbeam_channel::Receiver;
 use lecam_core::{
     ControlDesc, ControlFlags, DeviceId, DeviceInfo, FormatCaps, Frame, FrameFormat,
@@ -20,11 +29,18 @@ use lecam_core::{
 };
 use parking_lot::RwLock;
 
+/// Portable monotonic timestamp anchored at first call (zero `libc` dependency).
+pub fn monotonic_now() -> Duration {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed()
+}
+
 pub use network::{NetworkCameraDevice, device_info_for_network};
 pub use phone_link::{
     PHONE_LINK_DEVICE_ID, PhoneLinkDevice, PhoneLinkHub, PhoneLinkServer, is_adb_available,
     phone_link_device_info,
 };
+#[cfg(target_os = "linux")]
 pub use pipewire::{PipeWireNodeMatch, discover_pipewire_v4l2_nodes, find_pipewire_node_for_v4l2};
 pub use qr::QrMatrix;
 pub use rtmp_ingest::{
@@ -36,6 +52,7 @@ pub use sources::{
     device_info_for_virtual_source, screencast_device_info,
 };
 pub use synthetic::{SYNTHETIC_DEVICE_ID, SyntheticBackend, SyntheticDevice};
+#[cfg(target_os = "linux")]
 pub use v4l2::{V4l2Backend, V4l2Device};
 
 #[derive(Clone, Debug)]
@@ -110,10 +127,43 @@ pub trait CaptureDevice: Send {
     fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle>;
 }
 
-/// Composite backend combining real V4L2 cameras, saved Network streams, optional Phone Link,
-/// and the optional synthetic test generator.
+#[cfg(not(target_os = "linux"))]
+struct StubPlatformBackend;
+
+#[cfg(not(target_os = "linux"))]
+impl CaptureBackend for StubPlatformBackend {
+    fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn open(&self, id: &DeviceId) -> Result<Box<dyn CaptureDevice>> {
+        bail!(
+            "Native OS camera backend is not yet implemented on {} (requested {id})",
+            std::env::consts::OS
+        )
+    }
+
+    fn hotplug(&self) -> Option<Receiver<HotplugEvent>> {
+        None
+    }
+}
+
+fn default_platform_backend() -> Box<dyn CaptureBackend> {
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(V4l2Backend::new())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Box::new(StubPlatformBackend)
+    }
+}
+
+/// Composite backend combining native OS cameras (Linux PipeWire/V4L2, Windows Media Foundation,
+/// macOS AVFoundation), saved Network streams, Phone Link, RTMP ingest, Virtual Sources, and the
+/// optional synthetic test generator.
 pub struct CompositeCaptureBackend {
-    v4l2: V4l2Backend,
+    platform: Box<dyn CaptureBackend>,
     synthetic: SyntheticBackend,
     include_synthetic: bool,
     network_cameras: Arc<RwLock<Vec<NetworkCameraSpec>>>,
@@ -125,7 +175,7 @@ pub struct CompositeCaptureBackend {
 impl CompositeCaptureBackend {
     pub fn new(include_synthetic: bool) -> Self {
         Self {
-            v4l2: V4l2Backend::new(),
+            platform: default_platform_backend(),
             synthetic: SyntheticBackend,
             include_synthetic,
             network_cameras: Arc::new(RwLock::new(Vec::new())),
@@ -143,7 +193,7 @@ impl CompositeCaptureBackend {
         rtmp_hub: RtmpIngestHub,
     ) -> Self {
         Self {
-            v4l2: V4l2Backend::new(),
+            platform: default_platform_backend(),
             synthetic: SyntheticBackend,
             include_synthetic,
             network_cameras,
@@ -156,7 +206,7 @@ impl CompositeCaptureBackend {
 
 impl CaptureBackend for CompositeCaptureBackend {
     fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
-        let mut list = self.v4l2.enumerate()?;
+        let mut list = self.platform.enumerate()?;
         for spec in self.network_cameras.read().iter() {
             list.push(device_info_for_network(spec));
         }
@@ -222,12 +272,12 @@ impl CaptureBackend for CompositeCaptureBackend {
                 VirtualSourceKind::ScreenCast => Ok(Box::new(ScreenCastDevice::new())),
             }
         } else {
-            self.v4l2.open(id)
+            self.platform.open(id)
         }
     }
 
     fn hotplug(&self) -> Option<Receiver<HotplugEvent>> {
-        self.v4l2.hotplug()
+        self.platform.hotplug()
     }
 }
 
@@ -278,6 +328,7 @@ mod tests {
         assert!(count.load(Ordering::Relaxed) >= 2);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn v4l2_backend_enumerates_host_without_metadata_nodes() {
         let backend = V4l2Backend::new();

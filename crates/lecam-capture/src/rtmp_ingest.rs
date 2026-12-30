@@ -9,22 +9,29 @@
 //!   videoconvert ! video/x-raw,format=NV12 ! appsink`), automatically utilizing NVDEC / Vulkan /
 //!   VA-API hardware decoding when available.
 
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "linux")]
+use anyhow::anyhow;
+use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender, bounded};
+#[cfg(target_os = "linux")]
 use gstreamer as gst;
+#[cfg(target_os = "linux")]
 use gstreamer::prelude::*;
+#[cfg(target_os = "linux")]
 use gstreamer_app as gst_app;
 use lecam_core::{
     BackendKind, ColorInfo, ControlDesc, DeviceId, DeviceInfo, FormatCaps, Fraction, Frame,
@@ -42,8 +49,10 @@ const RTMP_HANDSHAKE_SIZE: usize = 1536;
 const MAX_RTMP_MSG_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_CHUNK_SIZE: usize = 128;
 
+#[cfg(target_os = "linux")]
 static GST_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
 fn ensure_gst_init() -> Result<()> {
     match GST_INIT.get_or_init(|| gst::init().map_err(|e| e.to_string())) {
         Ok(()) => Ok(()),
@@ -232,58 +241,72 @@ pub struct RtmpIngestServer {
 
 impl RtmpIngestServer {
     pub fn start(hub: RtmpIngestHub) -> Result<Self> {
-        ensure_gst_init()?;
-        if gst::ElementFactory::find("h264parse").is_none() {
+        #[cfg(target_os = "linux")]
+        {
+            ensure_gst_init()?;
+            if gst::ElementFactory::find("h264parse").is_none() {
+                bail!(
+                    "GStreamer plugin `h264parse` (gst-plugins-bad) is required for RTMP H.264 ingest"
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = hub;
             bail!(
-                "GStreamer plugin `h264parse` (gst-plugins-bad) is required for RTMP H.264 ingest"
+                "RTMP H.264 hardware decode on {} is scheduled for the native media track (use Phone Link QR/USB in the meantime)",
+                std::env::consts::OS
             );
         }
-        let lan_ip = detect_lan_ipv4();
-        let (listener, port) = bind_first_available_port(1935..=1945)?;
-        listener
-            .set_nonblocking(true)
-            .context("failed setting RTMP listener nonblocking")?;
+        #[cfg(target_os = "linux")]
+        {
+            let lan_ip = detect_lan_ipv4();
+            let (listener, port) = bind_first_available_port(1935..=1945)?;
+            listener
+                .set_nonblocking(true)
+                .context("failed setting RTMP listener nonblocking")?;
 
-        let url = format_rtmp_url(lan_ip, port);
-        *hub.inner.active_url.lock() = Some(url);
+            let url = format_rtmp_url(lan_ip, port);
+            *hub.inner.active_url.lock() = Some(url);
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_accept = Arc::clone(&stop);
-        let hub_accept = hub.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_accept = Arc::clone(&stop);
+            let hub_accept = hub.clone();
 
-        let accept_thread = thread::Builder::new()
-            .name("lecam-rtmp-server".to_owned())
-            .spawn(move || {
-                while !stop_accept.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, _peer)) => {
-                            let hub_c = hub_accept.clone();
-                            let stop_c = Arc::clone(&stop_accept);
-                            let _ = thread::Builder::new()
-                                .name("lecam-rtmp-conn".to_owned())
-                                .spawn(move || {
-                                    handle_rtmp_connection(stream, hub_c, stop_c);
-                                });
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(50));
-                        }
-                        Err(e) => {
-                            tracing::warn!("RTMP accept error: {e}");
-                            thread::sleep(Duration::from_millis(100));
+            let accept_thread = thread::Builder::new()
+                .name("lecam-rtmp-server".to_owned())
+                .spawn(move || {
+                    while !stop_accept.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((stream, _peer)) => {
+                                let hub_c = hub_accept.clone();
+                                let stop_c = Arc::clone(&stop_accept);
+                                let _ = thread::Builder::new()
+                                    .name("lecam-rtmp-conn".to_owned())
+                                    .spawn(move || {
+                                        handle_rtmp_connection(stream, hub_c, stop_c);
+                                    });
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            Err(e) => {
+                                tracing::warn!("RTMP accept error: {e}");
+                                thread::sleep(Duration::from_millis(100));
+                            }
                         }
                     }
-                }
-            })
-            .context("failed spawning RTMP accept thread")?;
+                })
+                .context("failed spawning RTMP accept thread")?;
 
-        Ok(Self {
-            hub,
-            port,
-            lan_ip,
-            stop,
-            accept_thread: Some(accept_thread),
-        })
+            Ok(Self {
+                hub,
+                port,
+                lan_ip,
+                stop,
+                accept_thread: Some(accept_thread),
+            })
+        }
     }
 
     pub fn state(&self, last_error: Option<String>) -> RtmpIngestState {
@@ -331,6 +354,7 @@ fn bind_first_available_port(range: std::ops::RangeInclusive<u16>) -> Result<(Tc
 }
 
 /// Hardware/software GStreamer Annex-B H.264 decoder feeding `RtmpIngestHub`.
+#[cfg(target_os = "linux")]
 struct H264DecoderSink {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
@@ -338,6 +362,7 @@ struct H264DecoderSink {
     pull_thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(target_os = "linux")]
 impl H264DecoderSink {
     fn start(hub: RtmpIngestHub) -> Result<Self> {
         ensure_gst_init()?;
@@ -405,6 +430,7 @@ impl H264DecoderSink {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for H264DecoderSink {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -414,6 +440,21 @@ impl Drop for H264DecoderSink {
             let _ = j.join();
         }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct H264DecoderSink;
+
+#[cfg(not(target_os = "linux"))]
+impl H264DecoderSink {
+    fn start(_hub: RtmpIngestHub) -> Result<Self> {
+        bail!(
+            "Native H.264 decoder for RTMP ingest on {} is not yet enabled",
+            std::env::consts::OS
+        )
+    }
+
+    fn push_annex_b(&self, _data: Vec<u8>) {}
 }
 
 #[derive(Default)]

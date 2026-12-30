@@ -1965,7 +1965,9 @@ impl LeCamApp {
                     let transport = match dev.backend {
                         lecam_core::BackendKind::PipeWire => "PipeWire (multi-app shared)",
                         lecam_core::BackendKind::V4l2 => "Direct V4L2",
-                        lecam_core::BackendKind::Network => "Network stream (GStreamer)",
+                        lecam_core::BackendKind::MediaFoundation => "Windows Media Foundation",
+                        lecam_core::BackendKind::AvFoundation => "macOS AVFoundation",
+                        lecam_core::BackendKind::Network => "Network stream",
                         lecam_core::BackendKind::PhoneLink => "Phone Camera (QR Link)",
                         lecam_core::BackendKind::VirtualSource => "Virtual input source",
                         lecam_core::BackendKind::Synthetic => "Synthetic test pattern",

@@ -1,10 +1,12 @@
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+use std::thread;
 use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -49,6 +51,7 @@ struct SharedPwFrame {
     paused: bool,
 }
 
+#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
 impl SharedPwFrame {
     fn release_live_buffers(&mut self) {
         self.bgra = Vec::new();
@@ -68,7 +71,7 @@ impl SharedPwFrame {
         }
     }
 
-    #[cfg(feature = "pipewire")]
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
     fn ensure_paused_yuyv(&mut self) -> &[u8] {
         let w = self.width;
         let h = self.height;
@@ -77,7 +80,7 @@ impl SharedPwFrame {
             .get_or_insert_with(|| build_paused_yuyv_frame(w, h, custom.as_deref()))
     }
 
-    #[cfg(feature = "pipewire")]
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
     fn ensure_paused_nv12(&mut self) -> &[u8] {
         let w = self.width;
         let h = self.height;
@@ -92,7 +95,7 @@ impl SharedPwFrame {
         self.paused_nv12.as_deref().unwrap_or(&[])
     }
 
-    #[cfg(feature = "pipewire")]
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
     fn ensure_paused_bgra(&mut self) -> &[u8] {
         let w = self.width;
         let h = self.height;
@@ -106,13 +109,13 @@ pub struct PipeWireVirtualCam {
     shared: Arc<Mutex<SharedPwFrame>>,
     alive: Arc<AtomicBool>,
     active_format: Arc<AtomicU8>,
-    #[cfg(feature = "pipewire")]
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
     quit_tx: Option<pipewire::channel::Sender<()>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl PipeWireVirtualCam {
-    #[cfg(feature = "pipewire")]
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
     pub fn start(width: u32, height: u32, fps: u32, paused_image: Option<&Path>) -> Result<Self> {
         let width = (width & !1).max(64);
         let height = (height & !1).max(64);
@@ -176,7 +179,7 @@ impl PipeWireVirtualCam {
         }
     }
 
-    #[cfg(not(feature = "pipewire"))]
+    #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
     pub fn start(
         _width: u32,
         _height: u32,
@@ -268,7 +271,7 @@ impl PipeWireVirtualCam {
         let _ = (&self.shared, &self.alive);
         self.active_format
             .store(PipeWireNegotiatedFormat::Idle as u8, Ordering::Relaxed);
-        #[cfg(feature = "pipewire")]
+        #[cfg(all(target_os = "linux", feature = "pipewire"))]
         if let Some(tx) = self.quit_tx.take() {
             let _ = tx.send(());
         }
@@ -278,7 +281,7 @@ impl PipeWireVirtualCam {
     }
 }
 
-#[cfg(feature = "pipewire")]
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
 #[derive(Clone, Copy)]
 struct NegotiatedVideoState {
     format: pipewire::spa::param::video::VideoFormat,
@@ -287,7 +290,7 @@ struct NegotiatedVideoState {
     streaming: bool,
 }
 
-#[cfg(feature = "pipewire")]
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
 fn classify_spa_format(fmt: pipewire::spa::param::video::VideoFormat) -> PipeWireNegotiatedFormat {
     use pipewire::spa::param::video::VideoFormat;
     match fmt {
@@ -297,7 +300,7 @@ fn classify_spa_format(fmt: pipewire::spa::param::video::VideoFormat) -> PipeWir
     }
 }
 
-#[cfg(feature = "pipewire")]
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
 fn run_pw_vircam_loop(
     width: u32,
     height: u32,
@@ -648,7 +651,7 @@ impl Drop for PipeWireVirtualCam {
     }
 }
 
-#[cfg(feature = "pipewire")]
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
 fn yuyv_to_nv12(yuyv: &[u8], width: u32, height: u32) -> Vec<u8> {
     let w = (width & !1) as usize;
     let h = (height & !1) as usize;

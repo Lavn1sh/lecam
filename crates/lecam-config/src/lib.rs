@@ -349,6 +349,11 @@ pub struct AppSettings {
 
 /// Canonical default keyboard shortcuts for LeCam studio actions.
 pub fn default_keybindings() -> BTreeMap<String, String> {
+    #[cfg(target_os = "macos")]
+    let (search_k, settings_k, quit_k) = ("cmd-k", "cmd-,", "cmd-q");
+    #[cfg(not(target_os = "macos"))]
+    let (search_k, settings_k, quit_k) = ("ctrl-k", "ctrl-,", "ctrl-q");
+
     BTreeMap::from([
         ("snapshot".to_owned(), "space".to_owned()),
         ("record".to_owned(), "r".to_owned()),
@@ -358,13 +363,13 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         ("compact".to_owned(), "f".to_owned()),
         ("hud".to_owned(), "h".to_owned()),
         ("gallery".to_owned(), "g".to_owned()),
-        ("search".to_owned(), "ctrl-k".to_owned()),
-        ("settings".to_owned(), "ctrl-,".to_owned()),
+        ("search".to_owned(), search_k.to_owned()),
+        ("settings".to_owned(), settings_k.to_owned()),
         ("gallery_prev".to_owned(), "left".to_owned()),
         ("gallery_next".to_owned(), "right".to_owned()),
         ("toggle_theme".to_owned(), "alt-t".to_owned()),
         ("color_schemes".to_owned(), "alt-c".to_owned()),
-        ("quit".to_owned(), "ctrl-q".to_owned()),
+        ("quit".to_owned(), quit_k.to_owned()),
     ])
 }
 

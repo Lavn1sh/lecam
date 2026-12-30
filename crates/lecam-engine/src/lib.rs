@@ -1936,6 +1936,14 @@ impl EngineWorker {
                 .pw_vcam
                 .as_ref()
                 .is_some_and(PipeWireVirtualCam::is_alive),
+            native_vcam_active: false,
+            native_vcam_label: if cfg!(target_os = "windows") {
+                "Windows Virtual Camera".to_owned()
+            } else if cfg!(target_os = "macos") {
+                "macOS Syphon / Camera Extension".to_owned()
+            } else {
+                String::new()
+            },
             available_loopbacks,
             loopback_module_installed: chk.installed,
             kernel_release: chk.kernel_release,
@@ -2329,19 +2337,11 @@ impl EngineWorker {
     }
 
     fn update_latency_ema(&mut self, capture_ts: Duration) {
-        let mut now_ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now_ts) } == 0
-            && now_ts.tv_sec >= 0
-        {
-            let now = Duration::new(now_ts.tv_sec as u64, now_ts.tv_nsec as u32);
-            if now >= capture_ts {
-                let lat_ms = (now - capture_ts).as_secs_f32() * 1000.0;
-                if lat_ms < 5_000.0 {
-                    self.ema_latency_ms = ema(self.ema_latency_ms, lat_ms);
-                }
+        let now = lecam_capture::monotonic_now();
+        if now >= capture_ts {
+            let lat_ms = (now - capture_ts).as_secs_f32() * 1000.0;
+            if lat_ms < 5_000.0 {
+                self.ema_latency_ms = ema(self.ema_latency_ms, lat_ms);
             }
         }
     }
@@ -2987,6 +2987,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ipc_socket_round_trip_and_permissions() {
         use std::os::unix::fs::PermissionsExt;

@@ -84,6 +84,8 @@ pub fn derive_device_id(
 pub enum BackendKind {
     V4l2,
     PipeWire,
+    MediaFoundation,
+    AvFoundation,
     Network,
     PhoneLink,
     VirtualSource,
@@ -95,6 +97,8 @@ impl fmt::Display for BackendKind {
         match self {
             Self::V4l2 => f.write_str("V4L2"),
             Self::PipeWire => f.write_str("PipeWire"),
+            Self::MediaFoundation => f.write_str("Media Foundation"),
+            Self::AvFoundation => f.write_str("AVFoundation"),
             Self::Network => f.write_str("Network Stream"),
             Self::PhoneLink => f.write_str("Phone Link"),
             Self::VirtualSource => f.write_str("Virtual Source"),

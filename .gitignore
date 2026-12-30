@@ -11,6 +11,7 @@
 docs/lecam_plan.md
 docs/production_roadmap.md
 docs/feature_sprints_plan.md
+docs/cross_platform_plan.md
 packaging/flatpak/cargo-sources.json
 dist/
 build-flatpak/

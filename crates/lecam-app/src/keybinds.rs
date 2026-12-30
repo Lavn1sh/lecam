@@ -123,6 +123,9 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         label: "Quick Search",
         description: "Search effects, settings, controls, presets, and actions",
         category: ShortcutCategory::Navigation,
+        #[cfg(target_os = "macos")]
+        default_key: "cmd-k",
+        #[cfg(not(target_os = "macos"))]
         default_key: "ctrl-k",
         context: GLOBAL_CTX,
     },
@@ -131,6 +134,9 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         label: "Studio Settings & Shortcuts",
         description: "Open General, Shortcuts, Remote IPC, and Diagnostics",
         category: ShortcutCategory::Navigation,
+        #[cfg(target_os = "macos")]
+        default_key: "cmd-,",
+        #[cfg(not(target_os = "macos"))]
         default_key: "ctrl-,",
         context: GLOBAL_CTX,
     },
@@ -179,6 +185,9 @@ pub const SHORTCUT_ACTIONS: &[ShortcutMeta] = &[
         label: "Quit LeCam",
         description: "Save preferences and exit immediately",
         category: ShortcutCategory::Navigation,
+        #[cfg(target_os = "macos")]
+        default_key: "cmd-q",
+        #[cfg(not(target_os = "macos"))]
         default_key: "ctrl-q",
         context: GLOBAL_CTX,
     },
@@ -355,7 +364,13 @@ pub fn format_keycap_display(binding: &str) -> String {
             "ctrl" | "control" => "Ctrl".to_owned(),
             "alt" | "option" => "Alt".to_owned(),
             "shift" => "Shift".to_owned(),
-            "cmd" | "super" | "win" | "platform" => "Super".to_owned(),
+            "cmd" | "super" | "win" | "platform" => {
+                if cfg!(target_os = "macos") {
+                    "⌘".to_owned()
+                } else {
+                    "Super".to_owned()
+                }
+            }
             "space" => "Space".to_owned(),
             "escape" | "esc" => "Esc".to_owned(),
             "enter" | "return" => "Enter".to_owned(),

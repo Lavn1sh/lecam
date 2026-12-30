@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 
 use crate::{
     CaptureBackend, CaptureDevice, CaptureEvent, FrameSink, HotplugEvent, StreamHandle,
-    v4l2::monotonic_now,
+    monotonic_now,
 };
 
 pub const SYNTHETIC_DEVICE_ID: &str = "synthetic-test-pattern";

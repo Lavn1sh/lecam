@@ -15,15 +15,18 @@ pipewire = ["dep:pipewire"]
 anyhow.workspace = true
 arboard = { workspace = true, optional = true }
 crossbeam-channel.workspace = true
-gstreamer = { workspace = true, optional = true }
-gstreamer-app = { workspace = true, optional = true }
 image.workspace = true
 lecam-core.workspace = true
-libc.workspace = true
 nnnoiseless = { workspace = true, optional = true }
 parking_lot.workspace = true
-pipewire = { workspace = true, optional = true }
 tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { workspace = true, optional = true, features = ["wayland-data-control"] }
+gstreamer = { workspace = true, optional = true }
+gstreamer-app = { workspace = true, optional = true }
+libc.workspace = true
+pipewire = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -55,4 +55,43 @@ jobs:
           bash -n packaging/install-local.sh
 
       - name: Synthetic pipeline throughput check
-        run: cargo run --bin lecam -- --synthetic bench --seconds 2
+        run: cargo run --bin lecam-cli -- --synthetic bench --seconds 2
+
+  check-and-test-windows:
+    name: Windows compile & unit tests (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install NASM for static libjpeg-turbo SIMD build
+        run: choco install nasm -y --no-progress
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy lints (Windows)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run workspace unit tests (Windows)
+        run: cargo test --workspace --all-features
+
+  check-and-test-macos:
+    name: macOS compile & unit tests (Apple Silicon)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy lints (macOS)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run workspace unit tests (macOS)
+        run: cargo test --workspace --all-features

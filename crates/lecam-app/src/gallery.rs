@@ -227,20 +227,68 @@ fn collect_dir(dir: &Path, exts: &[&str], kind: MediaKind, out: &mut Vec<Capture
     }
 }
 
-/// Opens a captured file in the system's default viewer or video player (`xdg-open`).
+/// Opens a captured file in the system's default viewer or video player.
 pub fn open_path_externally(path: &Path) -> anyhow::Result<()> {
-    let mut cmd = ProcessCommand::new("xdg-open");
-    cmd.arg(path)
-        .stdin(Stdio::null())
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("cmd");
+        c.args(["/C", "start", ""]).arg(path);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("xdg-open");
+        c.arg(path);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd.spawn()?;
     Ok(())
 }
 
-/// Highlights the file in the desktop file manager via `org.freedesktop.FileManager1.ShowItems`,
-/// falling back cleanly to opening its parent folder with `xdg-open`.
+/// Highlights the file in the native desktop file manager (FileManager1 on Linux, Finder on macOS,
+/// Explorer `/select,` on Windows), falling back cleanly to opening its parent folder.
 pub fn reveal_in_file_manager(path: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if ProcessCommand::new("open")
+            .arg("-R")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let select_arg = format!("/select,{}", path.display());
+        if ProcessCommand::new("explorer.exe")
+            .arg(select_arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if let Ok(canon) = fs::canonicalize(path)
         && let Some(utf8) = canon.to_str()
     {

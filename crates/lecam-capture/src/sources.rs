@@ -3,32 +3,40 @@
 //! - Looping Video File (MP4 / MKV / WebM) via GStreamer `uridecodebin` with seamless EOS looping.
 //! - Screen / Window Capture (Wayland & X11) via `xdg-desktop-portal` (`ashpd`) + GStreamer `pipewiresrc`.
 
+#[cfg(target_os = "linux")]
+use std::{os::fd::AsRawFd, sync::OnceLock};
 use std::{
-    os::fd::AsRawFd,
     path::PathBuf,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "linux")]
+use anyhow::anyhow;
+use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
 use gstreamer as gst;
+#[cfg(target_os = "linux")]
 use gstreamer::prelude::*;
+#[cfg(target_os = "linux")]
 use gstreamer_app as gst_app;
 use lecam_core::{
     BackendKind, ColorInfo, ControlDesc, DeviceInfo, FormatCaps, Fraction, Frame, FrameFormat,
     FramePool, PixelFormat, SizeCaps, VirtualSourceKind, VirtualSourceSpec,
 };
 
-use crate::{CaptureDevice, CaptureEvent, FrameSink, StreamHandle, network::monotonic_now};
+use crate::{CaptureDevice, CaptureEvent, FrameSink, StreamHandle, monotonic_now};
 
 pub const SCREEN_CAST_DEVICE_ID: &str = "vsrc://screencast";
 
+#[cfg(target_os = "linux")]
 static GST_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
 fn ensure_gst_init() -> Result<()> {
     match GST_INIT.get_or_init(|| gst::init().map_err(|e| e.to_string())) {
         Ok(()) => Ok(()),
@@ -293,6 +301,7 @@ impl CaptureDevice for VideoFileDevice {
         bail!("video file source has no hardware control {id}")
     }
 
+    #[cfg(target_os = "linux")]
     fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle> {
         ensure_gst_init()?;
         if !self.path.is_file() {
@@ -371,11 +380,21 @@ impl CaptureDevice for VideoFileDevice {
             join,
         ))
     }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start(&mut self, _fmt: &FrameFormat, _sink: FrameSink) -> Result<StreamHandle> {
+        let _ = (&self.path, self.loop_playback, &self.pool);
+        bail!(
+            "Looping video file source on {} is scheduled for the native media track (static image sources already work!)",
+            std::env::consts::OS
+        )
+    }
 }
 
-/// Wayland + X11 Screen / Window Capture backed by `xdg-desktop-portal` (`ashpd`) + GStreamer `pipewiresrc`.
+/// Screen / Window Capture (Linux: `xdg-desktop-portal` + PipeWire; Windows: WGC; macOS: ScreenCaptureKit).
 pub struct ScreenCastDevice {
     info: DeviceInfo,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pool: FramePool,
 }
 
@@ -424,6 +443,7 @@ impl CaptureDevice for ScreenCastDevice {
         bail!("screen share has no hardware control {id}")
     }
 
+    #[cfg(target_os = "linux")]
     fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle> {
         ensure_gst_init()?;
         if gst::ElementFactory::find("pipewiresrc").is_none() {
@@ -454,8 +474,17 @@ impl CaptureDevice for ScreenCastDevice {
             join,
         ))
     }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start(&mut self, _fmt: &FrameFormat, _sink: FrameSink) -> Result<StreamHandle> {
+        bail!(
+            "Screen / Window capture on {} is scheduled for Sprint W1 (WGC) / M1 (ScreenCaptureKit)",
+            std::env::consts::OS
+        )
+    }
 }
 
+#[cfg(target_os = "linux")]
 fn run_screencast_session(stop: Arc<AtomicBool>, pool: FramePool, sink: &FrameSink) -> Result<()> {
     use ashpd::desktop::{
         CreateSessionOptions,
@@ -556,6 +585,7 @@ fn run_screencast_session(stop: Arc<AtomicBool>, pool: FramePool, sink: &FrameSi
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn gst_nv12_sample_to_frame(sample: &gst::Sample, pool: &FramePool, seq: u64) -> Option<Frame> {
     let buf = sample.buffer()?;
     let map = buf.map_readable().ok()?;

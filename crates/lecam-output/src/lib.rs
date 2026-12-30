@@ -23,7 +23,9 @@ pub use vcam_pipewire::{PipeWireNegotiatedFormat, PipeWireVirtualCam};
 
 #[cfg(test)]
 mod tests {
-    use lecam_core::{ContainerFormat, SnapshotFormat, VideoCodecPref};
+    use lecam_core::SnapshotFormat;
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+    use lecam_core::{ContainerFormat, VideoCodecPref};
 
     use super::*;
 
@@ -57,9 +59,12 @@ mod tests {
         let bgra = generate_paused_bgra_frame(320, 240);
         assert_eq!(bgra.len(), 320 * 240 * 4);
 
-        let chk = check_v4l2loopback_module();
-        assert!(!chk.kernel_release.is_empty());
-        assert!(!chk.install_hint_cmd.is_empty());
+        #[cfg(target_os = "linux")]
+        {
+            let chk = check_v4l2loopback_module();
+            assert!(!chk.kernel_release.is_empty());
+            assert!(!chk.install_hint_cmd.is_empty());
+        }
 
         let cmd = v4l2loopback_modprobe_command(10, "LeCam Virtual Camera");
         assert!(cmd.contains("exclusive_caps=1"));
@@ -69,7 +74,7 @@ mod tests {
         assert!(conf.contains("options v4l2loopback"));
     }
 
-    #[cfg(feature = "gstreamer")]
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
     #[test]
     fn gstreamer_video_and_audio_encoder_probing_finds_host_encoders() {
         let vid_all = probe_video_encoders(ContainerFormat::Mkv, VideoCodecPref::Auto, 4000)

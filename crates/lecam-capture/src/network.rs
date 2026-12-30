@@ -1,28 +1,40 @@
 //! Network camera capture backend (HTTP-MJPEG, RTSP, SRT) powered by GStreamer `appsink`.
 
+use std::time::Duration;
+#[cfg(target_os = "linux")]
 use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "linux")]
+use anyhow::{Context, anyhow};
+use anyhow::{Result, bail};
+#[cfg(target_os = "linux")]
 use gstreamer as gst;
+#[cfg(target_os = "linux")]
 use gstreamer::prelude::*;
+#[cfg(target_os = "linux")]
 use gstreamer_app as gst_app;
 use lecam_core::{
-    BackendKind, ColorInfo, ControlDesc, DeviceInfo, FormatCaps, Fraction, Frame, FrameFormat,
-    FramePool, NetworkCameraSpec, NetworkScheme, PixelFormat, SizeCaps,
-    validate_network_stream_url,
+    BackendKind, ControlDesc, DeviceInfo, FormatCaps, Fraction, FrameFormat, FramePool,
+    NetworkCameraSpec, NetworkScheme, PixelFormat, SizeCaps, validate_network_stream_url,
 };
+#[cfg(target_os = "linux")]
+use lecam_core::{ColorInfo, Frame};
 
-use crate::{CaptureDevice, CaptureEvent, FrameSink, StreamHandle};
+#[cfg(target_os = "linux")]
+use crate::CaptureEvent;
+use crate::{CaptureDevice, FrameSink, StreamHandle};
 
+#[cfg(target_os = "linux")]
 static GST_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
 fn ensure_gst_init() -> Result<()> {
     match GST_INIT.get_or_init(|| gst::init().map_err(|e| e.to_string())) {
         Ok(()) => Ok(()),
@@ -126,6 +138,7 @@ fn gst_quote(s: &str) -> String {
 }
 
 /// Builds a GStreamer launch pipeline string for a validated network stream URL.
+#[cfg(target_os = "linux")]
 pub fn build_network_pipeline_desc(
     url: &str,
     scheme: NetworkScheme,
@@ -206,6 +219,7 @@ impl CaptureDevice for NetworkCameraDevice {
         bail!("network stream device has no hardware control {id}")
     }
 
+    #[cfg(target_os = "linux")]
     fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle> {
         ensure_gst_init()?;
         let scheme = validate_network_stream_url(&self.spec.url)
@@ -234,8 +248,18 @@ impl CaptureDevice for NetworkCameraDevice {
             join,
         ))
     }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start(&mut self, _fmt: &FrameFormat, _sink: FrameSink) -> Result<StreamHandle> {
+        let _ = &self.pool;
+        bail!(
+            "Network RTSP/HTTP stream capture on {} is scheduled for the native media track",
+            std::env::consts::OS
+        )
+    }
 }
 
+#[cfg(target_os = "linux")]
 fn run_network_capture_loop(
     url: String,
     scheme: NetworkScheme,
@@ -359,6 +383,7 @@ fn run_network_capture_loop(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
     let deadline = Instant::now() + dur;
     while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
@@ -366,6 +391,7 @@ fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sample_to_frame(sample: &gst::Sample, pool: &FramePool, seq: u64) -> Option<Frame> {
     let buf = sample.buffer()?;
     let map = buf.map_readable().ok()?;
@@ -417,15 +443,7 @@ fn sample_to_frame(sample: &gst::Sample, pool: &FramePool, seq: u64) -> Option<F
 }
 
 pub(crate) fn monotonic_now() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 && ts.tv_sec >= 0 {
-        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-    } else {
-        Duration::ZERO
-    }
+    crate::monotonic_now()
 }
 
 #[cfg(test)]
@@ -447,6 +465,7 @@ mod tests {
         assert_eq!(parse_jpeg_dimensions(&jpeg), Some((1280, 720)));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn builds_valid_http_and_rtsp_pipelines() {
         ensure_gst_init().expect("gst init");
@@ -469,6 +488,7 @@ mod tests {
         assert!(rtsp.contains("latency=25"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn sample_to_frame_extracts_nv12_from_gst_videotestsrc() {
         ensure_gst_init().expect("gst init");

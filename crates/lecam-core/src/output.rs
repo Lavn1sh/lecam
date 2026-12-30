@@ -177,6 +177,9 @@ pub struct VcamSpec {
     pub enable_v4l2loopback: bool,
     pub loopback_device: Option<String>,
     pub enable_pipewire: bool,
+    /// Native OS virtual camera output on Windows (MF/DirectShow) or macOS (Syphon/CMIO).
+    #[serde(default)]
+    pub enable_native_vcam: bool,
     pub output_width: Option<u32>,
     pub output_height: Option<u32>,
     pub output_fps: Option<u32>,
@@ -189,12 +192,23 @@ pub struct VcamSpec {
 pub struct VcamState {
     pub loopback_active: Option<String>,
     pub pipewire_active: bool,
+    #[serde(default)]
+    pub native_vcam_active: bool,
+    #[serde(default)]
+    pub native_vcam_label: String,
     pub available_loopbacks: Vec<String>,
     pub loopback_module_installed: bool,
     pub kernel_release: String,
     pub loopback_install_hint: String,
     pub paused: bool,
     pub last_error: Option<String>,
+}
+
+impl VcamState {
+    /// Returns true if any virtual camera output is currently live on the host OS.
+    pub fn any_active(&self) -> bool {
+        self.pipewire_active || self.loopback_active.is_some() || self.native_vcam_active
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

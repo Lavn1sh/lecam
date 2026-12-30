@@ -1,24 +1,38 @@
+use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::{
     ffi::{CStr, CString},
     fs, io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
 };
 
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+use anyhow::{Result, bail};
 
+#[cfg(target_os = "linux")]
 const V4L2_CAP_VIDEO_OUTPUT: u32 = 0x0000_0002;
+#[cfg(target_os = "linux")]
 const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
+#[cfg(target_os = "linux")]
 const V4L2_BUF_TYPE_VIDEO_OUTPUT: u32 = 2;
+#[cfg(target_os = "linux")]
 const V4L2_FIELD_NONE: u32 = 1;
+#[cfg(target_os = "linux")]
 const V4L2_PIX_FMT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
+#[cfg(target_os = "linux")]
 const V4L2_COLORSPACE_REC709: u32 = 3;
 
+#[cfg(target_os = "linux")]
 const VIDIOC_QUERYCAP: libc::c_ulong = 0x8068_5600;
+#[cfg(target_os = "linux")]
 const VIDIOC_S_FMT: libc::c_ulong = 0xc0d0_5605;
+#[cfg(target_os = "linux")]
 const VIDIOC_S_PARM: libc::c_ulong = 0xc0cc_5616;
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct V4l2Fract {
@@ -26,6 +40,7 @@ struct V4l2Fract {
     denominator: u32,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct V4l2OutputParm {
@@ -37,6 +52,7 @@ struct V4l2OutputParm {
     reserved: [u32; 4],
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 union V4l2StreamParmU {
@@ -44,6 +60,7 @@ union V4l2StreamParmU {
     raw_data: [u8; 200],
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct V4l2StreamParm {
@@ -51,6 +68,7 @@ struct V4l2StreamParm {
     parm: V4l2StreamParmU,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct V4l2Capability {
@@ -63,6 +81,7 @@ struct V4l2Capability {
     reserved: [u32; 3],
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct V4l2PixFormat {
@@ -80,6 +99,7 @@ struct V4l2PixFormat {
     xfer_func: u32,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 union V4l2FormatU {
@@ -87,6 +107,7 @@ union V4l2FormatU {
     raw_data: [u8; 200],
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct V4l2Format {
@@ -110,6 +131,7 @@ pub struct LoopbackModuleCheck {
 
 /// Checks whether `v4l2loopback` is already loaded or present in `/lib/modules/<uname -r>` so the
 /// UI can guide the user to install `v4l2loopback-dkms` instead of failing with `modprobe: FATAL`.
+#[cfg(target_os = "linux")]
 pub fn check_v4l2loopback_module() -> LoopbackModuleCheck {
     let kernel_release = current_kernel_release();
     let already_loaded = Path::new("/sys/module/v4l2loopback").exists();
@@ -132,6 +154,16 @@ pub fn check_v4l2loopback_module() -> LoopbackModuleCheck {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn check_v4l2loopback_module() -> LoopbackModuleCheck {
+    LoopbackModuleCheck {
+        installed: false,
+        kernel_release: String::new(),
+        install_hint_cmd: String::new(),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn current_kernel_release() -> String {
     let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
     if unsafe { libc::uname(&mut uts) } == 0 {
@@ -144,6 +176,7 @@ fn current_kernel_release() -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn detect_distro_loopback_install_cmd() -> String {
     if let Ok(os_rel) = fs::read_to_string("/etc/os-release") {
         let lower = os_rel.to_ascii_lowercase();
@@ -163,6 +196,7 @@ fn detect_distro_loopback_install_cmd() -> String {
     "sudo pacman -S v4l2loopback-dkms linux-headers".to_owned()
 }
 
+#[cfg(target_os = "linux")]
 pub fn discover_v4l2loopback_devices() -> Vec<LoopbackDeviceInfo> {
     let mut nodes: Vec<(u32, String)> = Vec::new();
     let Ok(entries) = fs::read_dir("/dev") else {
@@ -218,6 +252,12 @@ pub fn discover_v4l2loopback_devices() -> Vec<LoopbackDeviceInfo> {
     out
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn discover_v4l2loopback_devices() -> Vec<LoopbackDeviceInfo> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
 fn c_bytes_to_str(bytes: &[u8]) -> String {
     if let Ok(cstr) = CStr::from_bytes_until_nul(bytes) {
         cstr.to_string_lossy().trim().to_owned()
@@ -241,6 +281,7 @@ pub fn v4l2loopback_persistent_config_snippet(video_nr: u32, label: &str) -> Str
 }
 
 /// Explicitly invokes `pkexec modprobe v4l2loopback ...` ONLY when triggered by user click.
+#[cfg(target_os = "linux")]
 pub fn load_v4l2loopback_via_pkexec(video_nr: u32, label: &str) -> Result<()> {
     let chk = check_v4l2loopback_module();
     if !chk.installed {
@@ -266,6 +307,12 @@ pub fn load_v4l2loopback_via_pkexec(video_nr: u32, label: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn load_v4l2loopback_via_pkexec(_video_nr: u32, _label: &str) -> Result<()> {
+    bail!("v4l2loopback is Linux-only")
+}
+
+#[cfg(target_os = "linux")]
 pub struct V4l2LoopbackSink {
     path: String,
     fd: OwnedFd,
@@ -277,6 +324,7 @@ pub struct V4l2LoopbackSink {
     last_frame: Vec<u8>,
 }
 
+#[cfg(target_os = "linux")]
 impl V4l2LoopbackSink {
     pub fn open(
         path: &str,
@@ -428,6 +476,46 @@ impl V4l2LoopbackSink {
                 io::Error::last_os_error()
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct V4l2LoopbackSink;
+
+#[cfg(not(target_os = "linux"))]
+impl V4l2LoopbackSink {
+    pub fn open(
+        _path: &str,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+        _paused_image: Option<&Path>,
+    ) -> Result<Self> {
+        bail!("v4l2loopback is Linux-only")
+    }
+
+    pub fn set_paused_image(&mut self, _paused_image: Option<&Path>) {}
+
+    pub fn device_path(&self) -> &str {
+        ""
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    pub fn write_yuyv(
+        &mut self,
+        _yuyv: &[u8],
+        _width: u32,
+        _height: u32,
+        _paused: bool,
+    ) -> Result<()> {
+        bail!("v4l2loopback is Linux-only")
+    }
+
+    pub fn write_keepalive(&mut self, _paused: bool) -> Result<()> {
         Ok(())
     }
 }

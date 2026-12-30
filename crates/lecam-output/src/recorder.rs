@@ -1,22 +1,26 @@
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
+use std::{fs, thread};
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
-use crossbeam_channel::{Sender, bounded};
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
+use anyhow::Context;
+use anyhow::{Result, bail};
+use crossbeam_channel::Sender;
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
+use crossbeam_channel::bounded;
 use lecam_core::{AudioSourceInfo, ContainerFormat, RecordSpec, RecordingState, VideoCodecPref};
 
-use crate::{
-    dsp::{AudioNoiseGate, SharedNoiseFilterParams},
-    snapshot::local_timestamp_slug,
-};
+use crate::dsp::SharedNoiseFilterParams;
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
+use crate::{dsp::AudioNoiseGate, snapshot::local_timestamp_slug};
 
 pub struct VideoRecordFrame {
     pub nv12: Vec<u8>,
@@ -39,7 +43,7 @@ pub struct ProbedAudioEncoder {
     pub pipeline_fragment: String,
 }
 
-#[cfg(feature = "gstreamer")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 fn encoder_pipeline_fragment(factory_name: &'static str, bitrate_kbps: u32) -> String {
     let kbps = bitrate_kbps.clamp(500, 80_000);
     let bps = u64::from(kbps) * 1000;
@@ -64,7 +68,7 @@ fn encoder_pipeline_fragment(factory_name: &'static str, bitrate_kbps: u32) -> S
 /// Returns all installed GStreamer video encoders compatible with `container`, ordered by user
 /// codec preference and hardware-first priority so `GstRecorder` can fall back smoothly to a
 /// software encoder if a hardware driver fails at runtime.
-#[cfg(feature = "gstreamer")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 pub fn probe_video_encoders(
     container: ContainerFormat,
     pref: VideoCodecPref,
@@ -129,7 +133,7 @@ pub fn probe_video_encoders(
     Ok(ordered)
 }
 
-#[cfg(not(feature = "gstreamer"))]
+#[cfg(not(all(target_os = "linux", feature = "gstreamer")))]
 pub fn probe_video_encoders(
     _container: ContainerFormat,
     _pref: VideoCodecPref,
@@ -149,7 +153,7 @@ pub fn probe_video_encoder(
 
 /// Lists installed GStreamer video and audio encoders for diagnostic reports.
 pub fn list_available_encoders() -> (Vec<String>, Vec<String>) {
-    #[cfg(feature = "gstreamer")]
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
     {
         use gstreamer as gst;
         if gst::init().is_err() {
@@ -189,7 +193,7 @@ pub fn list_available_encoders() -> (Vec<String>, Vec<String>) {
             .collect();
         (videos, audios)
     }
-    #[cfg(not(feature = "gstreamer"))]
+    #[cfg(not(all(target_os = "linux", feature = "gstreamer")))]
     {
         (Vec::new(), Vec::new())
     }
@@ -197,7 +201,7 @@ pub fn list_available_encoders() -> (Vec<String>, Vec<String>) {
 
 /// Probes an installed GStreamer audio encoder compatible with `container` (Opus, AAC, FLAC, MP3,
 /// Vorbis) so microphone audio never drops silently when `opusenc` is absent.
-#[cfg(feature = "gstreamer")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 pub fn probe_audio_encoder(container: ContainerFormat) -> Result<ProbedAudioEncoder> {
     use gstreamer as gst;
     gst::init().context("failed initializing GStreamer")?;
@@ -265,13 +269,13 @@ pub fn probe_audio_encoder(container: ContainerFormat) -> Result<ProbedAudioEnco
     })
 }
 
-#[cfg(not(feature = "gstreamer"))]
+#[cfg(not(all(target_os = "linux", feature = "gstreamer")))]
 pub fn probe_audio_encoder(_container: ContainerFormat) -> Result<ProbedAudioEncoder> {
     bail!("GStreamer audio support was disabled at compile time")
 }
 
 pub fn enumerate_audio_sources() -> Vec<AudioSourceInfo> {
-    #[cfg(feature = "gstreamer")]
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
     {
         use gstreamer::prelude::*;
         if gstreamer::init().is_err() {
@@ -329,7 +333,7 @@ pub fn enumerate_audio_sources() -> Vec<AudioSourceInfo> {
         });
         list
     }
-    #[cfg(not(feature = "gstreamer"))]
+    #[cfg(not(all(target_os = "linux", feature = "gstreamer")))]
     {
         Vec::new()
     }
@@ -386,7 +390,7 @@ impl From<&RecordSpec> for MicNoiseFilter {
 
 /// Attaches our smooth envelope-following Butterworth HPF + hysteresis noise gate (`AudioNoiseGate`)
 /// to an `identity` element operating on `audio/x-raw,format=F32LE,rate=48000,channels=2`.
-#[cfg(feature = "gstreamer")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 fn attach_noise_gate_probe(
     pipeline: &gstreamer::Pipeline,
     element_name: &str,
@@ -446,7 +450,7 @@ pub struct MicLevelMonitor {
 
 impl MicLevelMonitor {
     pub fn start(audio_device: Option<String>, noise_filter: MicNoiseFilter) -> Option<Self> {
-        #[cfg(feature = "gstreamer")]
+        #[cfg(all(target_os = "linux", feature = "gstreamer"))]
         {
             use gstreamer as gst;
             use gstreamer::prelude::*;
@@ -498,7 +502,7 @@ impl MicLevelMonitor {
                 join: Some(join),
             })
         }
-        #[cfg(not(feature = "gstreamer"))]
+        #[cfg(not(all(target_os = "linux", feature = "gstreamer")))]
         {
             let _ = (audio_device, noise_filter);
             None
@@ -523,7 +527,7 @@ impl Drop for MicLevelMonitor {
     }
 }
 
-#[cfg(feature = "gstreamer")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 fn build_audio_src_fragment(audio_device: Option<&str>) -> Option<String> {
     use gstreamer as gst;
 
@@ -578,7 +582,7 @@ fn build_audio_src_fragment(audio_device: Option<&str>) -> Option<String> {
     None
 }
 
-#[cfg(feature = "gstreamer")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 fn extract_level_rms_db(msg: &gstreamer::Message) -> Option<f32> {
     use gstreamer::MessageView;
     let MessageView::Element(elem) = msg.view() else {
@@ -600,6 +604,7 @@ fn extract_level_rms_db(msg: &gstreamer::Message) -> Option<f32> {
     Some(peak_db)
 }
 
+#[cfg_attr(not(all(target_os = "linux", feature = "gstreamer")), allow(dead_code))]
 enum RecorderControlMsg {
     Frame(VideoRecordFrame),
     SetPaused(bool),
@@ -624,7 +629,7 @@ pub struct GstRecorder {
 }
 
 impl GstRecorder {
-    #[cfg(feature = "gstreamer")]
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
     pub fn start(
         spec: &RecordSpec,
         width: u32,
@@ -918,7 +923,7 @@ impl GstRecorder {
         })
     }
 
-    #[cfg(not(feature = "gstreamer"))]
+    #[cfg(not(all(target_os = "linux", feature = "gstreamer")))]
     pub fn start(
         _spec: &RecordSpec,
         _width: u32,
@@ -926,12 +931,10 @@ impl GstRecorder {
         _fps: u32,
         _output_dir: &Path,
     ) -> Result<Self> {
-        let _ = (
-            fs::create_dir_all,
-            local_timestamp_slug,
-            bounded::<RecorderControlMsg>,
-        );
-        bail!("GStreamer recording support was disabled at compile time")
+        bail!(
+            "Native video recording on {} is scheduled for Sprint W2 (Media Foundation) / M2 (VideoToolbox)",
+            std::env::consts::OS
+        )
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
