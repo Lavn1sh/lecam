@@ -41,5 +41,8 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc.workspace = true
+
 [lints]
 workspace = true

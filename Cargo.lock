@@ -4457,6 +4457,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "cc",
  "crossbeam-channel",
  "gstreamer",
  "gstreamer-app",

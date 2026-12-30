@@ -15,7 +15,7 @@ use anyhow::Context;
 use anyhow::Result;
 #[cfg(any(
     all(target_os = "linux", feature = "gstreamer"),
-    not(target_os = "windows")
+    not(any(target_os = "windows", target_os = "macos"))
 ))]
 use anyhow::bail;
 use crossbeam_channel::Sender;
@@ -147,7 +147,20 @@ pub fn probe_video_encoders(
     crate::recorder_windows::probe_windows_video_encoders(container, pref, bitrate_kbps)
 }
 
-#[cfg(not(any(all(target_os = "linux", feature = "gstreamer"), target_os = "windows")))]
+#[cfg(target_os = "macos")]
+pub fn probe_video_encoders(
+    container: ContainerFormat,
+    pref: VideoCodecPref,
+    bitrate_kbps: u32,
+) -> Result<Vec<ProbedEncoder>> {
+    crate::recorder_macos::probe_macos_video_encoders(container, pref, bitrate_kbps)
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", feature = "gstreamer"),
+    target_os = "windows",
+    target_os = "macos"
+)))]
 pub fn probe_video_encoders(
     _container: ContainerFormat,
     _pref: VideoCodecPref,
@@ -211,7 +224,15 @@ pub fn list_available_encoders() -> (Vec<String>, Vec<String>) {
     {
         crate::recorder_windows::list_windows_encoders()
     }
-    #[cfg(not(any(all(target_os = "linux", feature = "gstreamer"), target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::recorder_macos::list_macos_encoders()
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", feature = "gstreamer"),
+        target_os = "windows",
+        target_os = "macos"
+    )))]
     {
         (Vec::new(), Vec::new())
     }
@@ -292,7 +313,16 @@ pub fn probe_audio_encoder(container: ContainerFormat) -> Result<ProbedAudioEnco
     crate::recorder_windows::probe_windows_audio_encoder(container)
 }
 
-#[cfg(not(any(all(target_os = "linux", feature = "gstreamer"), target_os = "windows")))]
+#[cfg(target_os = "macos")]
+pub fn probe_audio_encoder(container: ContainerFormat) -> Result<ProbedAudioEncoder> {
+    crate::recorder_macos::probe_macos_audio_encoder(container)
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", feature = "gstreamer"),
+    target_os = "windows",
+    target_os = "macos"
+)))]
 pub fn probe_audio_encoder(_container: ContainerFormat) -> Result<ProbedAudioEncoder> {
     bail!("Native audio encoding support is not enabled on this target")
 }
@@ -360,7 +390,15 @@ pub fn enumerate_audio_sources() -> Vec<AudioSourceInfo> {
     {
         crate::recorder_windows::enumerate_wasapi_microphones()
     }
-    #[cfg(not(any(all(target_os = "linux", feature = "gstreamer"), target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::recorder_macos::enumerate_coreaudio_microphones()
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", feature = "gstreamer"),
+        target_os = "windows",
+        target_os = "macos"
+    )))]
     {
         Vec::new()
     }
@@ -547,7 +585,29 @@ impl MicLevelMonitor {
                 join: Some(join),
             })
         }
-        #[cfg(not(any(all(target_os = "linux", feature = "gstreamer"), target_os = "windows")))]
+        #[cfg(target_os = "macos")]
+        {
+            let level_centi_db = Arc::new(AtomicI32::new(-6000));
+            let filter_params = SharedNoiseFilterParams::new(noise_filter);
+            let stop = Arc::new(AtomicBool::new(false));
+            let join = crate::recorder_macos::start_coreaudio_level_monitor(
+                audio_device,
+                Arc::clone(&filter_params),
+                Arc::clone(&level_centi_db),
+                Arc::clone(&stop),
+            )?;
+            Some(Self {
+                level_centi_db,
+                filter_params,
+                stop,
+                join: Some(join),
+            })
+        }
+        #[cfg(not(any(
+            all(target_os = "linux", feature = "gstreamer"),
+            target_os = "windows",
+            target_os = "macos"
+        )))]
         {
             let _ = (audio_device, noise_filter);
             None
@@ -650,7 +710,11 @@ fn extract_level_rms_db(msg: &gstreamer::Message) -> Option<f32> {
 }
 
 #[cfg_attr(
-    not(any(all(target_os = "linux", feature = "gstreamer"), target_os = "windows")),
+    not(any(
+        all(target_os = "linux", feature = "gstreamer"),
+        target_os = "windows",
+        target_os = "macos"
+    )),
     allow(dead_code)
 )]
 pub(crate) enum RecorderControlMsg {
@@ -1013,7 +1077,53 @@ impl GstRecorder {
         })
     }
 
-    #[cfg(not(any(all(target_os = "linux", feature = "gstreamer"), target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    pub fn start(
+        spec: &RecordSpec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        output_dir: &Path,
+    ) -> Result<Self> {
+        let paused = Arc::new(AtomicBool::new(false));
+        let frames_written = Arc::new(AtomicU64::new(0));
+        let frames_dropped = Arc::new(AtomicU64::new(0));
+        let mic_level_centi_db = Arc::new(AtomicI32::new(-6000));
+
+        let started = crate::recorder_macos::start_macos_recording(
+            spec,
+            width,
+            height,
+            fps,
+            output_dir,
+            Arc::clone(&paused),
+            Arc::clone(&frames_written),
+            Arc::clone(&mic_level_centi_db),
+        )?;
+
+        Ok(Self {
+            path: started.path,
+            width: width & !1,
+            height: height & !1,
+            encoder_name: started.encoder_name,
+            fallback_notice: started.fallback_notice,
+            started_at: Instant::now(),
+            paused_accum_ms: 0,
+            pause_started: None,
+            paused,
+            frames_written,
+            frames_dropped,
+            mic_level_centi_db,
+            tx: Some(started.tx),
+            worker: Some(started.worker),
+        })
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", feature = "gstreamer"),
+        target_os = "windows",
+        target_os = "macos"
+    )))]
     pub fn start(
         _spec: &RecordSpec,
         _width: u32,
@@ -1022,7 +1132,7 @@ impl GstRecorder {
         _output_dir: &Path,
     ) -> Result<Self> {
         bail!(
-            "Native video recording on {} is scheduled for Sprint M2 (AVAssetWriter / VideoToolbox)",
+            "Native video recording is not supported on {}",
             std::env::consts::OS
         )
     }
