@@ -218,12 +218,13 @@ pub struct PhoneLinkServer {
     tls_enabled: bool,
     usb_reverse_active: bool,
     adb_available: bool,
+    tools_dir: PathBuf,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
 impl PhoneLinkServer {
-    pub fn start(hub: PhoneLinkHub, tls_dir: &Path) -> Result<Self> {
+    pub fn start(hub: PhoneLinkHub, tls_dir: &Path, tools_dir: &Path) -> Result<Self> {
         let lan_ip = detect_lan_ipv4();
         let (listener, port) = bind_first_available_port(8765..=8780)?;
         listener
@@ -276,28 +277,35 @@ impl PhoneLinkServer {
             })
             .context("failed spawning Phone Link accept thread")?;
 
+        let tools_dir_buf = tools_dir.to_path_buf();
         Ok(Self {
             hub,
             port,
             lan_ip,
             tls_enabled,
             usb_reverse_active: false,
-            adb_available: is_adb_available(),
+            adb_available: is_adb_available_in(Some(&tools_dir_buf)),
+            tools_dir: tools_dir_buf,
             stop,
             accept_thread: Some(accept_thread),
         })
     }
 
+    pub fn refresh_adb_availability(&mut self) {
+        self.adb_available = is_adb_available_in(Some(&self.tools_dir));
+    }
+
     pub fn set_usb_reverse(&mut self, enable: bool) -> Result<()> {
-        self.adb_available = is_adb_available();
-        if !self.adb_available {
-            bail!("`adb` (android-tools) is not installed on PATH");
-        }
+        let Some(adb_bin) = resolve_adb_binary(Some(&self.tools_dir)) else {
+            self.adb_available = false;
+            bail!("ADB is not installed yet — click 'Install ADB (1-Click)' below.");
+        };
+        self.adb_available = true;
         let port_spec = format!("tcp:{}", self.port);
         if enable {
             // Check connected adb devices first so we can target the USB device (-d) cleanly
             // and give actionable messages if USB debugging is unauthorized or unplugged.
-            let dev_out = ProcessCommand::new("adb")
+            let dev_out = quiet_command(&adb_bin)
                 .arg("devices")
                 .output()
                 .context("failed running `adb devices`")?;
@@ -327,17 +335,17 @@ impl PhoneLinkServer {
 
             // Try targeting the USB device explicitly (-d) first so wireless adb or emulators
             // don't trigger "more than one device/emulator"; fall back to plain `adb reverse`.
-            let out = ProcessCommand::new("adb")
+            let out = quiet_command(&adb_bin)
                 .args(["-d", "reverse", &port_spec, &port_spec])
                 .output()
                 .or_else(|_| {
-                    ProcessCommand::new("adb")
+                    quiet_command(&adb_bin)
                         .args(["reverse", &port_spec, &port_spec])
                         .output()
                 })
                 .context("failed running `adb reverse`")?;
             if !out.status.success() {
-                let fallback = ProcessCommand::new("adb")
+                let fallback = quiet_command(&adb_bin)
                     .args(["reverse", &port_spec, &port_spec])
                     .output();
                 if let Ok(fb) = fallback
@@ -351,10 +359,10 @@ impl PhoneLinkServer {
             }
             self.usb_reverse_active = true;
         } else {
-            let _ = ProcessCommand::new("adb")
+            let _ = quiet_command(&adb_bin)
                 .args(["-d", "reverse", "--remove", &port_spec])
                 .output();
-            let _ = ProcessCommand::new("adb")
+            let _ = quiet_command(&adb_bin)
                 .args(["reverse", "--remove", &port_spec])
                 .output();
             self.usb_reverse_active = false;
@@ -387,9 +395,11 @@ impl PhoneLinkServer {
         self.stop.store(true, Ordering::Release);
         if self.usb_reverse_active {
             let port_spec = format!("tcp:{}", self.port);
-            let _ = ProcessCommand::new("adb")
-                .args(["reverse", "--remove", &port_spec])
-                .output();
+            if let Some(adb_bin) = resolve_adb_binary(Some(&self.tools_dir)) {
+                let _ = quiet_command(&adb_bin)
+                    .args(["reverse", "--remove", &port_spec])
+                    .output();
+            }
             self.usb_reverse_active = false;
         }
         if let Some(j) = self.accept_thread.take() {
@@ -404,11 +414,205 @@ impl Drop for PhoneLinkServer {
     }
 }
 
-pub fn is_adb_available() -> bool {
-    ProcessCommand::new("adb")
+fn quiet_command<S: AsRef<std::ffi::OsStr>>(program: S) -> ProcessCommand {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut cmd = ProcessCommand::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Resolves an executable `adb` binary from LeCam's local tools cache, `PATH`, or common OS paths.
+pub fn resolve_adb_binary(tools_dir: Option<&Path>) -> Option<PathBuf> {
+    let exe_name = if cfg!(target_os = "windows") {
+        "adb.exe"
+    } else {
+        "adb"
+    };
+
+    if let Some(dir) = tools_dir {
+        let bundled = dir.join("platform-tools").join(exe_name);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+
+    if quiet_command(exe_name)
         .arg("version")
         .output()
         .is_ok_and(|o| o.status.success())
+    {
+        return Some(PathBuf::from(exe_name));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local);
+            candidates.push(
+                base.join("Android")
+                    .join("Sdk")
+                    .join("platform-tools")
+                    .join("adb.exe"),
+            );
+            candidates.push(
+                base.join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("adb.exe"),
+            );
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            candidates.push(
+                PathBuf::from(profile)
+                    .join("scoop")
+                    .join("shims")
+                    .join("adb.exe"),
+            );
+        }
+        for c in candidates {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for p in ["/opt/homebrew/bin/adb", "/usr/local/bin/adb"] {
+            let c = PathBuf::from(p);
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn is_adb_available() -> bool {
+    is_adb_available_in(None)
+}
+
+pub fn is_adb_available_in(tools_dir: Option<&Path>) -> bool {
+    resolve_adb_binary(tools_dir).is_some()
+}
+
+/// 1-click installs Google's official standalone Android Platform-Tools (`adb`, ~6 MB) into
+/// `tools_dir/platform-tools/` with zero admin privileges or restart required.
+pub fn install_adb_platform_tools(tools_dir: &Path) -> Result<PathBuf> {
+    if let Some(existing) = resolve_adb_binary(Some(tools_dir)) {
+        return Ok(existing);
+    }
+    fs::create_dir_all(tools_dir)
+        .with_context(|| format!("failed creating tools dir {}", tools_dir.display()))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let zip_path = tools_dir.join("platform-tools-latest-windows.zip");
+        let ps_script = format!(
+            "$ProgressPreference = 'SilentlyContinue'; \
+             Invoke-WebRequest -UseBasicParsing -Uri 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip' -OutFile '{}'; \
+             Expand-Archive -Path '{}' -DestinationPath '{}' -Force; \
+             Remove-Item -Force -ErrorAction SilentlyContinue '{}'",
+            zip_path.display().to_string().replace('\'', "''"),
+            zip_path.display().to_string().replace('\'', "''"),
+            tools_dir.display().to_string().replace('\'', "''"),
+            zip_path.display().to_string().replace('\'', "''"),
+        );
+        let out = quiet_command("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &ps_script,
+            ])
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+            && let Some(bin) = resolve_adb_binary(Some(tools_dir))
+        {
+            return Ok(bin);
+        }
+
+        // Fallback: try winget if direct Google download was blocked
+        let winget_out = quiet_command("winget")
+            .args([
+                "install",
+                "-e",
+                "--id",
+                "Google.PlatformTools",
+                "--accept-source-agreements",
+                "--accept-package-agreements",
+                "--silent",
+            ])
+            .output();
+        if let Ok(wo) = winget_out
+            && wo.status.success()
+            && let Some(bin) = resolve_adb_binary(Some(tools_dir))
+        {
+            return Ok(bin);
+        }
+        bail!(
+            "Failed downloading Android Platform-Tools automatically. Check your internet connection or run `winget install Google.PlatformTools`."
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let url = if cfg!(target_os = "macos") {
+            "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"
+        } else {
+            "https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
+        };
+        let zip_path = tools_dir.join("platform-tools.zip");
+        let dl = quiet_command("curl")
+            .args(["-fsSL", url, "-o"])
+            .arg(&zip_path)
+            .output()
+            .context("failed launching `curl` to download Android Platform-Tools")?;
+        if !dl.status.success() {
+            let _ = fs::remove_file(&zip_path);
+            bail!(
+                "Failed downloading Android Platform-Tools: {}",
+                String::from_utf8_lossy(&dl.stderr).trim()
+            );
+        }
+        let unz = quiet_command("unzip")
+            .args(["-oq"])
+            .arg(&zip_path)
+            .arg("-d")
+            .arg(tools_dir)
+            .output()
+            .context("failed launching `unzip` to extract Android Platform-Tools")?;
+        let _ = fs::remove_file(&zip_path);
+        if !unz.status.success() {
+            bail!(
+                "Failed extracting Android Platform-Tools: {}",
+                String::from_utf8_lossy(&unz.stderr).trim()
+            );
+        }
+        if let Some(bin) = resolve_adb_binary(Some(tools_dir)) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&bin) {
+                    let mut perm = meta.permissions();
+                    perm.set_mode(0o755);
+                    let _ = fs::set_permissions(&bin, perm);
+                }
+            }
+            return Ok(bin);
+        }
+        bail!("Downloaded Android Platform-Tools, but `adb` binary was not found inside archive");
+    }
 }
 
 /// Discovers the host's primary non-loopback LAN IPv4 address using a zero-packet UDP route lookup.
@@ -454,37 +658,12 @@ fn load_or_generate_tls_config(
         || fs::read_to_string(&ip_marker_path).ok().as_deref() != Some(ip_key.as_str());
 
     if needs_gen {
-        let san = match lan_ip {
-            Some(ip) => format!("subjectAltName=IP:{ip},IP:127.0.0.1,DNS:localhost"),
-            None => "subjectAltName=IP:127.0.0.1,DNS:localhost".to_owned(),
-        };
-        let status = ProcessCommand::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-sha256",
-                "-days",
-                "3650",
-                "-subj",
-                "/CN=LeCam Phone Link",
-                "-addext",
-                &san,
-                "-keyout",
-            ])
-            .arg(&key_path)
-            .arg("-out")
-            .arg(&cert_path)
-            .output()
-            .context("failed invoking `openssl` to generate local Phone Link TLS cert")?;
-        if !status.status.success() {
-            bail!(
-                "openssl cert generation failed: {}",
-                String::from_utf8_lossy(&status.stderr).trim()
-            );
-        }
+        let (cert_pem, key_pem) = crate::self_signed_cert::generate_self_signed_cert_pem(lan_ip)
+            .context("failed generating pure-Rust Phone Link TLS certificate")?;
+        fs::write(&cert_path, cert_pem)
+            .with_context(|| format!("failed writing {}", cert_path.display()))?;
+        fs::write(&key_path, key_pem)
+            .with_context(|| format!("failed writing {}", key_path.display()))?;
         let _ = fs::write(&ip_marker_path, &ip_key);
     }
 

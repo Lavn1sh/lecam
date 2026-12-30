@@ -253,6 +253,7 @@ enum ActiveSink {
 pub struct AdaptivePreviewSink {
     sink: ActiveSink,
     bound_context: Option<WgpuContext>,
+    owned_gpu_requested: bool,
 }
 
 impl AdaptivePreviewSink {
@@ -260,11 +261,17 @@ impl AdaptivePreviewSink {
         Self {
             sink: ActiveSink::None,
             bound_context: None,
+            owned_gpu_requested: false,
         }
     }
 
     /// Synchronizes GPUI's thread-local `WgpuContext` with `lecam-engine`, handling both initial
     /// first-window attachment and seamless recovery after a GPU device loss.
+    ///
+    /// On Windows (DirectX 11 GPUI renderer) and macOS (native Metal GPUI renderer),
+    /// `gpui_renderer_wgpu::wgpu_context()` is `None`, so we automatically initialize an owned
+    /// DX12/Vulkan/Metal `wgpu::Device` (`GpuInit::Owned`) so all WGSL shader effects, AI blur,
+    /// LUTs, watermarks, split-compare, and zebras run hardware-accelerated on GPU!
     pub fn sync_gpu_context(&mut self, engine: &EngineHandle) {
         if let Some(existing) = &self.bound_context
             && existing.device_lost()
@@ -275,6 +282,10 @@ impl AdaptivePreviewSink {
         }
 
         let Some(ctx) = wgpu_context() else {
+            if !self.owned_gpu_requested {
+                self.owned_gpu_requested = true;
+                engine.send(Command::GpuReset(GpuInit::Owned));
+            }
             return;
         };
         if ctx.device_lost() {
@@ -286,6 +297,7 @@ impl AdaptivePreviewSink {
             .as_ref()
             .is_some_and(|b| Arc::ptr_eq(&b.device, &ctx.device));
         if !already_bound {
+            self.owned_gpu_requested = false;
             engine.send(Command::GpuReset(GpuInit::Shared {
                 device: Arc::clone(&ctx.device),
                 queue: Arc::clone(&ctx.queue),
@@ -375,7 +387,13 @@ impl AdaptivePreviewSink {
         match &self.sink {
             ActiveSink::None => "Waiting",
             ActiveSink::Gpu(s) => s.mode_label(),
-            ActiveSink::Cpu(s) => s.mode_label(),
+            ActiveSink::Cpu(s) => {
+                if self.owned_gpu_requested {
+                    "GPU Shaders"
+                } else {
+                    s.mode_label()
+                }
+            }
             ActiveSink::Fallback(s) => s.mode_label(),
         }
     }

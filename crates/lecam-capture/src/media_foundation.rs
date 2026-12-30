@@ -4,7 +4,8 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::c_void,
+    ffi::{OsStr, c_void},
+    os::windows::ffi::OsStrExt,
     sync::{
         Arc, Once,
         atomic::{AtomicBool, Ordering},
@@ -20,6 +21,7 @@ use lecam_core::{
     DeviceInfo, FormatCaps, Fraction, Frame, FrameFormat, FramePool, PixelFormat, SizeCaps,
     derive_device_id, slugify_control_name,
 };
+use parking_lot::Mutex;
 use windows::{
     Win32::{
         Media::{
@@ -36,17 +38,18 @@ use windows::{
                 IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample,
                 IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
                 MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-                MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_FRAME_RATE,
-                MF_MT_FRAME_SIZE, MF_MT_SUBTYPE, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_DEFAULT_STRIDE,
+                MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_SUBTYPE,
+                MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
                 MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFCreateAttributes,
-                MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFSTARTUP_LITE,
-                MFStartup, MFVideoFormat_ARGB32, MFVideoFormat_I420, MFVideoFormat_MJPG,
-                MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2,
+                MFCreateDeviceSource, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources,
+                MFSTARTUP_LITE, MFStartup, MFVideoFormat_ARGB32, MFVideoFormat_I420,
+                MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2,
             },
         },
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree},
     },
-    core::{GUID, Interface, PWSTR},
+    core::{GUID, Interface, PCWSTR, PWSTR},
 };
 
 use crate::{
@@ -406,11 +409,153 @@ pub struct MediaFoundationDevice {
     info: DeviceInfo,
     symlink: String,
     source: IMFMediaSource,
+    cached_formats: Mutex<Option<Vec<FormatCaps>>>,
     pool: FramePool,
 }
 
 // SAFETY: `COINIT_MULTITHREADED` (MTA) allows COM proxies/interfaces to be sent between MTA threads.
 unsafe impl Send for MediaFoundationDevice {}
+
+/// Activates a brand-new `IMFMediaSource` by its Media Foundation symbolic link (falling back to
+/// re-enumeration if direct symbolic-link activation fails).
+///
+/// NOTE: In Microsoft Media Foundation, releasing an `IMFSourceReader` shuts down its underlying
+/// `IMFMediaSource`. Always activate a fresh `IMFMediaSource` before creating a new
+/// `IMFSourceReader` so format probing and mode switches never hit `MF_E_SHUTDOWN`.
+fn activate_mf_source_by_symlink(info: &DeviceInfo, symlink: &str) -> Result<IMFMediaSource> {
+    ensure_mf_started()?;
+    unsafe {
+        let mut attrs: Option<IMFAttributes> = None;
+        if MFCreateAttributes(&mut attrs, 2).is_ok()
+            && let Some(attrs) = attrs
+            && attrs
+                .SetGUID(
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+                )
+                .is_ok()
+        {
+            let wide: Vec<u16> = OsStr::new(symlink)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            if attrs
+                .SetString(
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                    PCWSTR(wide.as_ptr()),
+                )
+                .is_ok()
+                && let Ok(src) = MFCreateDeviceSource(&attrs)
+            {
+                return Ok(src);
+            }
+        }
+    }
+
+    // Fallback: re-enumerate and activate matching IMFActivate
+    let found = enumerate_mf_activates()?
+        .into_iter()
+        .find(|(d, _)| d.path == symlink || d.id == info.id)
+        .ok_or_else(|| anyhow!("Windows camera '{}' is no longer available", info.name))?;
+    unsafe { found.1.ActivateObject() }
+        .context("IMFActivate::ActivateObject(IMFMediaSource) failed")
+}
+
+fn create_source_reader(
+    source: &IMFMediaSource,
+    video_processing: bool,
+) -> Result<IMFSourceReader> {
+    unsafe {
+        if video_processing {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 1).context("MFCreateAttributes failed")?;
+            if let Some(attrs) = attrs {
+                let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+                return MFCreateSourceReaderFromMediaSource(source, &attrs)
+                    .map_err(|e| anyhow!("MFCreateSourceReaderFromMediaSource(VP) failed: {e}"));
+            }
+        }
+        MFCreateSourceReaderFromMediaSource(source, None)
+            .map_err(|e| anyhow!("MFCreateSourceReaderFromMediaSource failed: {e}"))
+    }
+}
+
+fn unpack_strided_frame(
+    src: &[u8],
+    pf: PixelFormat,
+    width: u32,
+    height: u32,
+    default_stride: i32,
+    scratch: &mut Vec<u8>,
+) -> Option<&[u8]> {
+    if pf == PixelFormat::Mjpeg || default_stride == 0 {
+        return Some(src);
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let abs_stride = default_stride.unsigned_abs() as usize;
+    let flip = default_stride < 0;
+
+    match pf {
+        PixelFormat::Bgra => {
+            let row_bytes = w * 4;
+            if !flip && abs_stride == row_bytes && src.len() >= row_bytes * h {
+                return Some(&src[..row_bytes * h]);
+            }
+            if abs_stride < row_bytes || src.len() < abs_stride * h {
+                return Some(src);
+            }
+            scratch.resize(row_bytes * h, 0);
+            for y in 0..h {
+                let sy = if flip { h - 1 - y } else { y };
+                let s_off = sy * abs_stride;
+                let d_off = y * row_bytes;
+                scratch[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+            }
+            Some(scratch.as_slice())
+        }
+        PixelFormat::Yuyv => {
+            let row_bytes = w * 2;
+            if !flip && abs_stride == row_bytes && src.len() >= row_bytes * h {
+                return Some(&src[..row_bytes * h]);
+            }
+            if abs_stride < row_bytes || src.len() < abs_stride * h {
+                return Some(src);
+            }
+            scratch.resize(row_bytes * h, 0);
+            for y in 0..h {
+                let sy = if flip { h - 1 - y } else { y };
+                let s_off = sy * abs_stride;
+                let d_off = y * row_bytes;
+                scratch[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+            }
+            Some(scratch.as_slice())
+        }
+        PixelFormat::Nv12 => {
+            let y_total = w * h;
+            let uv_h = h / 2;
+            if !flip && abs_stride == w && src.len() >= y_total + w * uv_h {
+                return Some(&src[..y_total + w * uv_h]);
+            }
+            if abs_stride < w || src.len() < abs_stride * (h + uv_h) {
+                return Some(src);
+            }
+            scratch.resize(y_total + w * uv_h, 0);
+            for y in 0..h {
+                scratch[y * w..(y + 1) * w]
+                    .copy_from_slice(&src[y * abs_stride..y * abs_stride + w]);
+            }
+            let uv_src_base = abs_stride * h;
+            for y in 0..uv_h {
+                let s_off = uv_src_base + y * abs_stride;
+                let d_off = y_total + y * w;
+                scratch[d_off..d_off + w].copy_from_slice(&src[s_off..s_off + w]);
+            }
+            Some(scratch.as_slice())
+        }
+        _ => Some(src),
+    }
+}
 
 impl MediaFoundationDevice {
     fn from_activate(info: DeviceInfo, activate: &IMFActivate) -> Result<Self> {
@@ -421,6 +566,7 @@ impl MediaFoundationDevice {
             symlink: info.path.clone(),
             info,
             source,
+            cached_formats: Mutex::new(None),
             pool: FramePool::new(4),
         })
     }
@@ -477,10 +623,20 @@ impl CaptureDevice for MediaFoundationDevice {
     }
 
     fn formats(&self) -> Result<Vec<FormatCaps>> {
+        if let Some(cached) = self.cached_formats.lock().clone() {
+            return Ok(cached);
+        }
         ensure_mf_started()?;
-        let reader = unsafe { MFCreateSourceReaderFromMediaSource(&self.source, None) }
-            .context("MFCreateSourceReaderFromMediaSource failed for format enumeration")?;
+        // IMPORTANT: Activate a separate temporary IMFMediaSource for format probing so dropping
+        // the temporary IMFSourceReader never shuts down `self.source`!
+        let probe_src = activate_mf_source_by_symlink(&self.info, &self.symlink)?;
+        let reader = create_source_reader(&probe_src, false)
+            .or_else(|_| create_source_reader(&probe_src, true))?;
         let types = Self::query_native_media_types(&reader);
+        drop(reader);
+        unsafe {
+            let _ = probe_src.Shutdown();
+        }
 
         let mut by_fmt: BTreeMap<PixelFormat, BTreeMap<(u32, u32), Vec<Fraction>>> =
             BTreeMap::new();
@@ -515,6 +671,7 @@ impl CaptureDevice for MediaFoundationDevice {
                 sizes,
             });
         }
+        *self.cached_formats.lock() = Some(caps.clone());
         Ok(caps)
     }
 
@@ -765,8 +922,16 @@ impl CaptureDevice for MediaFoundationDevice {
 
     fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle> {
         ensure_mf_started()?;
-        let reader = unsafe { MFCreateSourceReaderFromMediaSource(&self.source, None) }
-            .context("MFCreateSourceReaderFromMediaSource failed")?;
+        // Release any prior source cleanly and activate a brand-new live IMFMediaSource so
+        // earlier format probes or resolution switches never hit MF_E_SHUTDOWN.
+        unsafe {
+            let _ = self.source.Shutdown();
+        }
+        let fresh_source = activate_mf_source_by_symlink(&self.info, &self.symlink)?;
+        self.source = fresh_source;
+
+        let reader = create_source_reader(&self.source, false)
+            .or_else(|_| create_source_reader(&self.source, true))?;
         let native_types = Self::query_native_media_types(&reader);
         if native_types.is_empty() {
             bail!(
@@ -787,21 +952,63 @@ impl CaptureDevice for MediaFoundationDevice {
             })
             .expect("non-empty native_types");
 
-        let negotiated = FrameFormat {
-            fourcc: best.1,
-            width: best.2,
-            height: best.3,
-            interval: best.4,
-            colorspace: ColorInfo::default(),
-        };
-
-        unsafe {
-            reader
-                .SetCurrentMediaType(FIRST_VIDEO_STREAM, None, &best.5)
-                .context("IMFSourceReader::SetCurrentMediaType failed")?;
+        if let Err(err) = unsafe { reader.SetCurrentMediaType(FIRST_VIDEO_STREAM, None, &best.5) } {
+            tracing::warn!(
+                "SetCurrentMediaType failed on '{}' ({err}); falling back to camera default format",
+                self.info.name
+            );
         }
 
-        // Move a fresh IMFSourceReader handle into the capture worker thread.
+        // Read back the actual active media type + default stride so padded/bottom-up strides are
+        // unpacked accurately without shearing or upside-down output.
+        let active_mt = unsafe { reader.GetCurrentMediaType(FIRST_VIDEO_STREAM) }.ok();
+        let (negotiated, default_stride) = if let Some(ref mt) = active_mt {
+            let pf = unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }
+                .ok()
+                .and_then(mf_subtype_to_pixel_format)
+                .unwrap_or(best.1);
+            let (w, h) = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) }
+                .ok()
+                .map(unpack_u64_pair)
+                .unwrap_or((best.2, best.3));
+            let iv = unsafe { mt.GetUINT64(&MF_MT_FRAME_RATE) }
+                .ok()
+                .map(|p| {
+                    let (num, den) = unpack_u64_pair(p);
+                    if num > 0 && den > 0 {
+                        Fraction::new(den, num)
+                    } else {
+                        best.4
+                    }
+                })
+                .unwrap_or(best.4);
+            let stride = unsafe { mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+                .ok()
+                .map_or(0i32, |v| v as i32);
+            (
+                FrameFormat {
+                    fourcc: pf,
+                    width: w.max(16),
+                    height: h.max(16),
+                    interval: iv,
+                    colorspace: ColorInfo::default(),
+                },
+                stride,
+            )
+        } else {
+            (
+                FrameFormat {
+                    fourcc: best.1,
+                    width: best.2,
+                    height: best.3,
+                    interval: best.4,
+                    colorspace: ColorInfo::default(),
+                },
+                0,
+            )
+        };
+
+        // Move the IMFSourceReader into the capture worker thread.
         struct SendReader(IMFSourceReader);
         unsafe impl Send for SendReader {}
         impl SendReader {
@@ -814,7 +1021,6 @@ impl CaptureDevice for MediaFoundationDevice {
         let stop_bg = Arc::clone(&stop);
         let pool = self.pool.clone();
         let cam_name = self.info.name.clone();
-        let _symlink = self.symlink.clone();
 
         let join = thread::Builder::new()
             .name("lecam-mf-capture".to_owned())
@@ -822,6 +1028,7 @@ impl CaptureDevice for MediaFoundationDevice {
                 let _ = ensure_mf_started();
                 let reader = send_reader.into_inner();
                 let mut seq = 0u64;
+                let mut stride_scratch = Vec::<u8>::new();
                 while !stop_bg.load(Ordering::Acquire) {
                     let mut actual_idx = 0u32;
                     let mut stream_flags = 0u32;
@@ -857,16 +1064,25 @@ impl CaptureDevice for MediaFoundationDevice {
                         let mut cur_len: u32 = 0;
                         if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_ok() {
                             if !ptr.is_null() && cur_len > 0 {
-                                let bytes =
+                                let raw =
                                     unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
-                                let data = pool.acquire_from_slice(bytes);
-                                seq = seq.wrapping_add(1);
-                                sink(CaptureEvent::Frame(Frame {
-                                    data,
-                                    format: negotiated,
-                                    ts: monotonic_now(),
-                                    seq,
-                                }));
+                                if let Some(bytes) = unpack_strided_frame(
+                                    raw,
+                                    negotiated.fourcc,
+                                    negotiated.width,
+                                    negotiated.height,
+                                    default_stride,
+                                    &mut stride_scratch,
+                                ) {
+                                    let data = pool.acquire_from_slice(bytes);
+                                    seq = seq.wrapping_add(1);
+                                    sink(CaptureEvent::Frame(Frame {
+                                        data,
+                                        format: negotiated,
+                                        ts: monotonic_now(),
+                                        seq,
+                                    }));
+                                }
                             }
                             let _ = unsafe { buf.Unlock() };
                         }

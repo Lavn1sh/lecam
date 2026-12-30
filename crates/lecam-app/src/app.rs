@@ -124,6 +124,7 @@ pub struct LeCamApp {
     pub(crate) network_cameras: Vec<NetworkCameraSpec>,
     pub(crate) virtual_sources: Vec<VirtualSourceSpec>,
     pub(crate) phone_link_state: PhoneLinkState,
+    pub(crate) adb_installing: bool,
     pub(crate) rtmp_ingest_state: RtmpIngestState,
     pub(crate) phone_modal_open: bool,
     pub(crate) phone_modal_tab: PhoneModalTab,
@@ -497,6 +498,7 @@ impl LeCamApp {
             network_cameras: settings.network_cameras,
             virtual_sources: settings.virtual_sources,
             phone_link_state: PhoneLinkState::default(),
+            adb_installing: false,
             rtmp_ingest_state: RtmpIngestState::default(),
             phone_modal_open: false,
             phone_modal_tab: PhoneModalTab::QrLink,
@@ -831,6 +833,9 @@ impl LeCamApp {
                 self.virtual_sources = sources;
             }
             Event::PhoneLinkStateChanged(st) => {
+                if st.adb_available || st.last_error.is_some() {
+                    self.adb_installing = false;
+                }
                 self.phone_link_state = st;
             }
             Event::RtmpIngestStateChanged(st) => {
@@ -870,6 +875,7 @@ impl LeCamApp {
             }
             Event::Error(err) => {
                 self.snapshot_countdown = None;
+                self.adb_installing = false;
                 self.show_toast(err, true, cx);
             }
         }

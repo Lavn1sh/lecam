@@ -233,7 +233,7 @@ impl LeCamApp {
                                     .child(div().text_xs().text_color(muted).child(if use_usb {
                                         "USB mode active: open the URL below in Chrome on your Android phone for low-latency wired video with no certificate prompt."
                                     } else if st.tls_enabled {
-                                        "Scan this QR code with your phone camera (Android or iPhone). Accept the one-time local HTTPS prompt, then tap Start Camera."
+                                        "Works on both iPhone (Safari) & Android (Chrome) over Wi-Fi: scan the QR code, accept the one-time local HTTPS prompt, then tap Start Camera."
                                     } else {
                                         "Scan on the same Wi-Fi network, or enable Android USB mode below."
                                     }))
@@ -302,7 +302,7 @@ impl LeCamApp {
                                     }),
                             ),
                     )
-                    // Android USB mode toggle (adb reverse)
+                    // Android USB mode toggle (adb reverse) with 1-click ADB installer
                     .child(
                         div()
                             .p_2p5()
@@ -314,7 +314,6 @@ impl LeCamApp {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .when(!st.adb_available, |d| d.opacity(0.48))
                             .child(
                                 div()
                                     .flex_1()
@@ -324,6 +323,7 @@ impl LeCamApp {
                                     .child(
                                         div()
                                             .h_flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap_1p5()
                                             .text_xs()
@@ -339,21 +339,38 @@ impl LeCamApp {
                                     )
                                     .child(div().text_xs().text_color(muted).child(
                                         if st.adb_available {
-                                            "Streams over USB cable via http://localhost with zero Wi-Fi jitter"
+                                            "Streams over USB cable via http://localhost with zero Wi-Fi jitter (Android only; iPhones connect via Wi-Fi QR above)"
                                         } else {
-                                            "Install `android-tools` (adb) to enable wired USB mode"
+                                            "Download Google's official ADB (~6 MB, no admin needed) for wired Android USB streaming"
                                         },
                                     )),
                             )
-                            .child(
+                            .child(if st.adb_available {
                                 Switch::new("pm-usb-sw")
                                     .checked(st.usb_reverse_active)
-                                    .disabled(!st.adb_available || !st.running)
+                                    .disabled(!st.running)
                                     .accessibility_label("Enable Android USB adb reverse mode")
                                     .on_click(cx.listener(|this, checked: &bool, _, _| {
                                         this.engine.send(Command::SetPhoneLinkUsbReverse(*checked));
-                                    })),
-                            ),
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                Button::new("pm-install-adb")
+                                    .small()
+                                    .primary()
+                                    .disabled(self.adb_installing)
+                                    .label(if self.adb_installing {
+                                        "Installing ADB…"
+                                    } else {
+                                        "Install ADB (1-Click)"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.adb_installing = true;
+                                        this.engine.send(Command::InstallAdb);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            }),
                     )
                     .when_some(st.last_error, |d, err| {
                         d.child(div().text_xs().text_color(warning).child(err))

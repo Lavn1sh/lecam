@@ -332,6 +332,30 @@ void *lecam_avf_start_stream(const char *uid_cstr,
                              void *ctx) {
     if (!uid_cstr || !frame_cb) return NULL;
     @autoreleasepool {
+        // Ensure macOS Camera TCC permission is requested cleanly before opening AVCaptureDevice.
+        AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+        if (auth == AVAuthorizationStatusNotDetermined) {
+            __block BOOL granted = NO;
+            dispatch_semaphore_t auth_sem = dispatch_semaphore_create(0);
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                                     completionHandler:^(BOOL ok) {
+                                         granted = ok;
+                                         dispatch_semaphore_signal(auth_sem);
+                                     }];
+            dispatch_semaphore_wait(auth_sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+            if (!granted) {
+                if (err_cb) {
+                    err_cb(ctx, "Camera permission denied — allow LeCam in System Settings -> Privacy & Security -> Camera");
+                }
+                return NULL;
+            }
+        } else if (auth != AVAuthorizationStatusAuthorized) {
+            if (err_cb) {
+                err_cb(ctx, "Camera permission denied — allow LeCam in System Settings -> Privacy & Security -> Camera");
+            }
+            return NULL;
+        }
+
         AVCaptureDevice *dev = lecam_find_device_by_uid(uid_cstr);
         if (!dev) {
             if (err_cb) err_cb(ctx, "macOS camera device not found");
@@ -387,18 +411,6 @@ void *lecam_avf_start_stream(const char *uid_cstr,
             return NULL;
         }
 
-        if (best_fmt && [dev lockForConfiguration:nil]) {
-            dev.activeFormat = best_fmt;
-            CMTime dur = CMTimeMake(1, (int32_t)(best_fps > 0 ? best_fps : 30));
-            @try {
-                dev.activeVideoMinFrameDuration = dur;
-                dev.activeVideoMaxFrameDuration = dur;
-            } @catch (NSException *ex) {
-                (void)ex;
-            }
-            [dev unlockForConfiguration];
-        }
-
         LeCamAvfDelegate *delegate = [[LeCamAvfDelegate alloc] init];
         delegate.session = session;
         delegate.frameCb = frame_cb;
@@ -423,6 +435,21 @@ void *lecam_avf_start_stream(const char *uid_cstr,
         }
 
         [session commitConfiguration];
+
+        // Apply activeFormat AFTER commitConfiguration so AVCaptureSession's default preset
+        // never overrides the user's selected resolution or frame rate.
+        if (best_fmt && [dev lockForConfiguration:nil]) {
+            dev.activeFormat = best_fmt;
+            CMTime dur = CMTimeMake(1, (int32_t)(best_fps > 0 ? best_fps : 30));
+            @try {
+                dev.activeVideoMinFrameDuration = dur;
+                dev.activeVideoMaxFrameDuration = dur;
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+            [dev unlockForConfiguration];
+        }
+
         [session startRunning];
 
         if (out_w) *out_w = best_w & ~1u;

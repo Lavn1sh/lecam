@@ -85,8 +85,11 @@ pub struct ProcessRequest<'a> {
     pub auto_frame_ptz: Option<(f32, f32, f32)>,
     /// Render viewport-only overexposure zebra stripes on the preview slot (never on readbacks).
     pub zebra_enabled: bool,
-    /// Request a full-resolution BGRA8 readback (e.g. for snapshots or CPU preview fallback).
+    /// Request a full-resolution BGRA8 readback (e.g. for snapshots or owned-GPU preview).
     pub readback_bgra: bool,
+    /// When true (owned-GPU preview on Windows/macOS), render split-compare and zebra overlays
+    /// into `readback_bgra`. Always false for snapshots/recorders.
+    pub readback_bgra_preview_overlays: bool,
     /// Request an output BGRA8 readback at a specific `(width, height)` for recorder / virtual cam.
     pub readback_sink_size: Option<(u32, u32)>,
     /// Request a tiny `64x36` BGRA8 readback for 10 Hz luminance histogram or 1-click Auto WB.
@@ -1095,6 +1098,9 @@ impl GpuProcessor {
                 rb,
                 req.effects.mirror_horizontal,
                 false,
+                req.readback_bgra_preview_overlays && req.effects.split_compare,
+                req.effects.split_pos,
+                req.readback_bgra_preview_overlays && req.zebra_enabled,
             );
         }
 
@@ -1117,6 +1123,9 @@ impl GpuProcessor {
                 rb,
                 req.effects.mirror_horizontal,
                 true,
+                false,
+                0.5,
+                false,
             );
         }
 
@@ -1137,6 +1146,9 @@ impl GpuProcessor {
                 rb,
                 false,
                 false,
+                false,
+                0.5,
+                false,
             );
         }
 
@@ -1155,6 +1167,9 @@ impl GpuProcessor {
                 (width, height),
                 rb,
                 false,
+                false,
+                false,
+                0.5,
                 false,
             );
         }
@@ -1235,6 +1250,7 @@ impl GpuProcessor {
             auto_frame_ptz: None,
             zebra_enabled: false,
             readback_bgra: false,
+            readback_bgra_preview_overlays: false,
             readback_sink_size: Some((w.max(16) & !1, h.max(16) & !1)),
             readback_assist: false,
             readback_ai_size: None,
@@ -1255,6 +1271,9 @@ impl GpuProcessor {
         rb: &ReadbackTarget,
         mirror_h: bool,
         cover_crop: bool,
+        split_compare: bool,
+        split_pos: f32,
+        zebra_enabled: bool,
     ) {
         let (uv_scale_x, uv_scale_y) = if cover_crop {
             cover_crop_uv_scale(src_size.0, src_size.1, rb.width, rb.height)
@@ -1263,13 +1282,13 @@ impl GpuProcessor {
         };
         let blit_params = BlitParamsRaw {
             mirror_horizontal: u32::from(mirror_h),
-            split_compare: 0,
-            split_pos: 0.5,
+            split_compare: u32::from(split_compare),
+            split_pos: split_pos.clamp(0.05, 0.95),
             swap_rb: 0,
             uv_scale_x,
             uv_scale_y,
-            zebra_enabled: 0,
-            time_s: 0.0,
+            zebra_enabled: u32::from(zebra_enabled),
+            time_s: self.start_instant.elapsed().as_secs_f32(),
         };
         let blit_ubuf = self
             .device
@@ -2116,28 +2135,48 @@ fn map_and_unpack_readback(
 }
 
 async fn create_headless_device() -> Result<(wgpu::Device, wgpu::Queue)> {
+    // Enable all native GPU backends: DX12 & Vulkan on Windows, Metal on macOS, Vulkan & GL on Linux.
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+        backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
         flags: wgpu::InstanceFlags::default(),
         backend_options: wgpu::BackendOptions::default(),
         memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
         display: None,
     });
-    let adapter = instance
+    let adapter = match instance
         .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         })
         .await
-        .context("no suitable wgpu adapter found")?;
+    {
+        Ok(a) => a,
+        Err(_) => instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                apply_limit_buckets: false,
+            })
+            .await
+            .context("no suitable wgpu adapter found (DX12/Metal/Vulkan/GL)")?,
+    };
 
+    let info = adapter.get_info();
+    tracing::info!(
+        "Initialized owned wgpu GPU adapter: {} ({:?})",
+        info.name,
+        info.backend
+    );
+
+    let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
     adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("lecam_headless_device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
+            required_limits: limits,
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -2548,6 +2587,7 @@ mod tests {
                 auto_frame_ptz: None,
                 zebra_enabled: false,
                 readback_bgra: true,
+                readback_bgra_preview_overlays: false,
                 readback_sink_size: Some((8, 8)),
                 readback_assist: true,
                 readback_ai_size: None,
@@ -2592,6 +2632,7 @@ mod tests {
                 auto_frame_ptz: None,
                 zebra_enabled: true,
                 readback_bgra: true,
+                readback_bgra_preview_overlays: false,
                 readback_sink_size: None,
                 readback_assist: false,
                 readback_ai_size: None,

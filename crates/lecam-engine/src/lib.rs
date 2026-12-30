@@ -27,7 +27,7 @@ pub use lecam_ai::{
 use lecam_capture::{
     CaptureBackend, CaptureDevice, CaptureEvent, CompositeCaptureBackend, PHONE_LINK_DEVICE_ID,
     PhoneLinkHub, PhoneLinkServer, RTMP_INGEST_DEVICE_ID, RtmpIngestHub, RtmpIngestServer,
-    SCREEN_CAST_DEVICE_ID, StreamHandle, is_adb_available,
+    SCREEN_CAST_DEVICE_ID, StreamHandle, install_adb_platform_tools, is_adb_available_in,
 };
 use lecam_config::{
     AppSettings, ConfigStore, DeviceConfig, DevicePreset, Profile, default_preset_id_for_profile,
@@ -171,6 +171,7 @@ pub enum Command {
     StartPhoneLink,
     StopPhoneLink,
     SetPhoneLinkUsbReverse(bool),
+    InstallAdb,
     StartRtmpIngest,
     StopRtmpIngest,
     AddVirtualSource {
@@ -469,6 +470,10 @@ struct EngineWorker {
     auto_frame_tracker: AutoFrameTracker,
     ai_dl_tx: Sender<(AiModelKind, std::result::Result<PathBuf, String>)>,
     ai_dl_rx: Receiver<(AiModelKind, std::result::Result<PathBuf, String>)>,
+    tools_dir: PathBuf,
+    adb_dl_tx: Sender<std::result::Result<PathBuf, String>>,
+    adb_dl_rx: Receiver<std::result::Result<PathBuf, String>>,
+    adb_installing: bool,
 
     pending_snap: Option<PendingSnapshots>,
     fps_measure: Option<FpsMeasurement>,
@@ -536,6 +541,8 @@ impl EngineWorker {
             auto_frame.enabled = false;
         }
         let (ai_dl_tx, ai_dl_rx) = unbounded();
+        let tools_dir = ConfigStore::tools_dir();
+        let (adb_dl_tx, adb_dl_rx) = unbounded();
 
         let mut worker = Self {
             backend,
@@ -580,6 +587,10 @@ impl EngineWorker {
             auto_frame_tracker: AutoFrameTracker::new(),
             ai_dl_tx,
             ai_dl_rx,
+            tools_dir,
+            adb_dl_tx,
+            adb_dl_rx,
+            adb_installing: false,
             pending_snap: None,
             fps_measure: None,
             recorder: None,
@@ -614,7 +625,7 @@ impl EngineWorker {
             worker.settings.virtual_sources.clone(),
         ));
         worker.emit(Event::PhoneLinkStateChanged(PhoneLinkState {
-            adb_available: is_adb_available(),
+            adb_available: is_adb_available_in(Some(&worker.tools_dir)),
             ..Default::default()
         }));
         worker.emit(Event::RtmpIngestStateChanged(RtmpIngestState::default()));
@@ -676,6 +687,11 @@ impl EngineWorker {
                 recv(self.ai_dl_rx) -> msg => {
                     if let Ok((kind, res)) = msg {
                         self.handle_ai_download_finished(kind, res);
+                    }
+                }
+                recv(self.adb_dl_rx) -> msg => {
+                    if let Ok(res) = msg {
+                        self.handle_adb_install_finished(res);
                     }
                 }
                 recv(hotplug_rx) -> _ => {
@@ -895,6 +911,7 @@ impl EngineWorker {
             Command::StartPhoneLink => self.start_phone_link(),
             Command::StopPhoneLink => self.stop_phone_link(),
             Command::SetPhoneLinkUsbReverse(enable) => self.set_phone_link_usb_reverse(enable),
+            Command::InstallAdb => self.start_adb_install(),
             Command::StartRtmpIngest => self.start_rtmp_ingest(),
             Command::StopRtmpIngest => self.stop_rtmp_ingest(),
             Command::AddVirtualSource { name, kind } => self.add_virtual_source(name, kind),
@@ -1080,11 +1097,17 @@ impl EngineWorker {
     }
 
     fn start_phone_link(&mut self) {
-        if let Some(srv) = &self.phone_server {
-            self.emit(Event::PhoneLinkStateChanged(srv.state(None)));
+        if let Some(srv) = self.phone_server.as_mut() {
+            srv.refresh_adb_availability();
+            let st = srv.state(None);
+            self.emit(Event::PhoneLinkStateChanged(st));
             return;
         }
-        match PhoneLinkServer::start(self.phone_hub.clone(), &ConfigStore::tls_dir()) {
+        match PhoneLinkServer::start(
+            self.phone_hub.clone(),
+            &ConfigStore::tls_dir(),
+            &self.tools_dir,
+        ) {
             Ok(srv) => {
                 let st = srv.state(None);
                 self.last_phone_clients = st.connected_clients;
@@ -1093,7 +1116,7 @@ impl EngineWorker {
             }
             Err(err) => {
                 self.emit(Event::PhoneLinkStateChanged(PhoneLinkState {
-                    adb_available: is_adb_available(),
+                    adb_available: is_adb_available_in(Some(&self.tools_dir)),
                     last_error: Some(err.to_string()),
                     ..Default::default()
                 }));
@@ -1115,10 +1138,60 @@ impl EngineWorker {
         }
         self.last_phone_clients = 0;
         self.emit(Event::PhoneLinkStateChanged(PhoneLinkState {
-            adb_available: is_adb_available(),
+            adb_available: is_adb_available_in(Some(&self.tools_dir)),
             ..Default::default()
         }));
         self.refresh_devices();
+    }
+
+    fn start_adb_install(&mut self) {
+        if self.adb_installing {
+            return;
+        }
+        self.adb_installing = true;
+        self.emit(Event::InfoMessage(
+            "Downloading Android Platform-Tools (ADB, ~6 MB)…".to_owned(),
+        ));
+        let dir = self.tools_dir.clone();
+        let tx = self.adb_dl_tx.clone();
+        let _ = thread::Builder::new()
+            .name("lecam-adb-install".to_owned())
+            .spawn(move || {
+                let res = install_adb_platform_tools(&dir).map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+    }
+
+    fn handle_adb_install_finished(&mut self, res: std::result::Result<PathBuf, String>) {
+        self.adb_installing = false;
+        match res {
+            Ok(_bin) => {
+                let st = if let Some(srv) = self.phone_server.as_mut() {
+                    srv.refresh_adb_availability();
+                    srv.state(None)
+                } else {
+                    PhoneLinkState {
+                        adb_available: is_adb_available_in(Some(&self.tools_dir)),
+                        ..Default::default()
+                    }
+                };
+                self.emit(Event::PhoneLinkStateChanged(st));
+                self.emit(Event::InfoMessage(
+                    "Android Platform-Tools (ADB) installed! You can now toggle Android USB mode."
+                        .to_owned(),
+                ));
+            }
+            Err(err) => {
+                let st = self.phone_server.as_mut().map(|srv| {
+                    srv.refresh_adb_availability();
+                    srv.state(Some(err.clone()))
+                });
+                if let Some(st) = st {
+                    self.emit(Event::PhoneLinkStateChanged(st));
+                }
+                self.emit(Event::Error(err));
+            }
+        }
     }
 
     fn set_phone_link_usb_reverse(&mut self, enable: bool) {
@@ -2218,6 +2291,8 @@ impl EngineWorker {
                 auto_frame_ptz,
                 zebra_enabled: self.zebra_enabled,
                 readback_bgra,
+                readback_bgra_preview_overlays: need_cpu_preview
+                    && !(snap_due && snap_wants_effects),
                 readback_sink_size: sink_size,
                 readback_assist,
                 readback_ai_size,

@@ -771,6 +771,14 @@ impl ConfigStore {
         PathBuf::from(".lecam-data/models")
     }
 
+    /// On-demand local directory for optional companion tools such as Android Platform-Tools (`adb`).
+    pub fn tools_dir() -> PathBuf {
+        if let Some(proj) = ProjectDirs::from("org", "lecam", "lecam") {
+            return proj.data_local_dir().join("tools");
+        }
+        PathBuf::from(".lecam-data/tools")
+    }
+
     pub fn settings_path(&self) -> PathBuf {
         self.root.join("settings.toml")
     }

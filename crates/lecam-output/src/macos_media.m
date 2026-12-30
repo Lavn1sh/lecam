@@ -125,6 +125,21 @@ static void lecam_aq_input_callback(void *inUserData,
 void *lecam_macos_mic_start(const char *uid_cstr, LeCamAudioF32Cb cb, void *ctx) {
     if (!cb) return NULL;
     @autoreleasepool {
+        AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (auth == AVAuthorizationStatusNotDetermined) {
+            __block BOOL granted = NO;
+            dispatch_semaphore_t auth_sem = dispatch_semaphore_create(0);
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                                     completionHandler:^(BOOL ok) {
+                                         granted = ok;
+                                         dispatch_semaphore_signal(auth_sem);
+                                     }];
+            dispatch_semaphore_wait(auth_sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+            if (!granted) return NULL;
+        } else if (auth != AVAuthorizationStatusAuthorized) {
+            return NULL;
+        }
+
         AudioStreamBasicDescription fmt;
         memset(&fmt, 0, sizeof(fmt));
         fmt.mSampleRate = 48000.0;

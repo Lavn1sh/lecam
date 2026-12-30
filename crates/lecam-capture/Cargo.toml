@@ -16,6 +16,7 @@ crossbeam-channel.workspace = true
 image.workspace = true
 lecam-core.workspace = true
 parking_lot.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 tracing.workspace = true

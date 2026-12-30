@@ -10,6 +10,7 @@ pub mod phone_link;
 pub mod pipewire;
 pub mod qr;
 pub mod rtmp_ingest;
+mod self_signed_cert;
 pub mod sources;
 pub mod synthetic;
 #[cfg(target_os = "linux")]
@@ -72,8 +73,9 @@ pub use avfoundation::{AvFoundationBackend, AvFoundationDevice};
 pub use media_foundation::{MediaFoundationBackend, MediaFoundationDevice};
 pub use network::{NetworkCameraDevice, device_info_for_network};
 pub use phone_link::{
-    PHONE_LINK_DEVICE_ID, PhoneLinkDevice, PhoneLinkHub, PhoneLinkServer, is_adb_available,
-    phone_link_device_info,
+    PHONE_LINK_DEVICE_ID, PhoneLinkDevice, PhoneLinkHub, PhoneLinkServer,
+    install_adb_platform_tools, is_adb_available, is_adb_available_in, phone_link_device_info,
+    resolve_adb_binary,
 };
 #[cfg(target_os = "linux")]
 pub use pipewire::{PipeWireNodeMatch, discover_pipewire_v4l2_nodes, find_pipewire_node_for_v4l2};
