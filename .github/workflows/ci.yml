@@ -88,9 +88,12 @@ jobs:
 
   check-and-test-macos:
     name: macOS compile & unit tests (Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install NASM & CMake for static libjpeg-turbo build
+        run: brew install nasm cmake
 
       - uses: dtolnay/rust-toolchain@stable
         with:
