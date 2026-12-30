@@ -89,6 +89,7 @@ fn copy_rgba_to_clipboard(rgba: &[u8], width: u32, height: u32) {
 #[cfg(not(feature = "clipboard"))]
 fn copy_rgba_to_clipboard(_rgba: &[u8], _width: u32, _height: u32) {}
 
+#[cfg(target_os = "linux")]
 pub(crate) fn local_timestamp_slug() -> String {
     let mut now: libc::time_t = 0;
     unsafe {
@@ -107,4 +108,49 @@ pub(crate) fn local_timestamp_slug() -> String {
         tm.tm_min,
         tm.tm_sec
     )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn local_timestamp_slug() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (year, month, day, hour, min, sec) = unix_secs_to_ymd_hms(secs);
+    format!("{year:04}{month:02}{day:02}_{hour:02}{min:02}{sec:02}")
+}
+
+/// Pure-Rust civil date/time breakdown from Unix epoch seconds (Howard Hinnant's algorithm).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn unix_secs_to_ymd_hms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let day_secs = (secs % 86_400) as u32;
+    let hour = day_secs / 3600;
+    let min = (day_secs % 3600) / 60;
+    let sec = day_secs % 60;
+
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32, hour, min, sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unix_secs_to_ymd_hms;
+
+    #[test]
+    fn unix_secs_calendar_conversion_matches_known_dates() {
+        assert_eq!(unix_secs_to_ymd_hms(0), (1970, 1, 1, 0, 0, 0));
+        // 2024-02-29 12:34:56 UTC (leap day)
+        assert_eq!(
+            unix_secs_to_ymd_hms(1_709_210_096),
+            (2024, 2, 29, 12, 34, 56)
+        );
+    }
 }

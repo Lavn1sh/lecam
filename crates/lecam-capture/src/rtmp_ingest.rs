@@ -39,10 +39,9 @@ use lecam_core::{
 };
 use parking_lot::Mutex;
 
-use crate::{
-    CaptureDevice, CaptureEvent, FrameSink, StreamHandle, network::monotonic_now,
-    phone_link::detect_lan_ipv4,
-};
+#[cfg(target_os = "linux")]
+use crate::phone_link::detect_lan_ipv4;
+use crate::{CaptureDevice, CaptureEvent, FrameSink, StreamHandle, network::monotonic_now};
 
 pub const RTMP_INGEST_DEVICE_ID: &str = "rtmp://ingest";
 const RTMP_HANDSHAKE_SIZE: usize = 1536;

@@ -815,7 +815,7 @@ impl CaptureDevice for MediaFoundationDevice {
             .name("lecam-mf-capture".to_owned())
             .spawn(move || {
                 let _ = ensure_mf_started();
-                let reader = send_reader.0;
+                let SendReader(reader) = send_reader;
                 let mut seq = 0u64;
                 while !stop_bg.load(Ordering::Acquire) {
                     let mut actual_idx = 0u32;
