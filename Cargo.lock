@@ -4316,7 +4316,7 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "lecam-ai"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -4330,7 +4330,7 @@ dependencies = [
 
 [[package]]
 name = "lecam-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4353,7 +4353,7 @@ dependencies = [
 
 [[package]]
 name = "lecam-capture"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "ashpd 0.14.3",
@@ -4378,7 +4378,7 @@ dependencies = [
 
 [[package]]
 name = "lecam-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4395,7 +4395,7 @@ dependencies = [
 
 [[package]]
 name = "lecam-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -4407,7 +4407,7 @@ dependencies = [
 
 [[package]]
 name = "lecam-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bitflags 2.13.2",
  "parking_lot",
@@ -4416,7 +4416,7 @@ dependencies = [
 
 [[package]]
 name = "lecam-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -4436,7 +4436,7 @@ dependencies = [
 
 [[package]]
 name = "lecam-gpu"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4454,7 +4454,7 @@ dependencies = [
 
 [[package]]
 name = "lecam-output"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arboard",

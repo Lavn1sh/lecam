@@ -61,6 +61,11 @@
     <binary>lecam-cli</binary>
   </provides>
   <releases>
+    <release version="0.3.1" date="2026-12-30">
+      <description>
+        <p>Cross-platform reliability release fixing Windows Media Foundation webcam startup (fresh IMFMediaSource lifecycle and stride unpacking), enabling hardware-accelerated DX12/Vulkan/Metal WGSL shader effects and split-compare/zebra overlays on Windows and macOS, adding pure-Rust self-signed HTTPS certificates for iPhone Safari and Android Wi-Fi Phone Link, adding a 1-click ADB installer inside Phone Link, and hardening macOS AVFoundation camera/mic permissions.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-30">
       <description>
         <p>First cross-platform release adding native Windows (Media Foundation capture/controls, WASAPI + RNNoise + IMFSinkWriter MP4 recording, user-mode DirectShow Virtual Camera DLL, Named Pipe IPC, Inno Setup installer and portable ZIP) and native macOS (AVFoundation capture/controls, ScreenCaptureKit desktop share, CoreAudio + RNNoise + VideoToolbox MP4 recording, zero-entitlement Syphon OBS sharing, and Apple Silicon .app/.dmg bundles) alongside Linux.</p>
