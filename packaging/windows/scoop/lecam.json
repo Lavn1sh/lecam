@@ -1,0 +1,31 @@
+{
+    "version": "0.2.0",
+    "description": "Native GPU-accelerated webcam studio with live WGSL shaders, AI background blur, RNNoise mic DSP, phone camera streaming, and virtual camera",
+    "homepage": "https://github.com/Lavn1sh/lecam",
+    "license": "GPL-3.0-or-later",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Lavn1sh/lecam/releases/download/v0.2.0/lecam-v0.2.0-windows-x86_64.zip",
+            "hash": "REPLACE_WITH_SHA256_FROM_RELEASE"
+        }
+    },
+    "bin": [
+        "lecam.exe",
+        "lecam-cli.exe"
+    ],
+    "shortcuts": [
+        [
+            "lecam.exe",
+            "LeCam"
+        ]
+    ],
+    "notes": "To enable LeCam Virtual Camera in Chrome/OBS/Discord, run register-vcam.bat as Administrator from the install folder.",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Lavn1sh/lecam/releases/download/v$version/lecam-v$version-windows-x86_64.zip"
+            }
+        }
+    }
+}

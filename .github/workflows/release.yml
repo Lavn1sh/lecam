@@ -1,4 +1,4 @@
-name: Release Linux Packages
+name: Release Packages
 
 on:
   push:
@@ -133,10 +133,87 @@ jobs:
           name: flatpak-bundle
           path: org.lecam.LeCam-x86_64.flatpak
 
+  windows-packages:
+    name: Build Windows portable ZIP & Inno Setup installer (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF.Substring(11)
+          } else {
+            $ver = "${{ inputs.version }}"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Configure MSVC developer toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install NASM for static libjpeg-turbo SIMD build
+        run: choco install nasm -y --no-progress
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries (lecam.exe & lecam-cli.exe)
+        run: cargo build --release --locked --bin lecam --bin lecam-cli
+
+      - name: Build Windows Virtual Camera COM DLL (lecam_vcam_win.dll)
+        shell: cmd
+        run: |
+          mkdir dist\win-stage
+          cl /std:c++17 /O2 /LD /EHsc /W3 /DUNICODE /D_UNICODE packaging\windows\vcam-dll\lecam_vcam_win.cpp /Fe:dist\win-stage\lecam_vcam_win.dll /link /DEF:packaging\windows\vcam-dll\lecam_vcam_win.def ole32.lib oleaut32.lib advapi32.lib strmiids.lib uuid.lib
+
+      - name: Stage Windows portable ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          Copy-Item target\release\lecam.exe dist\win-stage\lecam.exe
+          Copy-Item target\release\lecam-cli.exe dist\win-stage\lecam-cli.exe
+          Copy-Item packaging\windows\register-vcam.bat dist\win-stage\register-vcam.bat
+          Copy-Item packaging\windows\unregister-vcam.bat dist\win-stage\unregister-vcam.bat
+          Copy-Item LICENSE dist\win-stage\LICENSE
+          Compress-Archive -Path dist\win-stage\* -DestinationPath "dist\lecam-v$ver-windows-x86_64.zip" -Force
+
+      - name: Build Inno Setup installer (.exe)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=${{ steps.meta.outputs.version }}" packaging\windows\lecam.iss
+
+      - name: Generate Windows SHA256SUMS
+        shell: pwsh
+        run: |
+          Set-Location dist
+          Get-FileHash *.zip, *setup.exe -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)"
+          } | Out-File -Encoding ascii SHA256SUMS-windows.txt
+          Get-Content SHA256SUMS-windows.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/*.zip
+            dist/*setup.exe
+            dist/SHA256SUMS-windows.txt
+
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-packages, flatpak-bundle]
+    needs: [linux-packages, flatpak-bundle, windows-packages]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -153,4 +230,6 @@ jobs:
             release-assets/*.deb
             release-assets/*.rpm
             release-assets/*.tar.gz
-            release-assets/SHA256SUMS.txt
+            release-assets/*.zip
+            release-assets/*setup.exe
+            release-assets/SHA256SUMS*.txt

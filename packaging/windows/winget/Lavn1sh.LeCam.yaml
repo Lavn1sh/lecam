@@ -1,0 +1,19 @@
+# Winget manifest template for winget-pkgs submission
+PackageIdentifier: Lavn1sh.LeCam
+PackageVersion: 0.2.0
+PackageLocale: en-US
+Publisher: Lavn1sh
+PublisherUrl: https://github.com/Lavn1sh/lecam
+PackageName: LeCam
+PackageUrl: https://github.com/Lavn1sh/lecam
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/Lavn1sh/lecam/blob/main/LICENSE
+ShortDescription: Native GPU-accelerated webcam studio with WGSL shaders, AI background blur, RNNoise mic DSP, and virtual camera.
+InstallerType: inno
+Scope: machine
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Lavn1sh/lecam/releases/download/v0.2.0/lecam-v0.2.0-windows-x86_64-setup.exe
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE
+ManifestType: singleton
+ManifestVersion: 1.6.0

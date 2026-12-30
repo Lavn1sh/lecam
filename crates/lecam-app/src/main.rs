@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 extern crate gpui_kit as gpui;
 
 mod app;
@@ -27,7 +32,7 @@ use crate::{
 #[command(
     name = "lecam",
     version,
-    about = "Native GPU-accelerated Linux webcam studio"
+    about = "Native GPU-accelerated webcam studio"
 )]
 struct Args {
     /// Output machine-readable JSON for headless CLI subcommands
