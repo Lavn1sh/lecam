@@ -49,8 +49,9 @@ use lecam_gpu::{
 };
 use lecam_output::{
     GstRecorder, MicLevelMonitor, MicNoiseFilter, PipeWireNegotiatedFormat, PipeWireVirtualCam,
-    V4l2LoopbackSink, VideoRecordFrame, check_v4l2loopback_module, discover_v4l2loopback_devices,
-    enumerate_audio_sources, save_snapshot_bgra,
+    V4l2LoopbackSink, VideoRecordFrame, WindowsVirtualCam, check_v4l2loopback_module,
+    discover_v4l2loopback_devices, enumerate_audio_sources, is_windows_vcam_registered,
+    save_snapshot_bgra,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -477,6 +478,7 @@ struct EngineWorker {
     vcam_spec: VcamSpec,
     loopback_sink: Option<V4l2LoopbackSink>,
     pw_vcam: Option<PipeWireVirtualCam>,
+    win_vcam: Option<WindowsVirtualCam>,
     last_vcam_frame_at: Instant,
 
     // Per-second rolling stats
@@ -585,6 +587,7 @@ impl EngineWorker {
             vcam_spec,
             loopback_sink: None,
             pw_vcam: None,
+            win_vcam: None,
             last_vcam_frame_at: Instant::now(),
             stats_window_start: Instant::now(),
             captured_in_window: 0,
@@ -637,7 +640,10 @@ impl EngineWorker {
         }
 
         // Restore previously enabled virtual cameras on startup so browsers/OBS see them immediately.
-        if worker.vcam_spec.enable_v4l2loopback || worker.vcam_spec.enable_pipewire {
+        if worker.vcam_spec.enable_v4l2loopback
+            || worker.vcam_spec.enable_pipewire
+            || worker.vcam_spec.enable_native_vcam
+        {
             let saved_vcam = worker.vcam_spec.clone();
             worker.configure_virtual_cam(saved_vcam);
         }
@@ -690,6 +696,7 @@ impl EngineWorker {
         }
         self.loopback_sink = None;
         self.pw_vcam = None;
+        self.win_vcam = None;
         if let Some(mut srv) = self.phone_server.take() {
             srv.stop();
         }
@@ -1918,6 +1925,41 @@ impl EngineWorker {
             self.pw_vcam = None;
         }
 
+        // 3. Native Windows Virtual Camera (shared-memory publisher + DirectShow COM DLL)
+        if cfg!(target_os = "windows") && spec.enable_native_vcam {
+            let paused_img = spec
+                .paused_image_path
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty());
+            let target_dims = ((out_w & !1).clamp(16, 1920), (out_h & !1).clamp(16, 1080));
+            let needs_restart = self
+                .win_vcam
+                .as_ref()
+                .is_none_or(|w| w.dimensions() != target_dims);
+            if needs_restart {
+                self.win_vcam = None;
+                match WindowsVirtualCam::start(out_w, out_h, out_fps, paused_img) {
+                    Ok(vcam) => {
+                        self.last_vcam_frame_at = Instant::now();
+                        self.win_vcam = Some(vcam);
+                        if !is_windows_vcam_registered() {
+                            last_err = Some(
+                                "Streaming to shared memory, but lecam_vcam_win.dll is not registered yet. Run the LeCam installer or `regsvr32 lecam_vcam_win.dll` as Administrator."
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        last_err = Some(err.to_string());
+                    }
+                }
+            } else if let Some(vcam) = self.win_vcam.as_mut() {
+                vcam.set_paused_image(paused_img);
+            }
+        } else {
+            self.win_vcam = None;
+        }
+
         self.emit_vcam_state(last_err);
     }
 
@@ -1936,7 +1978,7 @@ impl EngineWorker {
                 .pw_vcam
                 .as_ref()
                 .is_some_and(PipeWireVirtualCam::is_alive),
-            native_vcam_active: false,
+            native_vcam_active: self.win_vcam.is_some(),
             native_vcam_label: if cfg!(target_os = "windows") {
                 "Windows Virtual Camera".to_owned()
             } else if cfg!(target_os = "macos") {
@@ -2054,8 +2096,9 @@ impl EngineWorker {
             PipeWireNegotiatedFormat::Idle,
             PipeWireVirtualCam::active_format,
         );
-        let need_vcam =
-            self.loopback_sink.is_some() || pw_active_fmt != PipeWireNegotiatedFormat::Idle;
+        let need_vcam = self.loopback_sink.is_some()
+            || pw_active_fmt != PipeWireNegotiatedFormat::Idle
+            || self.win_vcam.is_some();
 
         // When recording, always read back at the recorder's exact negotiated dimensions so
         // dynamic phone rotations or resolution changes never drop frames or yield 0-byte files.
@@ -2073,7 +2116,8 @@ impl EngineWorker {
                     self.loopback_sink
                         .as_ref()
                         .map(V4l2LoopbackSink::dimensions)
-                });
+                })
+                .or_else(|| self.win_vcam.as_ref().map(WindowsVirtualCam::dimensions));
             let (w, h) = active_vcam_dims.unwrap_or_else(|| {
                 (
                     self.vcam_spec.output_width.unwrap_or(frame.format.width) & !1,
@@ -2299,12 +2343,13 @@ impl EngineWorker {
         }
 
         let has_loopback = self.loopback_sink.is_some();
+        let has_win_vcam = self.win_vcam.is_some();
         let pw_fmt = self.pw_vcam.as_ref().filter(|p| p.is_alive()).map_or(
             PipeWireNegotiatedFormat::Idle,
             PipeWireVirtualCam::active_format,
         );
 
-        if has_loopback || pw_fmt != PipeWireNegotiatedFormat::Idle {
+        if has_loopback || has_win_vcam || pw_fmt != PipeWireNegotiatedFormat::Idle {
             let need_yuyv = has_loopback || pw_fmt == PipeWireNegotiatedFormat::Yuy2;
             if need_yuyv {
                 bgra_to_yuyv(bgra, width, height, &mut self.yuyv_scratch);
@@ -2320,6 +2365,10 @@ impl EngineWorker {
                 } else {
                     self.last_vcam_frame_at = Instant::now();
                 }
+            }
+            if let Some(wv) = self.win_vcam.as_mut() {
+                wv.push_bgra(bgra, width, height, paused);
+                self.last_vcam_frame_at = Instant::now();
             }
             if pw_fmt != PipeWireNegotiatedFormat::Idle
                 && let Some(pw) = &self.pw_vcam
@@ -2418,13 +2467,20 @@ impl EngineWorker {
             self.emit(Event::SnapshotCountdown(s));
         }
 
-        // 4. Keep feeding v4l2loopback with keep-alive frames whenever the camera is closed,
-        // paused, or switching modes so Google Meet / Chrome / Firefox never time out on /dev/video10.
+        // 4. Keep feeding v4l2loopback / Windows VCam with keep-alive frames whenever the camera is
+        // closed, paused, or switching modes so browsers and OBS never time out.
         if let Some(lb) = self.loopback_sink.as_mut()
             && (self.session.is_none()
                 || self.last_vcam_frame_at.elapsed() >= Duration::from_millis(200))
         {
             let _ = lb.write_keepalive(self.session.is_none() || self.vcam_spec.paused);
+            self.last_vcam_frame_at = Instant::now();
+        }
+        if let Some(wv) = self.win_vcam.as_mut()
+            && (self.session.is_none()
+                || self.last_vcam_frame_at.elapsed() >= Duration::from_millis(200))
+        {
+            wv.push_keepalive(self.session.is_none() || self.vcam_spec.paused);
             self.last_vcam_frame_at = Instant::now();
         }
 
@@ -2698,16 +2754,21 @@ impl EngineWorker {
                 })
             }
             IpcRequest::ToggleVcam => {
-                let any_on = self.vcam_spec.enable_pipewire || self.vcam_spec.enable_v4l2loopback;
+                let any_on = self.vcam_spec.enable_pipewire
+                    || self.vcam_spec.enable_v4l2loopback
+                    || self.vcam_spec.enable_native_vcam;
                 let mut next = self.vcam_spec.clone();
                 if any_on {
                     next.enable_pipewire = false;
                     next.enable_v4l2loopback = false;
-                } else {
+                    next.enable_native_vcam = false;
+                } else if cfg!(target_os = "linux") {
                     next.enable_pipewire = true;
                     if !discover_v4l2loopback_devices().is_empty() {
                         next.enable_v4l2loopback = true;
                     }
+                } else {
+                    next.enable_native_vcam = true;
                 }
                 self.configure_virtual_cam(next.clone());
                 self.emit(Event::VcamSpecSynced(next));
@@ -2718,7 +2779,9 @@ impl EngineWorker {
                 })
             }
             IpcRequest::VcamPause { paused } => {
-                let any_on = self.vcam_spec.enable_pipewire || self.vcam_spec.enable_v4l2loopback;
+                let any_on = self.vcam_spec.enable_pipewire
+                    || self.vcam_spec.enable_v4l2loopback
+                    || self.vcam_spec.enable_native_vcam;
                 if !any_on {
                     return IpcResponse::err("Virtual camera is not running");
                 }

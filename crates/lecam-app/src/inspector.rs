@@ -20,6 +20,8 @@ use lecam_core::{
 };
 use lecam_engine::Command;
 use lecam_output::rnnoise_available;
+#[cfg(target_os = "windows")]
+use lecam_output::{is_windows_vcam_registered, register_windows_vcam_dll};
 #[cfg(target_os = "linux")]
 use lecam_output::{
     load_v4l2loopback_via_pkexec, v4l2loopback_modprobe_command,
@@ -3266,7 +3268,7 @@ impl LeCamApp {
                             } else {
                                 "In OBS Studio, add a \"Syphon Client\" source and select \"LeCam\" for zero-copy Metal capture."
                             };
-                            el.child(
+                            let el = el.child(
                                 div()
                                     .p_2()
                                     .rounded_lg()
@@ -3276,7 +3278,38 @@ impl LeCamApp {
                                     .text_xs()
                                     .text_color(cx.theme().foreground)
                                     .child(guide),
-                            )
+                            );
+                            #[cfg(target_os = "windows")]
+                            let el = el.when(!is_windows_vcam_registered(), |d| {
+                                d.child(
+                                    div().h_flex().child(
+                                        Button::new("register-win-vcam-dll")
+                                            .xsmall()
+                                            .outline()
+                                            .label("Register Virtual Camera DLL")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                match register_windows_vcam_dll() {
+                                                    Ok(()) => {
+                                                        this.show_toast(
+                                                            "Registered LeCam Virtual Camera DLL"
+                                                                .to_owned(),
+                                                            false,
+                                                            cx,
+                                                        );
+                                                        this.engine.send(Command::SetVirtualCam(
+                                                            this.vcam_spec.clone(),
+                                                        ));
+                                                    }
+                                                    Err(err) => {
+                                                        this.show_toast(err.to_string(), true, cx);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                                )
+                            });
+                            el
                         }
                     }),
             )

@@ -1,0 +1,6 @@
+LIBRARY lecam_vcam_win
+EXPORTS
+    DllGetClassObject    PRIVATE
+    DllCanUnloadNow      PRIVATE
+    DllRegisterServer    PRIVATE
+    DllUnregisterServer  PRIVATE

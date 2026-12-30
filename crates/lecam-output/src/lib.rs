@@ -7,6 +7,7 @@ pub mod recorder_windows;
 pub mod snapshot;
 pub mod vcam_loopback;
 pub mod vcam_pipewire;
+pub mod vcam_windows;
 
 pub use dsp::{AudioNoiseGate, SharedNoiseFilterParams, rnnoise_available};
 pub use recorder::{
@@ -22,6 +23,7 @@ pub use vcam_loopback::{
     v4l2loopback_modprobe_command, v4l2loopback_persistent_config_snippet,
 };
 pub use vcam_pipewire::{PipeWireNegotiatedFormat, PipeWireVirtualCam};
+pub use vcam_windows::{WindowsVirtualCam, is_windows_vcam_registered, register_windows_vcam_dll};
 
 #[cfg(test)]
 mod tests {
