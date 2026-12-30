@@ -2,6 +2,8 @@
 
 pub mod dsp;
 pub mod recorder;
+#[cfg(target_os = "windows")]
+pub mod recorder_windows;
 pub mod snapshot;
 pub mod vcam_loopback;
 pub mod vcam_pipewire;

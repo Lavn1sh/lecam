@@ -517,6 +517,94 @@ fn coeff_for_ms(sample_rate: f32, ms: f32) -> f32 {
     (-1.0 / (sample_rate * (ms * 0.001).max(0.0001))).exp()
 }
 
+/// Computes the RMS level of interleaved `f32` audio samples in dBFS, clamped to `-60.0..=0.0`.
+pub fn compute_rms_dbfs(interleaved: &[f32]) -> f32 {
+    if interleaved.is_empty() {
+        return -60.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for &s in interleaved {
+        let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+        sum_sq += v * v;
+    }
+    let rms = (sum_sq / interleaved.len() as f64).sqrt();
+    if rms <= 1e-6 {
+        -60.0
+    } else {
+        (20.0 * rms.log10() as f32).clamp(-60.0, 0.0)
+    }
+}
+
+/// Converts arbitrary interleaved `f32` microphone audio (`src_rate`, `src_channels`) into
+/// 48 kHz interleaved stereo `f32` ready for `AudioNoiseGate` (pure-Rust RNNoise requires 48 kHz).
+pub fn resample_to_stereo_48k(
+    input_f32: &[f32],
+    src_rate: u32,
+    src_channels: usize,
+    out_stereo_48k: &mut Vec<f32>,
+) {
+    out_stereo_48k.clear();
+    let ch = src_channels.max(1);
+    let src_frames = input_f32.len() / ch;
+    if src_frames == 0 || src_rate == 0 {
+        return;
+    }
+
+    if src_rate == 48_000 {
+        out_stereo_48k.reserve(src_frames * 2);
+        for frame in input_f32.chunks_exact(ch) {
+            let l = frame[0];
+            let r = if ch >= 2 { frame[1] } else { l };
+            out_stereo_48k.push(l);
+            out_stereo_48k.push(r);
+        }
+        return;
+    }
+
+    let out_frames = ((src_frames as u64) * 48_000).div_ceil(u64::from(src_rate)) as usize;
+    out_stereo_48k.reserve(out_frames * 2);
+    let ratio = src_rate as f64 / 48_000.0;
+    let last_idx = src_frames.saturating_sub(1);
+
+    for i in 0..out_frames {
+        let pos = i as f64 * ratio;
+        let idx0 = (pos.floor() as usize).min(last_idx);
+        let idx1 = (idx0 + 1).min(last_idx);
+        let frac = (pos - idx0 as f64) as f32;
+
+        let l0 = input_f32[idx0 * ch];
+        let l1 = input_f32[idx1 * ch];
+        let r0 = if ch >= 2 {
+            input_f32[idx0 * ch + 1]
+        } else {
+            l0
+        };
+        let r1 = if ch >= 2 {
+            input_f32[idx1 * ch + 1]
+        } else {
+            l1
+        };
+
+        out_stereo_48k.push(l0 + (l1 - l0) * frac);
+        out_stereo_48k.push(r0 + (r1 - r0) * frac);
+    }
+}
+
+/// Converts interleaved `f32` audio (`-1.0..=1.0`) into packed little-endian signed 16-bit PCM bytes.
+pub fn stereo_f32_to_i16_le_bytes(interleaved: &[f32], out_bytes: &mut Vec<u8>) {
+    out_bytes.clear();
+    out_bytes.reserve(interleaved.len() * 2);
+    for &s in interleaved {
+        let clamped = if s.is_finite() {
+            s.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = (clamped * 32_767.0).round() as i16;
+        out_bytes.extend_from_slice(&q.to_le_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,5 +709,30 @@ mod tests {
             max_peak <= ceiling,
             "expected limiter to cap peaks at <= {ceiling:.4} (-1 dBFS), got {max_peak:.4}"
         );
+    }
+
+    #[test]
+    fn audio_resample_and_pcm_conversion_produce_clean_48k_stereo() {
+        // 44.1 kHz mono 440 Hz sine -> 48 kHz stereo f32 -> PCM16 bytes + RMS dBFS
+        let src_rate = 44_100u32;
+        let src_frames = 441usize; // 10 ms
+        let mono: Vec<f32> = (0..src_frames)
+            .map(|i| (2.0 * PI * 440.0 * (i as f32 / src_rate as f32)).sin() * 0.5)
+            .collect();
+        let mut stereo = Vec::new();
+        resample_to_stereo_48k(&mono, src_rate, 1, &mut stereo);
+        assert_eq!(stereo.len(), 480 * 2);
+        // L and R channels must match for mono upmix
+        assert!((stereo[20] - stereo[21]).abs() < 1e-6);
+
+        let rms_db = compute_rms_dbfs(&stereo);
+        assert!(
+            (-10.5..=-7.5).contains(&rms_db),
+            "0.5 amplitude sine should be around -9 dBFS, got {rms_db:.2}"
+        );
+
+        let mut pcm = Vec::new();
+        stereo_f32_to_i16_le_bytes(&stereo, &mut pcm);
+        assert_eq!(pcm.len(), stereo.len() * 2);
     }
 }

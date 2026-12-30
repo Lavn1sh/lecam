@@ -1,19 +1,17 @@
 //! Network camera capture backend (HTTP-MJPEG, RTSP, SRT) powered by GStreamer `appsink`.
 
-use std::time::Duration;
 #[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
-use anyhow::{Context, anyhow};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 #[cfg(target_os = "linux")]
 use gstreamer as gst;
 #[cfg(target_os = "linux")]
@@ -21,15 +19,12 @@ use gstreamer::prelude::*;
 #[cfg(target_os = "linux")]
 use gstreamer_app as gst_app;
 use lecam_core::{
-    BackendKind, ControlDesc, DeviceInfo, FormatCaps, Fraction, FrameFormat, FramePool,
-    NetworkCameraSpec, NetworkScheme, PixelFormat, SizeCaps, validate_network_stream_url,
+    BackendKind, ColorInfo, ControlDesc, DeviceInfo, FormatCaps, Fraction, Frame, FrameFormat,
+    FramePool, NetworkCameraSpec, NetworkScheme, PixelFormat, SizeCaps,
+    validate_network_stream_url,
 };
-#[cfg(target_os = "linux")]
-use lecam_core::{ColorInfo, Frame};
 
-#[cfg(target_os = "linux")]
-use crate::CaptureEvent;
-use crate::{CaptureDevice, FrameSink, StreamHandle};
+use crate::{CaptureDevice, CaptureEvent, FrameSink, StreamHandle};
 
 #[cfg(target_os = "linux")]
 static GST_INIT: OnceLock<Result<(), String>> = OnceLock::new();
@@ -250,12 +245,33 @@ impl CaptureDevice for NetworkCameraDevice {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn start(&mut self, _fmt: &FrameFormat, _sink: FrameSink) -> Result<StreamHandle> {
-        let _ = &self.pool;
-        bail!(
-            "Network RTSP/HTTP stream capture on {} is scheduled for the native media track",
-            std::env::consts::OS
-        )
+    fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle> {
+        let scheme = validate_network_stream_url(&self.spec.url)
+            .map_err(|e| anyhow!("Invalid stream URL: {e}"))?;
+        if scheme != NetworkScheme::HttpMjpeg || self.spec.url.starts_with("https://") {
+            bail!(
+                "Plain HTTP MJPEG streams (e.g. IP Webcam / DroidCam `http://.../video`) are supported natively on {}. Use Phone Link (QR/USB) for encrypted mobile streaming.",
+                std::env::consts::OS
+            );
+        }
+        let url = self.spec.url.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let pool = self.pool.clone();
+        let negotiated = *fmt;
+
+        let join = thread::Builder::new()
+            .name("lecam-http-mjpeg".to_owned())
+            .spawn(move || {
+                run_pure_rust_http_mjpeg_loop(url, stop_worker, pool, sink);
+            })
+            .context("failed spawning HTTP MJPEG capture thread")?;
+
+        Ok(StreamHandle::new(
+            negotiated,
+            move || stop.store(true, Ordering::Release),
+            join,
+        ))
     }
 }
 
@@ -383,11 +399,138 @@ fn run_network_capture_loop(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
     let deadline = Instant::now() + dur;
     while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Parses `http://host[:port]/path` into `(host_port, path_and_query)` for pure-Rust MJPEG streaming.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn parse_http_host_and_path(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = if authority.contains(':') {
+        authority.to_owned()
+    } else {
+        format!("{authority}:80")
+    };
+    Some((host_port, path.to_owned()))
+}
+
+/// Extracts complete JPEG frames (`0xFF 0xD8` .. `0xFF 0xD9`) from a streaming multipart MJPEG buffer.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn extract_next_jpeg_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let soi = buf.windows(2).position(|w| w == [0xFF, 0xD8])?;
+    if soi > 0 {
+        buf.drain(..soi);
+    }
+    let eoi_rel = buf[2..].windows(2).position(|w| w == [0xFF, 0xD9])?;
+    let end = 2 + eoi_rel + 2;
+    let frame = buf[..end].to_vec();
+    buf.drain(..end);
+    Some(frame)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_pure_rust_http_mjpeg_loop(
+    url: String,
+    stop: Arc<AtomicBool>,
+    pool: FramePool,
+    sink: FrameSink,
+) {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+    };
+
+    let Some((host_port, path)) = parse_http_host_and_path(&url) else {
+        sink(CaptureEvent::Error(format!(
+            "Invalid HTTP MJPEG URL: {url}"
+        )));
+        return;
+    };
+
+    let mut seq = 0u64;
+    let mut backoff_ms = 1000u64;
+    let mut reported_error = false;
+
+    while !stop.load(Ordering::Acquire) {
+        let mut stream = match TcpStream::connect(&host_port) {
+            Ok(s) => s,
+            Err(err) => {
+                if !reported_error {
+                    sink(CaptureEvent::Error(format!(
+                        "Could not connect to {host_port} ({err}) — retrying…"
+                    )));
+                    reported_error = true;
+                }
+                sleep_interruptible(&stop, Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(5000);
+                continue;
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: LeCam\r\nConnection: keep-alive\r\n\r\n"
+        );
+        if stream.write_all(req.as_bytes()).is_err() {
+            sleep_interruptible(&stop, Duration::from_millis(backoff_ms));
+            continue;
+        }
+
+        let mut acc = Vec::<u8>::with_capacity(256 * 1024);
+        let mut chunk = [0u8; 16 * 1024];
+        while !stop.load(Ordering::Acquire) {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    acc.extend_from_slice(&chunk[..n]);
+                    if acc.len() > 8 * 1024 * 1024 {
+                        acc.clear();
+                    }
+                    while let Some(jpeg) = extract_next_jpeg_frame(&mut acc) {
+                        let (w, h) = parse_jpeg_dimensions(&jpeg).unwrap_or((1280, 720));
+                        let data = pool.acquire_from_slice(&jpeg);
+                        seq = seq.wrapping_add(1);
+                        backoff_ms = 1000;
+                        reported_error = false;
+                        sink(CaptureEvent::Frame(Frame {
+                            format: FrameFormat {
+                                fourcc: PixelFormat::Mjpeg,
+                                width: w,
+                                height: h,
+                                interval: Fraction::from_fps(30),
+                                colorspace: ColorInfo::default(),
+                            },
+                            data,
+                            ts: crate::monotonic_now(),
+                            seq,
+                        }));
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        sleep_interruptible(&stop, Duration::from_millis(backoff_ms));
+        backoff_ms = (backoff_ms * 2).min(5000);
     }
 }
 
@@ -514,5 +657,24 @@ mod tests {
         assert_eq!(frame.format.fourcc, PixelFormat::Nv12);
         assert_eq!((frame.format.width, frame.format.height), (320, 240));
         assert_eq!(frame.data.len(), 320 * 240 * 3 / 2);
+    }
+
+    #[test]
+    fn pure_rust_mjpeg_url_and_frame_extraction_work() {
+        assert_eq!(
+            parse_http_host_and_path("http://192.168.1.42:8080/video?fps=30"),
+            Some(("192.168.1.42:8080".to_owned(), "/video?fps=30".to_owned()))
+        );
+        assert_eq!(
+            parse_http_host_and_path("http://cam.local"),
+            Some(("cam.local:80".to_owned(), "/".to_owned()))
+        );
+
+        let mut buf = b"--boundary\r\nContent-Type: image/jpeg\r\n\r\n".to_vec();
+        buf.extend_from_slice(&[0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
+        buf.extend_from_slice(b"\r\n--boundary\r\n");
+        let frame = extract_next_jpeg_frame(&mut buf).expect("jpeg frame");
+        assert_eq!(frame, vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
+        assert!(extract_next_jpeg_frame(&mut buf).is_none());
     }
 }
