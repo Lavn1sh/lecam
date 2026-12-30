@@ -61,6 +61,11 @@
     <binary>lecam-cli</binary>
   </provides>
   <releases>
+    <release version="0.3.3" date="2026-12-31">
+      <description>
+        <p>Fixed Windows and macOS IP camera pull streams with a full pure-Rust HTTP/HTTPS MJPEG client (HTTP/1.1 Transfer-Encoding: chunked decoding, multipart/x-mixed-replace Content-Length and boundary framing, EXIF-thumbnail-safe JPEG parsing, Basic Auth, redirects, and /shot.jpg polling) plus native RTSP-over-TCP H.264 streaming powered by Media Foundation MFT and Apple VideoToolbox.</p>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-12-31">
       <description>
         <p>Cross-platform recording, search, and streaming polish: native MP4 defaults on Windows and macOS (eliminating container switch warnings), shared wall-clock VFR RecordingClock fixing A/V playback speed sync across all platforms, Ctrl+K Quick Search auto-scrolling and highlighting to the exact setting or control, native RTMP H.264 push ingest on Windows (Media Foundation MFT) and macOS (Apple VideoToolbox), and an expanded README with Table of Contents.</p>
