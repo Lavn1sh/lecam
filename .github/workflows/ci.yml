@@ -13,7 +13,7 @@ jobs:
   check-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Linux multimedia, Wayland/X11, and packaging validators
         run: |
@@ -62,7 +62,7 @@ jobs:
     name: Windows compile & unit tests (x86_64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Configure MSVC developer toolchain
         uses: ilammy/msvc-dev-cmd@v1
@@ -91,7 +91,7 @@ jobs:
     name: macOS compile & unit tests (Apple Silicon)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install NASM & CMake for static libjpeg-turbo build
         run: brew install nasm cmake

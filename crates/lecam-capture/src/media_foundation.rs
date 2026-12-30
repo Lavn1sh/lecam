@@ -480,14 +480,14 @@ fn create_source_reader(
     }
 }
 
-fn unpack_strided_frame(
-    src: &[u8],
+fn unpack_strided_frame<'a>(
+    src: &'a [u8],
     pf: PixelFormat,
     width: u32,
     height: u32,
     default_stride: i32,
-    scratch: &mut Vec<u8>,
-) -> Option<&[u8]> {
+    scratch: &'a mut Vec<u8>,
+) -> Option<&'a [u8]> {
     if pf == PixelFormat::Mjpeg || default_stride == 0 {
         return Some(src);
     }

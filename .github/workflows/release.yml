@@ -23,7 +23,7 @@ jobs:
     name: Build tarball, .deb, and .rpm (x86_64)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Resolve release version
         id: meta
@@ -112,7 +112,7 @@ jobs:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
       options: --privileged
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Generate offline cargo-sources.json from Cargo.lock
         run: |
@@ -137,7 +137,7 @@ jobs:
     name: Build Windows portable ZIP & Inno Setup installer (x86_64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Resolve release version
         id: meta
@@ -214,7 +214,7 @@ jobs:
     name: Build macOS .app & .dmg (Apple Silicon arm64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Resolve release version
         id: meta
