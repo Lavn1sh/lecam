@@ -255,23 +255,25 @@ impl WasapiCaptureSession {
             bail!("WASAPI GetMixFormat returned null");
         }
 
-        let wf: WAVEFORMATEX = unsafe { *mix_ptr };
+        let wf: WAVEFORMATEX = unsafe { std::ptr::read_unaligned(mix_ptr) };
+        let format_tag = wf.wFormatTag;
+        let bits_per_sample = wf.wBitsPerSample;
         let sample_rate = wf.nSamplesPerSec.max(8000);
         let channels = (wf.nChannels as usize).max(1);
-        let is_float = if wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
+        let is_float = if format_tag == WAVE_FORMAT_IEEE_FLOAT {
             true
-        } else if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
-            let ext = unsafe { &*(mix_ptr as *const WAVEFORMATEXTENSIBLE) };
-            let sub = ext.SubFormat;
+        } else if format_tag == WAVE_FORMAT_EXTENSIBLE {
+            let ext = unsafe { std::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE) };
+            let sub = { ext.SubFormat };
             sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-        } else if wf.wFormatTag == WAVE_FORMAT_PCM {
+        } else if format_tag == WAVE_FORMAT_PCM {
             false
         } else {
-            wf.wBitsPerSample == 32
+            bits_per_sample == 32
         };
-        let sample_fmt = if is_float && wf.wBitsPerSample == 32 {
+        let sample_fmt = if is_float && bits_per_sample == 32 {
             WasapiSampleFmt::Float32
-        } else if wf.wBitsPerSample == 16 {
+        } else if bits_per_sample == 16 {
             WasapiSampleFmt::Int16
         } else {
             unsafe {
@@ -279,8 +281,8 @@ impl WasapiCaptureSession {
             }
             bail!(
                 "Unsupported WASAPI mix format: tag={} bits={} rate={} ch={}",
-                wf.wFormatTag,
-                wf.wBitsPerSample,
+                format_tag,
+                bits_per_sample,
                 sample_rate,
                 channels
             );
