@@ -4,8 +4,10 @@
 //!   OBS Studio's built-in **Syphon Client** source with `$0` paid Apple entitlements.
 //! - Simultaneously supports custom & default privacy slates when paused.
 
+#[cfg(not(target_os = "macos"))]
 use std::path::Path;
 
+#[cfg(not(target_os = "macos"))]
 use anyhow::Result;
 
 #[cfg(target_os = "macos")]

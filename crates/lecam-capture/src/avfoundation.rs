@@ -407,7 +407,7 @@ impl CaptureDevice for AvFoundationDevice {
 
     fn get_control(&self, id: u32) -> Result<i64> {
         let uid_c = CString::new(self.info.path.as_str()).context("invalid device UID")?;
-        let mut out = Vec::new();
+        let mut out: Vec<ControlDesc> = Vec::new();
         unsafe {
             lecam_avf_enumerate_controls(
                 uid_c.as_ptr(),

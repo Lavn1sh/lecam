@@ -98,7 +98,7 @@ extern "C" fn on_mic_info(
 }
 
 pub fn enumerate_coreaudio_microphones() -> Vec<AudioSourceInfo> {
-    let mut out = Vec::new();
+    let mut out: Vec<AudioSourceInfo> = Vec::new();
     unsafe {
         lecam_macos_enumerate_mics(on_mic_info, (&raw mut out).cast::<c_void>());
     }
