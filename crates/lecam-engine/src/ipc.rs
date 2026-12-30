@@ -2,9 +2,11 @@
 //! (Stream Deck, Hyprland/Sway keybinds, Waybar modules, PowerShell/AutoHotkey, shell scripts).
 //!
 //! - **Linux & macOS (`cfg(unix)`)**: User-private `0600` Unix domain socket.
-//! - **Windows (`cfg(not(unix))`)**: Named Pipe seam (`\\.\pipe\lecam-ctl`, Track 1 Sprint W1).
+//! - **Windows (`cfg(target_os = "windows")`)**: Local-only Named Pipe (`\\.\pipe\lecam-ctl`).
 
-use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(unix)]
 use std::{
     fs,
@@ -23,12 +25,15 @@ use std::{
 
 #[cfg(unix)]
 use anyhow::Context;
+#[cfg(not(target_os = "windows"))]
 use anyhow::{Result, bail};
+#[cfg(not(target_os = "windows"))]
 use crossbeam_channel::Sender;
 #[cfg(unix)]
 use crossbeam_channel::bounded;
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_os = "windows"))]
 use crate::Command;
 
 /// Resolves the canonical per-user IPC endpoint path.
@@ -313,15 +318,291 @@ pub fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcRespo
     serde_json::from_str(line.trim()).context("Failed decoding LeCam IPC response JSON")
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+mod win_pipe {
+    use std::{
+        ffi::OsStr,
+        os::windows::ffi::OsStrExt,
+        path::{Path, PathBuf},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
+
+    use anyhow::{Context, Result, bail};
+    use crossbeam_channel::{Sender, bounded};
+    use windows::{
+        Win32::{
+            Foundation::{
+                CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError,
+                HANDLE, INVALID_HANDLE_VALUE,
+            },
+            Storage::FileSystem::{
+                CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, FlushFileBuffers,
+                OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+            },
+            System::Pipes::{
+                ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    use super::{IpcRequest, IpcResponse};
+    use crate::Command;
+
+    fn to_pipe_name(path: &Path) -> String {
+        let s = path.to_string_lossy();
+        if s.starts_with(r"\\.\pipe\") {
+            s.into_owned()
+        } else {
+            let safe: String = s
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            format!(r"\\.\pipe\lecam-{safe}")
+        }
+    }
+
+    fn widen(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub struct IpcServer {
+        socket_path: PathBuf,
+        pipe_name: String,
+        stop_flag: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl IpcServer {
+        pub fn start(socket_path: PathBuf, cmd_tx: Sender<Command>) -> Result<Self> {
+            let pipe_name = to_pipe_name(&socket_path);
+            let pipe_w = widen(&pipe_name);
+            let first = create_pipe_instance(&pipe_w)?;
+
+            // Send raw handle value into the accept thread (Win32 HANDLEs are process-wide).
+            let first_raw = first.0 as usize;
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop_flag);
+            let name_bg = pipe_name.clone();
+
+            let join = thread::Builder::new()
+                .name("lecam-ipc-pipe".to_owned())
+                .spawn(move || {
+                    tracing::info!("Windows Named Pipe IPC listening on {name_bg}");
+                    let pipe_w = widen(&name_bg);
+                    let mut current = HANDLE(first_raw as *mut _);
+                    loop {
+                        let connected = unsafe { ConnectNamedPipe(current, None) };
+                        let ok =
+                            connected.is_ok() || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+
+                        if stop_bg.load(Ordering::Acquire) {
+                            unsafe {
+                                let _ = DisconnectNamedPipe(current);
+                                let _ = CloseHandle(current);
+                            }
+                            break;
+                        }
+
+                        if ok {
+                            handle_pipe_client(current, &cmd_tx);
+                        }
+                        unsafe {
+                            let _ = DisconnectNamedPipe(current);
+                            let _ = CloseHandle(current);
+                        }
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match create_pipe_instance(&pipe_w) {
+                            Ok(next) => current = next,
+                            Err(err) => {
+                                tracing::warn!("Failed recreating Windows IPC pipe: {err}");
+                                thread::sleep(Duration::from_millis(100));
+                                match create_pipe_instance(&pipe_w) {
+                                    Ok(next) => current = next,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                })
+                .context("failed spawning Windows IPC pipe thread")?;
+
+            Ok(Self {
+                socket_path,
+                pipe_name,
+                stop_flag,
+                join: Some(join),
+            })
+        }
+
+        pub fn socket_path(&self) -> &Path {
+            &self.socket_path
+        }
+    }
+
+    impl Drop for IpcServer {
+        fn drop(&mut self) {
+            self.stop_flag.store(true, Ordering::Release);
+            // Wake blocking ConnectNamedPipe cleanly by opening and closing a dummy client handle.
+            let w = widen(&self.pipe_name);
+            if let Ok(h) = unsafe {
+                CreateFileW(
+                    PCWSTR(w.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_MODE(0),
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    None,
+                )
+            } && h != INVALID_HANDLE_VALUE
+            {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn create_pipe_instance(pipe_w: &[u16]) -> Result<HANDLE> {
+        let h = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(pipe_w.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                4,
+                8192,
+                8192,
+                2000,
+                None,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            bail!("CreateNamedPipeW failed: {:?}", unsafe { GetLastError() });
+        }
+        Ok(h)
+    }
+
+    fn read_line_from_handle(h: HANDLE) -> Result<String> {
+        let mut out = Vec::with_capacity(256);
+        let mut chunk = [0u8; 512];
+        loop {
+            let mut n = 0u32;
+            let res = unsafe { ReadFile(h, Some(&mut chunk), Some(&mut n), None) };
+            if n > 0 {
+                out.extend_from_slice(&chunk[..n as usize]);
+                if out.contains(&b'\n') || out.len() >= 64 * 1024 {
+                    break;
+                }
+            }
+            if res.is_err() || n == 0 {
+                break;
+            }
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn handle_pipe_client(h: HANDLE, cmd_tx: &Sender<Command>) {
+        let line = match read_line_from_handle(h) {
+            Ok(s) if !s.trim().is_empty() => s,
+            _ => return,
+        };
+        let response = match serde_json::from_str::<IpcRequest>(line.trim()) {
+            Ok(req) => {
+                let (reply_tx, reply_rx) = bounded::<IpcResponse>(1);
+                if cmd_tx.send(Command::IpcRequest { req, reply_tx }).is_err() {
+                    IpcResponse::err("LeCam engine is shutting down")
+                } else {
+                    reply_rx
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap_or_else(|_| IpcResponse::err("Timed out waiting for LeCam engine"))
+                }
+            }
+            Err(err) => IpcResponse::err(format!("Invalid IPC request JSON: {err}")),
+        };
+        if let Ok(mut json) = serde_json::to_string(&response) {
+            json.push('\n');
+            let mut written = 0u32;
+            let _ = unsafe { WriteFile(h, Some(json.as_bytes()), Some(&mut written), None) };
+            let _ = unsafe { FlushFileBuffers(h) };
+        }
+    }
+
+    pub fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse> {
+        let pipe_name = to_pipe_name(socket_path);
+        let pipe_w = widen(&pipe_name);
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(pipe_w.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }
+        .with_context(|| {
+            format!("Could not connect to LeCam Named Pipe at {pipe_name} (is LeCam running?)")
+        })?;
+        if h == INVALID_HANDLE_VALUE {
+            bail!("Could not connect to LeCam Named Pipe at {pipe_name}");
+        }
+
+        let mut payload = serde_json::to_string(req)?;
+        payload.push('\n');
+        let mut written = 0u32;
+        let write_res = unsafe { WriteFile(h, Some(payload.as_bytes()), Some(&mut written), None) };
+        if let Err(err) = write_res {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            bail!("Failed writing to LeCam Named Pipe: {err}");
+        }
+        let line = read_line_from_handle(h);
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        let line = line?;
+        if line.trim().is_empty() {
+            bail!("LeCam closed Named Pipe without a response");
+        }
+        serde_json::from_str(line.trim()).context("Failed decoding LeCam IPC response JSON")
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win_pipe::{IpcServer, send_ipc_request};
+
+#[cfg(not(any(unix, target_os = "windows")))]
 pub struct IpcServer {
     socket_path: PathBuf,
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "windows")))]
 impl IpcServer {
     pub fn start(_socket_path: PathBuf, _cmd_tx: Sender<Command>) -> Result<Self> {
-        bail!("Windows Named Pipe IPC server is scheduled for Sprint W1")
+        bail!("IPC server is unsupported on this target")
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -329,7 +610,7 @@ impl IpcServer {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "windows")))]
 pub fn send_ipc_request(_socket_path: &Path, _req: &IpcRequest) -> Result<IpcResponse> {
-    bail!("Windows Named Pipe IPC client is scheduled for Sprint W1")
+    bail!("IPC client is unsupported on this target")
 }

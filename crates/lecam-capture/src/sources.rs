@@ -391,10 +391,10 @@ impl CaptureDevice for VideoFileDevice {
     }
 }
 
-/// Screen / Window Capture (Linux: `xdg-desktop-portal` + PipeWire; Windows: WGC; macOS: ScreenCaptureKit).
+/// Screen / Window Capture (Linux: `xdg-desktop-portal` + PipeWire; Windows: Win32 Desktop Capture; macOS: ScreenCaptureKit).
 pub struct ScreenCastDevice {
     info: DeviceInfo,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     pool: FramePool,
 }
 
@@ -475,13 +475,144 @@ impl CaptureDevice for ScreenCastDevice {
         ))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let pool = self.pool.clone();
+        let negotiated = *fmt;
+
+        let join = thread::Builder::new()
+            .name("lecam-win-screen".to_owned())
+            .spawn(move || {
+                if let Err(err) = run_windows_desktop_capture(stop_worker, pool, &sink) {
+                    sink(CaptureEvent::Error(format!(
+                        "Windows screen capture: {err}"
+                    )));
+                }
+            })
+            .context("failed spawning Windows screen capture thread")?;
+
+        Ok(StreamHandle::new(
+            negotiated,
+            move || stop.store(true, Ordering::Release),
+            join,
+        ))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     fn start(&mut self, _fmt: &FrameFormat, _sink: FrameSink) -> Result<StreamHandle> {
         bail!(
-            "Screen / Window capture on {} is scheduled for Sprint W1 (WGC) / M1 (ScreenCaptureKit)",
+            "Screen / Window capture on {} is scheduled for Sprint M1 (ScreenCaptureKit)",
             std::env::consts::OS
         )
     }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_desktop_capture(
+    stop: Arc<AtomicBool>,
+    pool: FramePool,
+    sink: &FrameSink,
+) -> Result<()> {
+    use std::ffi::c_void;
+    use windows::Win32::{
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+            ReleaseDC, SRCCOPY, SelectObject,
+        },
+        UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
+    };
+
+    let raw_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(16) as u32;
+    let raw_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(16) as u32;
+    let w = (raw_w & !1).max(16);
+    let h = (raw_h & !1).max(16);
+
+    let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.is_invalid() {
+        bail!("GetDC(desktop) failed");
+    }
+    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    let bmp = unsafe { CreateCompatibleBitmap(screen_dc, w as i32, h as i32) };
+    let old_obj = unsafe { SelectObject(mem_dc, bmp.into()) };
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let mut seq = 0u64;
+    let frame_period = Duration::from_millis(33);
+
+    while !stop.load(Ordering::Acquire) {
+        let t0 = std::time::Instant::now();
+        let ok = unsafe {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                Some(screen_dc),
+                0,
+                0,
+                SRCCOPY,
+            )
+        }
+        .is_ok();
+        if ok {
+            let lines = unsafe {
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    h,
+                    Some(bgra.as_mut_ptr() as *mut c_void),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            if lines > 0 {
+                // Emit top-down 32-bit BGRA directly into the GPU shader pipeline.
+                let data = pool.acquire_from_slice(&bgra);
+                seq = seq.wrapping_add(1);
+                sink(CaptureEvent::Frame(Frame {
+                    format: FrameFormat {
+                        fourcc: PixelFormat::Bgra,
+                        width: w,
+                        height: h,
+                        interval: Fraction::from_fps(30),
+                        colorspace: ColorInfo::default(),
+                    },
+                    data,
+                    ts: monotonic_now(),
+                    seq,
+                }));
+            }
+        }
+        if let Some(rem) = frame_period.checked_sub(t0.elapsed()) {
+            thread::sleep(rem);
+        }
+    }
+
+    unsafe {
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

@@ -1,5 +1,7 @@
 //! Camera capture backends and hotplug monitoring for LeCam.
 
+#[cfg(target_os = "windows")]
+pub mod media_foundation;
 pub mod network;
 pub mod phone_link;
 #[cfg(target_os = "linux")]
@@ -20,7 +22,7 @@ use std::{
 };
 
 use anyhow::Result;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use anyhow::bail;
 use crossbeam_channel::Receiver;
 use lecam_core::{
@@ -35,6 +37,23 @@ pub fn monotonic_now() -> Duration {
     EPOCH.get_or_init(Instant::now).elapsed()
 }
 
+/// Parses USB VID/PID hex pairs from a Windows Media Foundation symbolic link
+/// (e.g. `\\?\usb#vid_046d&pid_085c&mi_00#...`).
+pub fn parse_usb_vid_pid_from_symlink(symlink: &str) -> (Option<u16>, Option<u16>) {
+    let lower = symlink.to_ascii_lowercase();
+    let vid = lower
+        .find("vid_")
+        .and_then(|i| lower.get(i + 4..i + 8))
+        .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+    let pid = lower
+        .find("pid_")
+        .and_then(|i| lower.get(i + 4..i + 8))
+        .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+    (vid, pid)
+}
+
+#[cfg(target_os = "windows")]
+pub use media_foundation::{MediaFoundationBackend, MediaFoundationDevice};
 pub use network::{NetworkCameraDevice, device_info_for_network};
 pub use phone_link::{
     PHONE_LINK_DEVICE_ID, PhoneLinkDevice, PhoneLinkHub, PhoneLinkServer, is_adb_available,
@@ -127,10 +146,10 @@ pub trait CaptureDevice: Send {
     fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle>;
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 struct StubPlatformBackend;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 impl CaptureBackend for StubPlatformBackend {
     fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
         Ok(Vec::new())
@@ -153,7 +172,11 @@ fn default_platform_backend() -> Box<dyn CaptureBackend> {
     {
         Box::new(V4l2Backend::new())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(MediaFoundationBackend::new())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Box::new(StubPlatformBackend)
     }
@@ -326,6 +349,19 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(80));
         handle.stop();
         assert!(count.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn parses_windows_usb_vid_pid_symlinks() {
+        let symlink = r"\\?\usb#vid_046d&pid_085c&mi_00#7&1a2b3c4d&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
+        assert_eq!(
+            parse_usb_vid_pid_from_symlink(symlink),
+            (Some(0x046d), Some(0x085c))
+        );
+        assert_eq!(
+            parse_usb_vid_pid_from_symlink(r"\\?\root#media#0000"),
+            (None, None)
+        );
     }
 
     #[cfg(target_os = "linux")]

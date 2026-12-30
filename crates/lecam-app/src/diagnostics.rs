@@ -176,7 +176,7 @@ pub fn build_diagnostic_report(
          - **Audio denoiser:** {}\n\
          - **Video encoders:** {}\n\
          - **Audio encoders:** {}\n\
-         - **Virtual camera:** PipeWire={}, V4L2={}, loopback_module_installed={}, nodes={}\n\
+         - **Virtual camera:** PipeWire={}, V4L2={}, Native={}, loopback_module_installed={}, nodes={}\n\
          - **Log file:** {}\n\n\
          ### Recent Log Tail\n\
          ```text\n\
@@ -198,6 +198,7 @@ pub fn build_diagnostic_report(
         aud_list,
         vcam_state.pipewire_active,
         vcam_state.loopback_active.as_deref().unwrap_or("off"),
+        vcam_state.native_vcam_active,
         loopback.installed,
         vcam_state.available_loopbacks.len(),
         log_path.display(),

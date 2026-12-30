@@ -1491,15 +1491,22 @@ impl LeCamApp {
     }
 
     pub(crate) fn toggle_quick_vcam_public(&mut self, cx: &mut Context<Self>) {
-        let any_on = self.vcam_spec.enable_pipewire || self.vcam_spec.enable_v4l2loopback;
-        if any_on {
-            self.vcam_spec.enable_pipewire = false;
-            self.vcam_spec.enable_v4l2loopback = false;
-        } else {
-            self.vcam_spec.enable_pipewire = true;
-            if !self.vcam_state.available_loopbacks.is_empty() {
-                self.vcam_spec.enable_v4l2loopback = true;
+        #[cfg(target_os = "linux")]
+        {
+            let any_on = self.vcam_spec.enable_pipewire || self.vcam_spec.enable_v4l2loopback;
+            if any_on {
+                self.vcam_spec.enable_pipewire = false;
+                self.vcam_spec.enable_v4l2loopback = false;
+            } else {
+                self.vcam_spec.enable_pipewire = true;
+                if !self.vcam_state.available_loopbacks.is_empty() {
+                    self.vcam_spec.enable_v4l2loopback = true;
+                }
             }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.vcam_spec.enable_native_vcam = !self.vcam_spec.enable_native_vcam;
         }
         self.engine
             .send(Command::SetVirtualCam(self.vcam_spec.clone()));
@@ -1839,7 +1846,9 @@ impl LeCamApp {
                 self.request_enable_auto_frame(next, cx);
             }
             CustomShortcutTarget::ToggleVcamPause => {
-                let any_vcam = self.vcam_spec.enable_pipewire || self.vcam_spec.enable_v4l2loopback;
+                let any_vcam = self.vcam_spec.enable_pipewire
+                    || self.vcam_spec.enable_v4l2loopback
+                    || self.vcam_spec.enable_native_vcam;
                 if !any_vcam {
                     self.show_toast(
                         "Start Virtual Camera first to pause feed".to_owned(),
@@ -1971,8 +1980,7 @@ impl LeCamApp {
         }
 
         let recording_active = matches!(self.recording_state, RecordingState::Active { .. });
-        let vcam_active =
-            self.vcam_state.loopback_active.is_some() || self.vcam_state.pipewire_active;
+        let vcam_active = self.vcam_state.any_active();
 
         if recording_active {
             self.close_prompt_open = true;
@@ -1998,8 +2006,7 @@ impl LeCamApp {
         let border = cx.theme().border;
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
-        let vcam_active =
-            self.vcam_state.loopback_active.is_some() || self.vcam_state.pipewire_active;
+        let vcam_active = self.vcam_state.any_active();
         let title = if vcam_active {
             "Recording & virtual camera are active"
         } else {
@@ -2124,7 +2131,7 @@ impl LeCamApp {
 
         let active_dev_id = self.active_device.as_ref().map(|d| d.id.clone());
         let cam_connected = self.active_device.is_some();
-        let vcam_any = self.vcam_state.pipewire_active || self.vcam_state.loopback_active.is_some();
+        let vcam_any = self.vcam_state.any_active();
 
         let rec_badge = match &self.recording_state {
             RecordingState::Active {
@@ -2449,7 +2456,7 @@ impl LeCamApp {
             self.recording_state,
             RecordingState::Active { paused: true, .. }
         );
-        let vcam_any = self.vcam_state.pipewire_active || self.vcam_state.loopback_active.is_some();
+        let vcam_any = self.vcam_state.any_active();
         let cam_connected = self.active_device.is_some();
 
         let hud_txt = format!(
@@ -3326,8 +3333,7 @@ impl LeCamApp {
             .active_format
             .map_or_else(|| "Camera disconnected".to_owned(), |f| f.to_string());
 
-        let vcam_active =
-            self.vcam_state.pipewire_active || self.vcam_state.loopback_active.is_some();
+        let vcam_active = self.vcam_state.any_active();
 
         let rec_summary = match &self.recording_state {
             RecordingState::Idle => "Ready".to_owned(),

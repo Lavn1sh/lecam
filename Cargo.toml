@@ -69,6 +69,7 @@ tract-onnx = { version = "0.23", default-features = false }
 turbojpeg = { version = "1.6", default-features = false, features = ["cmake", "pkg-config"] }
 udev = "0.9"
 wgpu = "=31.0.1"
+windows = { version = "0.62", default-features = false }
 zune-jpeg = "0.5"
 
 [workspace.lints.rust]

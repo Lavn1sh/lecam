@@ -3059,4 +3059,41 @@ mod tests {
         assert!(!sock_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ipc_named_pipe_round_trip() {
+        let dir = std::env::temp_dir().join(format!("lecam-win-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::at_dir(&dir).expect("config store");
+        let pipe_path = PathBuf::from(format!(r"\\.\pipe\lecam-test-{}", std::process::id()));
+
+        let engine = EngineHandle::spawn(EngineOptions {
+            include_synthetic_camera: true,
+            config_store: Some(store),
+            initial_gpu: None,
+            auto_open_first_device: false,
+            persist_settings: false,
+            enable_ipc: true,
+            ipc_socket_path: Some(pipe_path.clone()),
+        })
+        .expect("spawn engine with Named Pipe IPC");
+
+        engine.send(Command::OpenDevice(DeviceId::new(SYNTHETIC_DEVICE_ID)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Event::Opened(_)) = engine.events().recv_timeout(Duration::from_millis(150)) {
+                break;
+            }
+        }
+
+        let st_resp = send_ipc_request(&pipe_path, &IpcRequest::Status).expect("status pipe ipc");
+        assert!(st_resp.ok);
+        let st = st_resp.status.expect("status payload");
+        assert!(st.camera_connected);
+        assert_eq!(st.device_id.as_deref(), Some(SYNTHETIC_DEVICE_ID));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

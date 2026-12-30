@@ -226,15 +226,20 @@ impl LeCamApp {
         });
         items.push(SearchItem {
             title: "Toggle Virtual Camera".to_owned(),
-            subtitle: "Start or stop PipeWire / V4L2 virtual camera for OBS, Meet, Discord"
-                .to_owned(),
+            subtitle: if cfg!(target_os = "linux") {
+                "Start or stop PipeWire / V4L2 virtual camera for OBS, Meet, Discord"
+            } else if cfg!(target_os = "windows") {
+                "Start or stop Windows virtual camera for OBS, Chrome, Zoom, Teams"
+            } else {
+                "Start or stop Syphon virtual camera for OBS Studio"
+            }
+            .to_owned(),
             category: "Action",
-            keywords: "vcam virtual webcam obs meet zoom discord pipewire loopback".to_owned(),
+            keywords: "vcam virtual webcam obs meet zoom discord pipewire loopback syphon"
+                .to_owned(),
             icon: IconName::Radio,
             shortcut_action: Some("vcam"),
-            active_badge: (self.vcam_state.pipewire_active
-                || self.vcam_state.loopback_active.is_some())
-            .then_some("Live"),
+            active_badge: self.vcam_state.any_active().then_some("Live"),
             target: SearchTarget::ActionToggleVcam,
         });
         items.push(SearchItem {

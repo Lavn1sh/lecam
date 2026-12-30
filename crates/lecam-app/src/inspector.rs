@@ -19,8 +19,10 @@ use lecam_core::{
     RecordingState, SnapshotFormat, TrackingSpeed, VideoCodecPref,
 };
 use lecam_engine::Command;
+use lecam_output::rnnoise_available;
+#[cfg(target_os = "linux")]
 use lecam_output::{
-    load_v4l2loopback_via_pkexec, rnnoise_available, v4l2loopback_modprobe_command,
+    load_v4l2loopback_via_pkexec, v4l2loopback_modprobe_command,
     v4l2loopback_persistent_config_snippet,
 };
 
@@ -2598,15 +2600,11 @@ impl LeCamApp {
         let danger = cx.theme().danger;
 
         // 1. Virtual Camera card
-        let pw_on = self.vcam_spec.enable_pipewire;
-        let pw_live = self.vcam_state.pipewire_active;
-        let lb_on = self.vcam_spec.enable_v4l2loopback;
-        let vcam_any_enabled = pw_on || lb_on;
+        #[cfg(target_os = "linux")]
+        let vcam_any_enabled = self.vcam_spec.enable_pipewire || self.vcam_spec.enable_v4l2loopback;
+        #[cfg(not(target_os = "linux"))]
+        let vcam_any_enabled = self.vcam_spec.enable_native_vcam;
         let vcam_paused = self.vcam_spec.paused;
-        let loopbacks = self.vcam_state.available_loopbacks.clone();
-        let lb_mod_installed = self.vcam_state.loopback_module_installed;
-        let kernel_rel = self.vcam_state.kernel_release.clone();
-        let install_cmd = self.vcam_state.loopback_install_hint.clone();
 
         let res_presets: &[(Option<(u32, u32)>, &str)] = &[
             (None, "Match"),
@@ -2656,8 +2654,169 @@ impl LeCamApp {
             .collect();
 
         let vcam_adv_open = self.show_vcam_advanced;
-        let vcam_card = section_card(cx, "Virtual camera")
-            .child(
+        let mut vcam_card = section_card(cx, "Virtual camera");
+
+        #[cfg(target_os = "linux")]
+        {
+            let pw_on = self.vcam_spec.enable_pipewire;
+            let pw_live = self.vcam_state.pipewire_active;
+            let lb_on = self.vcam_spec.enable_v4l2loopback;
+            let loopbacks = self.vcam_state.available_loopbacks.clone();
+            let lb_mod_installed = self.vcam_state.loopback_module_installed;
+
+            vcam_card = vcam_card
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div().text_xs().font_medium().child("PipeWire camera"),
+                                        )
+                                        .child(info_tip(
+                                            "info-vcam-pw",
+                                            "Publishes 'LeCam Virtual Camera' directly over PipeWire with zero kernel module needed. Works natively in OBS Studio and PipeWire-enabled browsers.",
+                                        ))
+                                        .when(pw_live, |d| {
+                                            d.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(success.opacity(0.16))
+                                                    .text_color(success)
+                                                    .text_xs()
+                                                    .child("Live"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("OBS PipeWire Camera & supported browsers"),
+                                ),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Switch::new("vcam-pw-sw")
+                                    .checked(pw_on)
+                                    .accessibility_label("PipeWire virtual camera")
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.vcam_spec.enable_pipewire = *checked;
+                                        this.engine
+                                            .send(Command::SetVirtualCam(this.vcam_spec.clone()));
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt_0p5()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().text_xs().font_medium().child("V4L2 loopback"))
+                                        .child(info_tip(
+                                            "info-vcam-lb",
+                                            "Writes to a /dev/videoX virtual device via the v4l2loopback kernel module for universal compatibility with Google Meet, Chrome, Zen, and Discord.",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Google Meet, Chrome, Zen & Discord"),
+                                ),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Switch::new("vcam-lb-sw")
+                                    .checked(lb_on)
+                                    .disabled(!lb_mod_installed && loopbacks.is_empty())
+                                    .accessibility_label("V4L2 loopback virtual camera")
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.vcam_spec.enable_v4l2loopback = *checked;
+                                        this.engine
+                                            .send(Command::SetVirtualCam(this.vcam_spec.clone()));
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                )
+                .when(!loopbacks.is_empty(), |el| {
+                    let pills: Vec<AnyElement> = loopbacks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, path)| {
+                            let sel = self.vcam_spec.loopback_device.as_deref()
+                                == Some(path.as_str())
+                                || (self.vcam_spec.loopback_device.is_none() && i == 0);
+                            let p_clone = path.clone();
+                            let b = Button::new(("lb-node", i))
+                                .xsmall()
+                                .selected(sel)
+                                .label(path.clone());
+                            let b = if sel { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.vcam_spec.loopback_device = Some(p_clone.clone());
+                                this.engine
+                                    .send(Command::SetVirtualCam(this.vcam_spec.clone()));
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                        })
+                        .collect();
+                    el.child(div().h_flex().flex_wrap().gap_1().children(pills))
+                });
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let native_on = self.vcam_spec.enable_native_vcam;
+            let native_live = self.vcam_state.native_vcam_active;
+            let (native_title, native_sub, native_tip) = if cfg!(target_os = "windows") {
+                (
+                    "Windows virtual camera",
+                    "OBS Studio, Chrome, Zoom, Teams & Discord",
+                    "Publishes 'LeCam Virtual Camera' via user-mode Windows Media Foundation / DirectShow shared memory.",
+                )
+            } else {
+                (
+                    "Syphon Metal camera",
+                    "Zero-copy GPU feed into OBS Studio",
+                    "Shares live Metal textures directly to OBS Studio via Syphon with zero paid Apple entitlements.",
+                )
+            };
+
+            vcam_card = vcam_card.child(
                 div()
                     .h_flex()
                     .items_center()
@@ -2675,12 +2834,9 @@ impl LeCamApp {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_1()
-                                    .child(div().text_xs().font_medium().child("PipeWire camera"))
-                                    .child(info_tip(
-                                        "info-vcam-pw",
-                                        "Publishes 'LeCam Virtual Camera' directly over PipeWire with zero kernel module needed. Works natively in OBS Studio and PipeWire-enabled browsers.",
-                                    ))
-                                    .when(pw_live, |d| {
+                                    .child(div().text_xs().font_medium().child(native_title))
+                                    .child(info_tip("info-vcam-native", native_tip))
+                                    .when(native_live, |d| {
                                         d.child(
                                             div()
                                                 .px_1p5()
@@ -2693,98 +2849,25 @@ impl LeCamApp {
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("OBS PipeWire Camera & supported browsers"),
-                            ),
+                            .child(div().text_xs().text_color(muted).child(native_sub)),
                     )
                     .child(
                         div().flex_shrink_0().child(
-                            Switch::new("vcam-pw-sw")
-                                .checked(pw_on)
-                                .accessibility_label("PipeWire virtual camera")
+                            Switch::new("vcam-native-sw")
+                                .checked(native_on)
+                                .accessibility_label(native_title)
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.vcam_spec.enable_pipewire = *checked;
+                                    this.vcam_spec.enable_native_vcam = *checked;
                                     this.engine
                                         .send(Command::SetVirtualCam(this.vcam_spec.clone()));
                                     cx.notify();
                                 })),
                         ),
                     ),
-            )
-            .child(
-                div()
-                    .pt_0p5()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(div().text_xs().font_medium().child("V4L2 loopback"))
-                                    .child(info_tip(
-                                        "info-vcam-lb",
-                                        "Writes to a /dev/videoX virtual device via the v4l2loopback kernel module for universal compatibility with Google Meet, Chrome, Zen, and Discord.",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Google Meet, Chrome, Zen & Discord"),
-                            ),
-                    )
-                    .child(
-                        div().flex_shrink_0().child(
-                            Switch::new("vcam-lb-sw")
-                                .checked(lb_on)
-                                .disabled(!lb_mod_installed && loopbacks.is_empty())
-                                .accessibility_label("V4L2 loopback virtual camera")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.vcam_spec.enable_v4l2loopback = *checked;
-                                    this.engine
-                                        .send(Command::SetVirtualCam(this.vcam_spec.clone()));
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-            )
-            .when(!loopbacks.is_empty(), |el| {
-                let pills: Vec<AnyElement> = loopbacks
-                    .iter()
-                    .enumerate()
-                    .map(|(i, path)| {
-                        let sel = self.vcam_spec.loopback_device.as_deref() == Some(path.as_str())
-                            || (self.vcam_spec.loopback_device.is_none() && i == 0);
-                        let p_clone = path.clone();
-                        let b = Button::new(("lb-node", i))
-                            .xsmall()
-                            .selected(sel)
-                            .label(path.clone());
-                        let b = if sel { b.primary() } else { b.outline() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.vcam_spec.loopback_device = Some(p_clone.clone());
-                            this.engine
-                                .send(Command::SetVirtualCam(this.vcam_spec.clone()));
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                    })
-                    .collect();
-                el.child(div().h_flex().flex_wrap().gap_1().children(pills))
-            })
+            );
+        }
+
+        let vcam_card = vcam_card
             .child(
                 div()
                     .h_flex()
@@ -2849,294 +2932,352 @@ impl LeCamApp {
                         }),
                     ))
                     .when(vcam_adv_open, |el| {
-                        el.child(
-                            div()
-                                .v_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .when(cur_out_res.is_some(), |d| {
-                                                    d.child(modified_dot())
-                                                })
-                                                .child("Output size")
-                                                .child(info_tip(
-                                                    "info-vcam-size",
-                                                    "Scale or center-crop virtual camera output. Choose 9:16 for vertical Shorts/Reels.",
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("reset-vcam-res")
-                                                .xsmall()
-                                                .ghost()
-                                                .disabled(cur_out_res.is_none())
-                                                .icon(IconName::RotateCcw)
-                                                .tooltip("Reset output size to match camera")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.vcam_spec.output_width = None;
-                                                    this.vcam_spec.output_height = None;
-                                                    this.engine.send(Command::SetVirtualCam(
-                                                        this.vcam_spec.clone(),
-                                                    ));
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(div().h_flex().flex_wrap().gap_1().children(vcam_res_pills)),
-                        )
-                        .child(
-                            div()
-                                .v_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .when(
-                                                    self.vcam_spec.paused_image_path.is_some(),
-                                                    |d| d.child(modified_dot()),
-                                                )
-                                                .child("Custom privacy slate image")
-                                                .child(info_tip(
-                                                    "info-vcam-slate-img",
-                                                    "Optional PNG, JPEG, or WebP shown whenever Virtual Camera is paused or the source camera is released.",
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("clear-slate-img")
-                                                .xsmall()
-                                                .ghost()
-                                                .disabled(
-                                                    self.vcam_spec.paused_image_path.is_none(),
-                                                )
-                                                .icon(IconName::RotateCcw)
-                                                .tooltip("Revert to default slate graphic")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.vcam_spec.paused_image_path = None;
-                                                    this.paused_slate_input.update(cx, |st, cx| {
-                                                        st.set_value(String::new(), window, cx);
-                                                    });
-                                                    this.engine.send(Command::SetVirtualCam(
-                                                        this.vcam_spec.clone(),
-                                                    ));
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(text_input_box(
-                                            Input::new(&self.paused_slate_input).small(),
-                                        ))
-                                        .child(
-                                            Button::new("browse-slate-img")
-                                                .small()
-                                                .outline()
-                                                .icon(IconName::FolderOpen)
-                                                .tooltip("Browse for image file")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.browse_privacy_slate_image(window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("apply-slate-img")
-                                                .small()
-                                                .outline()
-                                                .label("Set")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    let raw = this
-                                                        .paused_slate_input
-                                                        .read(cx)
-                                                        .value()
-                                                        .trim()
-                                                        .to_owned();
-                                                    if raw.is_empty() {
-                                                        this.vcam_spec.paused_image_path = None;
-                                                    } else {
-                                                        let path = std::path::PathBuf::from(&raw);
-                                                        if !path.is_file() {
-                                                            this.show_toast(
-                                                                format!(
-                                                                    "Slate image not found: {raw}"
+                        let el = el
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .when(cur_out_res.is_some(), |d| {
+                                                        d.child(modified_dot())
+                                                    })
+                                                    .child("Output size")
+                                                    .child(info_tip(
+                                                        "info-vcam-size",
+                                                        "Scale or center-crop virtual camera output. Choose 9:16 for vertical Shorts/Reels.",
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("reset-vcam-res")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .disabled(cur_out_res.is_none())
+                                                    .icon(IconName::RotateCcw)
+                                                    .tooltip("Reset output size to match camera")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.vcam_spec.output_width = None;
+                                                        this.vcam_spec.output_height = None;
+                                                        this.engine.send(Command::SetVirtualCam(
+                                                            this.vcam_spec.clone(),
+                                                        ));
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div().h_flex().flex_wrap().gap_1().children(vcam_res_pills),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .when(
+                                                        self.vcam_spec.paused_image_path.is_some(),
+                                                        |d| d.child(modified_dot()),
+                                                    )
+                                                    .child("Custom privacy slate image")
+                                                    .child(info_tip(
+                                                        "info-vcam-slate-img",
+                                                        "Optional PNG, JPEG, or WebP shown whenever Virtual Camera is paused or the source camera is released.",
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("clear-slate-img")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .disabled(
+                                                        self.vcam_spec.paused_image_path.is_none(),
+                                                    )
+                                                    .icon(IconName::RotateCcw)
+                                                    .tooltip("Revert to default slate graphic")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.vcam_spec.paused_image_path = None;
+                                                            this.paused_slate_input.update(
+                                                                cx,
+                                                                |st, cx| {
+                                                                    st.set_value(
+                                                                        String::new(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            this.engine.send(
+                                                                Command::SetVirtualCam(
+                                                                    this.vcam_spec.clone(),
                                                                 ),
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(text_input_box(
+                                                Input::new(&self.paused_slate_input).small(),
+                                            ))
+                                            .child(
+                                                Button::new("browse-slate-img")
+                                                    .small()
+                                                    .outline()
+                                                    .icon(IconName::FolderOpen)
+                                                    .tooltip("Browse for image file")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.browse_privacy_slate_image(
+                                                                window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("apply-slate-img")
+                                                    .small()
+                                                    .outline()
+                                                    .label("Set")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let raw = this
+                                                            .paused_slate_input
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            .to_owned();
+                                                        if raw.is_empty() {
+                                                            this.vcam_spec.paused_image_path = None;
+                                                        } else {
+                                                            let path =
+                                                                std::path::PathBuf::from(&raw);
+                                                            if !path.is_file() {
+                                                                this.show_toast(
+                                                                    format!(
+                                                                        "Slate image not found: {raw}"
+                                                                    ),
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                                return;
+                                                            }
+                                                            this.vcam_spec.paused_image_path =
+                                                                Some(path);
+                                                        }
+                                                        this.engine.send(Command::SetVirtualCam(
+                                                            this.vcam_spec.clone(),
+                                                        ));
+                                                        this.show_toast(
+                                                            "Updated privacy slate image"
+                                                                .to_owned(),
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    ),
+                            );
+
+                        #[cfg(target_os = "linux")]
+                        {
+                            let loopbacks = self.vcam_state.available_loopbacks.clone();
+                            let lb_mod_installed = self.vcam_state.loopback_module_installed;
+                            let kernel_rel = self.vcam_state.kernel_release.clone();
+                            let install_cmd = self.vcam_state.loopback_install_hint.clone();
+                            el.child(
+                                div()
+                                    .p_2()
+                                    .rounded_lg()
+                                    .bg(primary.opacity(0.11))
+                                    .border_1()
+                                    .border_color(primary.opacity(0.28))
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child("OBS: Add \"Video Capture Device (PipeWire)\" → \"LeCam Virtual Camera\". Zen/Firefox: set media.webrtc.camera.allow-pipewire = true in about:config."),
+                            )
+                            .when(!lb_mod_installed && loopbacks.is_empty(), |d| {
+                                let cmd_for_copy = install_cmd.clone();
+                                let krel = if kernel_rel.is_empty() {
+                                    "current kernel".to_owned()
+                                } else {
+                                    kernel_rel.clone()
+                                };
+                                d.child(
+                                    div()
+                                        .p_2()
+                                        .rounded_lg()
+                                        .bg(well_bg)
+                                        .border_1()
+                                        .border_color(border)
+                                        .v_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format!(
+                                                    "v4l2loopback not installed ({krel})"
+                                                )),
+                                        )
+                                        .when(!cmd_for_copy.is_empty(), |dd| {
+                                            dd.child(
+                                                div().h_flex().child(
+                                                    Button::new("copy-dkms-install-cmd")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .icon(IconName::Copy)
+                                                        .label("Copy install command")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        cmd_for_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                this.show_toast(
+                                                                    format!(
+                                                                        "Copied: {cmd_for_copy}"
+                                                                    ),
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(lb_mod_installed && loopbacks.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .h_flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("pkexec-modprobe-btn")
+                                                .xsmall()
+                                                .outline()
+                                                .label("Load module (pkexec)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    match load_v4l2loopback_via_pkexec(
+                                                        10,
+                                                        "LeCam Virtual Camera",
+                                                    ) {
+                                                        Ok(()) => {
+                                                            this.show_toast(
+                                                                "Loaded v4l2loopback (/dev/video10)"
+                                                                    .to_owned(),
+                                                                false,
+                                                                cx,
+                                                            );
+                                                            this.engine.send(
+                                                                Command::RefreshLoopbackDevices,
+                                                            );
+                                                        }
+                                                        Err(err) => {
+                                                            this.show_toast(
+                                                                err.to_string(),
                                                                 true,
                                                                 cx,
                                                             );
-                                                            return;
                                                         }
-                                                        this.vcam_spec.paused_image_path =
-                                                            Some(path);
                                                     }
-                                                    this.engine.send(Command::SetVirtualCam(
-                                                        this.vcam_spec.clone(),
-                                                    ));
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("copy-modprobe-cmd")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Copy)
+                                                .label("Copy cmd")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let cmd = v4l2loopback_modprobe_command(
+                                                        10,
+                                                        "LeCam Virtual Camera",
+                                                    );
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(cmd),
+                                                    );
                                                     this.show_toast(
-                                                        "Updated privacy slate image".to_owned(),
+                                                        "Copied modprobe command".to_owned(),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("copy-modprobe-conf")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Copy)
+                                                .label("Boot config")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let conf =
+                                                        v4l2loopback_persistent_config_snippet(
+                                                            10,
+                                                            "LeCam Virtual Camera",
+                                                        );
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(conf),
+                                                    );
+                                                    this.show_toast(
+                                                        "Copied /etc/modprobe.d snippet"
+                                                            .to_owned(),
                                                         false,
                                                         cx,
                                                     );
                                                 })),
                                         ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .p_2()
-                                .rounded_lg()
-                                .bg(primary.opacity(0.11))
-                                .border_1()
-                                .border_color(primary.opacity(0.28))
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child("OBS: Add \"Video Capture Device (PipeWire)\" → \"LeCam Virtual Camera\". Zen/Firefox: set media.webrtc.camera.allow-pipewire = true in about:config."),
-                        )
-                        .when(!lb_mod_installed && loopbacks.is_empty(), |d| {
-                            let cmd_for_copy = install_cmd.clone();
-                            let krel = if kernel_rel.is_empty() {
-                                "current kernel".to_owned()
+                                )
+                            })
+                        }
+
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let guide = if cfg!(target_os = "windows") {
+                                "Select \"LeCam Virtual Camera\" inside OBS Studio, Chrome, Zoom, Teams, or Discord."
                             } else {
-                                kernel_rel.clone()
+                                "In OBS Studio, add a \"Syphon Client\" source and select \"LeCam\" for zero-copy Metal capture."
                             };
-                            d.child(
+                            el.child(
                                 div()
                                     .p_2()
                                     .rounded_lg()
-                                    .bg(well_bg)
+                                    .bg(primary.opacity(0.11))
                                     .border_1()
-                                    .border_color(border)
-                                    .v_flex()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(format!("v4l2loopback not installed ({krel})")),
-                                    )
-                                    .when(!cmd_for_copy.is_empty(), |dd| {
-                                        dd.child(
-                                            div().h_flex().child(
-                                                Button::new("copy-dkms-install-cmd")
-                                                    .xsmall()
-                                                    .outline()
-                                                    .icon(IconName::Copy)
-                                                    .label("Copy install command")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    cmd_for_copy.clone(),
-                                                                ),
-                                                            );
-                                                            this.show_toast(
-                                                                format!("Copied: {cmd_for_copy}"),
-                                                                false,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                        )
-                                    }),
+                                    .border_color(primary.opacity(0.28))
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(guide),
                             )
-                        })
-                        .when(lb_mod_installed && loopbacks.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .h_flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("pkexec-modprobe-btn")
-                                            .xsmall()
-                                            .outline()
-                                            .label("Load module (pkexec)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                match load_v4l2loopback_via_pkexec(
-                                                    10,
-                                                    "LeCam Virtual Camera",
-                                                ) {
-                                                    Ok(()) => {
-                                                        this.show_toast(
-                                                            "Loaded v4l2loopback (/dev/video10)"
-                                                                .to_owned(),
-                                                            false,
-                                                            cx,
-                                                        );
-                                                        this.engine.send(
-                                                            Command::RefreshLoopbackDevices,
-                                                        );
-                                                    }
-                                                    Err(err) => {
-                                                        this.show_toast(err.to_string(), true, cx);
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("copy-modprobe-cmd")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Copy)
-                                            .label("Copy cmd")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let cmd = v4l2loopback_modprobe_command(
-                                                    10,
-                                                    "LeCam Virtual Camera",
-                                                );
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    cmd,
-                                                ));
-                                                this.show_toast(
-                                                    "Copied modprobe command".to_owned(),
-                                                    false,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("copy-modprobe-conf")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Copy)
-                                            .label("Boot config")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let conf = v4l2loopback_persistent_config_snippet(
-                                                    10,
-                                                    "LeCam Virtual Camera",
-                                                );
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    conf,
-                                                ));
-                                                this.show_toast(
-                                                    "Copied /etc/modprobe.d snippet".to_owned(),
-                                                    false,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            )
-                        })
+                        }
                     }),
             )
             .when_some(self.vcam_state.last_error.clone(), |el, err| {
