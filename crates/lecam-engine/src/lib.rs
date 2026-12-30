@@ -48,10 +48,10 @@ use lecam_gpu::{
     full_effects_catalog, make_studio_reference_frame,
 };
 use lecam_output::{
-    GstRecorder, MicLevelMonitor, MicNoiseFilter, PipeWireNegotiatedFormat, PipeWireVirtualCam,
-    V4l2LoopbackSink, VideoRecordFrame, WindowsVirtualCam, check_v4l2loopback_module,
-    discover_v4l2loopback_devices, enumerate_audio_sources, is_windows_vcam_registered,
-    save_snapshot_bgra,
+    GstRecorder, MacOsVirtualCam, MicLevelMonitor, MicNoiseFilter, PipeWireNegotiatedFormat,
+    PipeWireVirtualCam, V4l2LoopbackSink, VideoRecordFrame, WindowsVirtualCam,
+    check_v4l2loopback_module, discover_v4l2loopback_devices, enumerate_audio_sources,
+    is_windows_vcam_registered, save_snapshot_bgra,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -479,6 +479,7 @@ struct EngineWorker {
     loopback_sink: Option<V4l2LoopbackSink>,
     pw_vcam: Option<PipeWireVirtualCam>,
     win_vcam: Option<WindowsVirtualCam>,
+    mac_vcam: Option<MacOsVirtualCam>,
     last_vcam_frame_at: Instant,
 
     // Per-second rolling stats
@@ -588,6 +589,7 @@ impl EngineWorker {
             loopback_sink: None,
             pw_vcam: None,
             win_vcam: None,
+            mac_vcam: None,
             last_vcam_frame_at: Instant::now(),
             stats_window_start: Instant::now(),
             captured_in_window: 0,
@@ -697,6 +699,7 @@ impl EngineWorker {
         self.loopback_sink = None;
         self.pw_vcam = None;
         self.win_vcam = None;
+        self.mac_vcam = None;
         if let Some(mut srv) = self.phone_server.take() {
             srv.stop();
         }
@@ -1960,6 +1963,35 @@ impl EngineWorker {
             self.win_vcam = None;
         }
 
+        // 4. Native macOS Virtual Camera (zero-entitlement Syphon IOSurface publisher for OBS Studio)
+        if cfg!(target_os = "macos") && spec.enable_native_vcam {
+            let paused_img = spec
+                .paused_image_path
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty());
+            let target_dims = ((out_w & !1).clamp(16, 3840), (out_h & !1).clamp(16, 2160));
+            let needs_restart = self
+                .mac_vcam
+                .as_ref()
+                .is_none_or(|m| m.dimensions() != target_dims);
+            if needs_restart {
+                self.mac_vcam = None;
+                match MacOsVirtualCam::start(out_w, out_h, out_fps, paused_img) {
+                    Ok(vcam) => {
+                        self.last_vcam_frame_at = Instant::now();
+                        self.mac_vcam = Some(vcam);
+                    }
+                    Err(err) => {
+                        last_err = Some(err.to_string());
+                    }
+                }
+            } else if let Some(vcam) = self.mac_vcam.as_mut() {
+                vcam.set_paused_image(paused_img);
+            }
+        } else {
+            self.mac_vcam = None;
+        }
+
         self.emit_vcam_state(last_err);
     }
 
@@ -1978,7 +2010,7 @@ impl EngineWorker {
                 .pw_vcam
                 .as_ref()
                 .is_some_and(PipeWireVirtualCam::is_alive),
-            native_vcam_active: self.win_vcam.is_some(),
+            native_vcam_active: self.win_vcam.is_some() || self.mac_vcam.is_some(),
             native_vcam_label: if cfg!(target_os = "windows") {
                 "Windows Virtual Camera".to_owned()
             } else if cfg!(target_os = "macos") {
@@ -2098,7 +2130,8 @@ impl EngineWorker {
         );
         let need_vcam = self.loopback_sink.is_some()
             || pw_active_fmt != PipeWireNegotiatedFormat::Idle
-            || self.win_vcam.is_some();
+            || self.win_vcam.is_some()
+            || self.mac_vcam.is_some();
 
         // When recording, always read back at the recorder's exact negotiated dimensions so
         // dynamic phone rotations or resolution changes never drop frames or yield 0-byte files.
@@ -2117,7 +2150,8 @@ impl EngineWorker {
                         .as_ref()
                         .map(V4l2LoopbackSink::dimensions)
                 })
-                .or_else(|| self.win_vcam.as_ref().map(WindowsVirtualCam::dimensions));
+                .or_else(|| self.win_vcam.as_ref().map(WindowsVirtualCam::dimensions))
+                .or_else(|| self.mac_vcam.as_ref().map(MacOsVirtualCam::dimensions));
             let (w, h) = active_vcam_dims.unwrap_or_else(|| {
                 (
                     self.vcam_spec.output_width.unwrap_or(frame.format.width) & !1,
@@ -2344,12 +2378,14 @@ impl EngineWorker {
 
         let has_loopback = self.loopback_sink.is_some();
         let has_win_vcam = self.win_vcam.is_some();
+        let has_mac_vcam = self.mac_vcam.is_some();
         let pw_fmt = self.pw_vcam.as_ref().filter(|p| p.is_alive()).map_or(
             PipeWireNegotiatedFormat::Idle,
             PipeWireVirtualCam::active_format,
         );
 
-        if has_loopback || has_win_vcam || pw_fmt != PipeWireNegotiatedFormat::Idle {
+        if has_loopback || has_win_vcam || has_mac_vcam || pw_fmt != PipeWireNegotiatedFormat::Idle
+        {
             let need_yuyv = has_loopback || pw_fmt == PipeWireNegotiatedFormat::Yuy2;
             if need_yuyv {
                 bgra_to_yuyv(bgra, width, height, &mut self.yuyv_scratch);
@@ -2368,6 +2404,10 @@ impl EngineWorker {
             }
             if let Some(wv) = self.win_vcam.as_mut() {
                 wv.push_bgra(bgra, width, height, paused);
+                self.last_vcam_frame_at = Instant::now();
+            }
+            if let Some(mv) = self.mac_vcam.as_mut() {
+                mv.push_bgra(bgra, width, height, paused);
                 self.last_vcam_frame_at = Instant::now();
             }
             if pw_fmt != PipeWireNegotiatedFormat::Idle
@@ -2481,6 +2521,13 @@ impl EngineWorker {
                 || self.last_vcam_frame_at.elapsed() >= Duration::from_millis(200))
         {
             wv.push_keepalive(self.session.is_none() || self.vcam_spec.paused);
+            self.last_vcam_frame_at = Instant::now();
+        }
+        if let Some(mv) = self.mac_vcam.as_mut()
+            && (self.session.is_none()
+                || self.last_vcam_frame_at.elapsed() >= Duration::from_millis(200))
+        {
+            mv.push_keepalive(self.session.is_none() || self.vcam_spec.paused);
             self.last_vcam_frame_at = Instant::now();
         }
 

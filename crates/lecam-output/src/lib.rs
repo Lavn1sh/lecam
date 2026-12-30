@@ -8,6 +8,7 @@ pub mod recorder_macos;
 pub mod recorder_windows;
 pub mod snapshot;
 pub mod vcam_loopback;
+pub mod vcam_macos;
 pub mod vcam_pipewire;
 pub mod vcam_windows;
 
@@ -24,6 +25,7 @@ pub use vcam_loopback::{
     generate_paused_bgra_frame, generate_paused_yuyv_frame, load_v4l2loopback_via_pkexec,
     v4l2loopback_modprobe_command, v4l2loopback_persistent_config_snippet,
 };
+pub use vcam_macos::MacOsVirtualCam;
 pub use vcam_pipewire::{PipeWireNegotiatedFormat, PipeWireVirtualCam};
 pub use vcam_windows::{WindowsVirtualCam, is_windows_vcam_registered, register_windows_vcam_dll};
 
