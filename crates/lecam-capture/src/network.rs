@@ -26,12 +26,15 @@ use gstreamer::prelude::*;
 #[cfg(target_os = "linux")]
 use gstreamer_app as gst_app;
 use lecam_core::{
-    BackendKind, ColorInfo, ControlDesc, DeviceInfo, FormatCaps, Fraction, Frame, FrameFormat,
-    FramePool, NetworkCameraSpec, NetworkScheme, PixelFormat, SizeCaps,
-    validate_network_stream_url,
+    BackendKind, ControlDesc, DeviceInfo, FormatCaps, Fraction, FrameFormat, FramePool,
+    NetworkCameraSpec, NetworkScheme, PixelFormat, SizeCaps, validate_network_stream_url,
 };
+#[cfg(target_os = "linux")]
+use lecam_core::{ColorInfo, Frame};
 
-use crate::{CaptureDevice, CaptureEvent, FrameSink, StreamHandle};
+#[cfg(any(target_os = "linux", test))]
+use crate::CaptureEvent;
+use crate::{CaptureDevice, FrameSink, StreamHandle};
 
 #[cfg(target_os = "linux")]
 static GST_INIT: OnceLock<Result<(), String>> = OnceLock::new();
@@ -606,8 +609,8 @@ pub(crate) fn parse_network_url(url: &str) -> Option<ParsedNetUrl> {
     })
 }
 
-/// Legacy helper kept for existing callers/tests: parses `http://host[:port]/path`.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+/// Legacy helper kept for unit tests: parses `http://host[:port]/path`.
+#[cfg(test)]
 pub(crate) fn parse_http_host_and_path(url: &str) -> Option<(String, String)> {
     let parsed = parse_network_url(url)?;
     if parsed.scheme != "http" {
