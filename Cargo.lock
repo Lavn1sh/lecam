@@ -4358,6 +4358,7 @@ dependencies = [
  "anyhow",
  "ashpd 0.14.3",
  "base64 0.22.1",
+ "cc",
  "crossbeam-channel",
  "gstreamer",
  "gstreamer-app",

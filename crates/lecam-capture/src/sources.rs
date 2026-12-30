@@ -394,7 +394,10 @@ impl CaptureDevice for VideoFileDevice {
 /// Screen / Window Capture (Linux: `xdg-desktop-portal` + PipeWire; Windows: Win32 Desktop Capture; macOS: ScreenCaptureKit).
 pub struct ScreenCastDevice {
     info: DeviceInfo,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
+        allow(dead_code)
+    )]
     pool: FramePool,
 }
 
@@ -500,10 +503,15 @@ impl CaptureDevice for ScreenCastDevice {
         ))
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle> {
+        crate::avfoundation::start_macos_screencast(fmt, self.pool.clone(), sink)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     fn start(&mut self, _fmt: &FrameFormat, _sink: FrameSink) -> Result<StreamHandle> {
         bail!(
-            "Screen / Window capture on {} is scheduled for Sprint M1 (ScreenCaptureKit)",
+            "Screen / Window capture is not supported on {}",
             std::env::consts::OS
         )
     }

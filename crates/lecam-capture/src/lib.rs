@@ -1,5 +1,7 @@
 //! Camera capture backends and hotplug monitoring for LeCam.
 
+#[cfg(target_os = "macos")]
+pub mod avfoundation;
 #[cfg(target_os = "windows")]
 pub mod media_foundation;
 pub mod network;
@@ -22,7 +24,7 @@ use std::{
 };
 
 use anyhow::Result;
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 use anyhow::bail;
 use crossbeam_channel::Receiver;
 use lecam_core::{
@@ -52,6 +54,20 @@ pub fn parse_usb_vid_pid_from_symlink(symlink: &str) -> (Option<u16>, Option<u16
     (vid, pid)
 }
 
+/// Parses USB VID/PID decimal pairs from a macOS AVFoundation `modelID`
+/// (e.g. `"UVC Camera VendorID_1133 ProductID_2140"`).
+pub fn parse_macos_usb_vid_pid(model_id: &str) -> (Option<u16>, Option<u16>) {
+    let parse_after = |needle: &str| -> Option<u16> {
+        let idx = model_id.find(needle)?;
+        let rest = &model_id[idx + needle.len()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u16>().ok()
+    };
+    (parse_after("VendorID_"), parse_after("ProductID_"))
+}
+
+#[cfg(target_os = "macos")]
+pub use avfoundation::{AvFoundationBackend, AvFoundationDevice};
 #[cfg(target_os = "windows")]
 pub use media_foundation::{MediaFoundationBackend, MediaFoundationDevice};
 pub use network::{NetworkCameraDevice, device_info_for_network};
@@ -146,10 +162,10 @@ pub trait CaptureDevice: Send {
     fn start(&mut self, fmt: &FrameFormat, sink: FrameSink) -> Result<StreamHandle>;
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 struct StubPlatformBackend;
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 impl CaptureBackend for StubPlatformBackend {
     fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
         Ok(Vec::new())
@@ -176,7 +192,11 @@ fn default_platform_backend() -> Box<dyn CaptureBackend> {
     {
         Box::new(MediaFoundationBackend::new())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(AvFoundationBackend::new())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         Box::new(StubPlatformBackend)
     }
@@ -360,6 +380,18 @@ mod tests {
         );
         assert_eq!(
             parse_usb_vid_pid_from_symlink(r"\\?\root#media#0000"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn parses_macos_avf_model_id_vid_pid() {
+        assert_eq!(
+            parse_macos_usb_vid_pid("UVC Camera VendorID_1133 ProductID_2140"),
+            (Some(1133), Some(2140))
+        );
+        assert_eq!(
+            parse_macos_usb_vid_pid("FaceTime HD Camera (Built-in)"),
             (None, None)
         );
     }
