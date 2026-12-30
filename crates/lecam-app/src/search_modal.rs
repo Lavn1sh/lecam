@@ -17,7 +17,7 @@ use lecam_core::{ControlGroup, DeviceId, EffectNodeSpec, RecordingState};
 use lecam_engine::Command;
 
 use crate::{
-    app::{InspectorTab, LeCamApp, clean_device_display_name},
+    app::{InspectorHighlight, InspectorTab, LeCamApp, clean_device_display_name},
     help_copy::{control_description, effect_description},
     inspector::text_input_box,
     keybinds::format_keycap_display,
@@ -34,7 +34,8 @@ enum SearchTarget {
     JumpCameraTab {
         expand_advanced: bool,
     },
-    JumpEffectsHwImage,
+    JumpCameraControl(u32),
+    JumpEffectsHwControl(u32),
     JumpOutputVcam {
         expand_advanced: bool,
     },
@@ -831,11 +832,9 @@ impl LeCamApp {
                 active_badge: (ctrl.value != ctrl.default && ctrl.flags.is_writable())
                     .then_some("Modified"),
                 target: if in_effects {
-                    SearchTarget::JumpEffectsHwImage
+                    SearchTarget::JumpEffectsHwControl(ctrl.id)
                 } else {
-                    SearchTarget::JumpCameraTab {
-                        expand_advanced: false,
-                    }
+                    SearchTarget::JumpCameraControl(ctrl.id)
                 },
             });
         }
@@ -992,10 +991,7 @@ impl LeCamApp {
         self.close_search_modal(window, cx);
         match target {
             SearchTarget::AddOrFocusEffect(effect_id) => {
-                self.panel_open = true;
-                self.compact_mode = false;
-                self.active_tab = InspectorTab::Effects;
-                if let Some(existing) = self
+                let target_inst = if let Some(existing) = self
                     .effects_chain
                     .nodes
                     .iter_mut()
@@ -1005,6 +1001,7 @@ impl LeCamApp {
                     let inst = existing.instance_id;
                     self.expanded_effects.insert(inst);
                     self.push_effects_chain(cx);
+                    Some(inst)
                 } else if let Some(meta) = self
                     .effects_catalog
                     .iter()
@@ -1019,13 +1016,25 @@ impl LeCamApp {
                     self.expanded_effects.insert(id);
                     self.show_effect_library = false;
                     self.push_effects_chain(cx);
+                    Some(id)
+                } else {
+                    None
+                };
+                if let Some(inst) = target_inst {
+                    self.jump_inspector(
+                        InspectorTab::Effects,
+                        InspectorHighlight::EffectNode(inst),
+                        cx,
+                    );
+                } else {
+                    self.panel_open = true;
+                    self.compact_mode = false;
+                    self.active_tab = InspectorTab::Effects;
+                    self.sync_mic_monitor();
                 }
-                self.sync_mic_monitor();
             }
             SearchTarget::ApplyPreset(preset_id) => {
-                self.panel_open = true;
-                self.compact_mode = false;
-                self.active_tab = InspectorTab::Presets;
+                self.jump_inspector(InspectorTab::Presets, InspectorHighlight::PresetsTop, cx);
                 self.engine.send(Command::ApplyPreset { preset_id });
             }
             SearchTarget::ToggleProfile(profile_id) => {
@@ -1037,62 +1046,82 @@ impl LeCamApp {
                 self.engine.send(Command::ActivateProfile(next));
             }
             SearchTarget::JumpCameraTab { expand_advanced } => {
-                self.panel_open = true;
-                self.compact_mode = false;
-                self.active_tab = InspectorTab::Camera;
                 if expand_advanced {
                     self.show_camera_details = true;
                 }
-                self.sync_mic_monitor();
+                self.jump_inspector(
+                    InspectorTab::Camera,
+                    if expand_advanced {
+                        InspectorHighlight::CameraDetails
+                    } else {
+                        InspectorHighlight::CameraCapture
+                    },
+                    cx,
+                );
             }
-            SearchTarget::JumpEffectsHwImage => {
-                self.panel_open = true;
-                self.compact_mode = false;
-                self.active_tab = InspectorTab::Effects;
+            SearchTarget::JumpCameraControl(ctrl_id) => {
+                self.jump_inspector(
+                    InspectorTab::Camera,
+                    InspectorHighlight::Control(ctrl_id),
+                    cx,
+                );
+            }
+            SearchTarget::JumpEffectsHwControl(ctrl_id) => {
                 self.show_fx_hw_image = true;
-                self.sync_mic_monitor();
+                self.jump_inspector(
+                    InspectorTab::Effects,
+                    InspectorHighlight::Control(ctrl_id),
+                    cx,
+                );
             }
             SearchTarget::JumpOutputVcam { expand_advanced } => {
-                self.panel_open = true;
-                self.compact_mode = false;
-                self.active_tab = InspectorTab::Output;
                 if expand_advanced {
                     self.show_vcam_advanced = true;
                 }
-                self.sync_mic_monitor();
+                self.jump_inspector(
+                    InspectorTab::Output,
+                    if expand_advanced {
+                        InspectorHighlight::OutputVcamAdvanced
+                    } else {
+                        InspectorHighlight::OutputVcam
+                    },
+                    cx,
+                );
             }
             SearchTarget::JumpOutputRecording {
                 expand_format,
                 expand_dsp,
             } => {
-                self.panel_open = true;
-                self.compact_mode = false;
-                self.active_tab = InspectorTab::Output;
                 if expand_format {
                     self.show_rec_format = true;
                 }
                 if expand_dsp {
                     self.show_audio_dsp = true;
                 }
-                self.sync_mic_monitor();
+                let hl = if expand_format {
+                    InspectorHighlight::OutputRecordingFormat
+                } else if expand_dsp {
+                    InspectorHighlight::OutputAudioDsp
+                } else {
+                    InspectorHighlight::OutputRecording
+                };
+                self.jump_inspector(InspectorTab::Output, hl, cx);
             }
             SearchTarget::JumpOutputSnapshots { expand_advanced } => {
-                self.panel_open = true;
-                self.compact_mode = false;
-                self.active_tab = InspectorTab::Output;
                 if expand_advanced {
                     self.show_snap_advanced = true;
                 }
-                self.sync_mic_monitor();
+                self.jump_inspector(
+                    InspectorTab::Output,
+                    InspectorHighlight::OutputSnapshots,
+                    cx,
+                );
             }
             SearchTarget::JumpPresetsTab => {
-                self.panel_open = true;
-                self.compact_mode = false;
-                self.active_tab = InspectorTab::Presets;
                 if self.preset_swatches.is_empty() {
                     self.engine.send(Command::GeneratePresetSwatches);
                 }
-                self.sync_mic_monitor();
+                self.jump_inspector(InspectorTab::Presets, InspectorHighlight::PresetsTop, cx);
             }
             SearchTarget::OpenSettings(tab) => {
                 self.open_settings_modal(tab, cx);

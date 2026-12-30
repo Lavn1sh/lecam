@@ -346,7 +346,7 @@ void *lecam_macos_rec_start(const char *path_cstr,
     }
 }
 
-int32_t lecam_macos_rec_write_nv12(void *handle, const uint8_t *nv12, size_t len, uint64_t frame_idx) {
+int32_t lecam_macos_rec_write_nv12(void *handle, const uint8_t *nv12, size_t len, int64_t pts_us) {
     if (!handle || !nv12) return -1;
     @autoreleasepool {
         LeCamMacRecorder *rec = (__bridge LeCamMacRecorder *)handle;
@@ -354,7 +354,7 @@ int32_t lecam_macos_rec_write_nv12(void *handle, const uint8_t *nv12, size_t len
         size_t uv_size = (size_t)rec.width * (rec.height / 2);
         if (len < y_size + uv_size) return -2;
 
-        CMTime pts = CMTimeMake((int64_t)frame_idx, (int32_t)rec.fps);
+        CMTime pts = CMTimeMake(pts_us, 1000000);
         if (!rec.sessionStarted) {
             [rec.writer startSessionAtSourceTime:kCMTimeZero];
             rec.sessionStarted = YES;

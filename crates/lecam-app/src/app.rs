@@ -23,11 +23,11 @@ use lecam_config::{
     CustomThemeFile, DevicePreset, PanelSide, Profile, ThemePreference,
 };
 use lecam_core::{
-    AiModelKind, AiModelsStatus, AudioSourceInfo, AutoFrameConfig, BackendKind, ControlDesc,
-    ControlKind, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta, EffectNodeSpec, FormatCaps,
-    FrameFormat, ModelDownloadState, NetworkCameraSpec, ParamKind, ParamValue, PhoneLinkState,
-    PipelineStats, RecordSpec, RecordingState, RtmpIngestState, SnapshotSpec, VcamSpec, VcamState,
-    VirtualSourceKind, VirtualSourceSpec,
+    AiModelKind, AiModelsStatus, AudioSourceInfo, AutoFrameConfig, BackendKind, ContainerFormat,
+    ControlDesc, ControlKind, DeviceId, DeviceInfo, EffectChainSpec, EffectMeta, EffectNodeSpec,
+    FormatCaps, FrameFormat, ModelDownloadState, NetworkCameraSpec, ParamKind, ParamValue,
+    PhoneLinkState, PipelineStats, RecordSpec, RecordingState, RtmpIngestState, SnapshotSpec,
+    VcamSpec, VcamState, VideoCodecPref, VirtualSourceKind, VirtualSourceSpec,
 };
 use lecam_engine::{Command, EngineHandle, EngineOptions, Event};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
@@ -88,6 +88,23 @@ pub enum InspectorTab {
     Effects,
     Output,
     Presets,
+}
+
+/// Specific inspector target for `Ctrl+K` Quick Search auto-scroll & accent highlight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InspectorHighlight {
+    CameraCapture,
+    CameraDetails,
+    Control(u32),
+    EffectNode(u64),
+    EffectsHwImage,
+    OutputVcam,
+    OutputVcamAdvanced,
+    OutputRecording,
+    OutputRecordingFormat,
+    OutputAudioDsp,
+    OutputSnapshots,
+    PresetsTop,
 }
 
 const LECAM_MARK_PNG: &[u8] = include_bytes!("../../../assets/lecam-mark.png");
@@ -167,6 +184,13 @@ pub struct LeCamApp {
     pub(crate) settings_modal_open: bool,
     pub(crate) settings_modal_tab: SettingsTab,
     pub(crate) highlighted_setting: Option<SettingsSection>,
+    pub(crate) settings_scroll: ScrollHandle,
+    pub(crate) settings_scroll_anchor: ScrollAnchor,
+    pub(crate) pending_settings_scroll: bool,
+    pub(crate) inspector_scroll: ScrollHandle,
+    pub(crate) inspector_scroll_anchor: ScrollAnchor,
+    pub(crate) highlighted_inspector: Option<InspectorHighlight>,
+    pub(crate) pending_inspector_scroll: bool,
     pub(crate) capturing_shortcut: Option<String>,
     pub(crate) search_modal_open: bool,
     pub(crate) search_selected_index: usize,
@@ -469,6 +493,21 @@ impl LeCamApp {
             }
         });
 
+        // Ensure saved recording container & codec are supported natively on the current OS
+        // (e.g., migrating legacy MKV configs to MP4 on Windows/macOS so no warning banner fires).
+        let mut record_spec = settings.record;
+        if !record_spec.container.supported_on_host() {
+            record_spec.container = ContainerFormat::default_for_host();
+        }
+        if !record_spec.codec.supported_on_host() {
+            record_spec.codec = VideoCodecPref::Auto;
+        }
+
+        let inspector_scroll = ScrollHandle::new();
+        let inspector_scroll_anchor = ScrollAnchor::for_handle(inspector_scroll.clone());
+        let settings_scroll = ScrollHandle::new();
+        let settings_scroll_anchor = ScrollAnchor::for_handle(settings_scroll.clone());
+
         Ok(Self {
             focus_handle: cx.focus_handle(),
             engine,
@@ -490,7 +529,7 @@ impl LeCamApp {
             effects_chain: EffectChainSpec::default(),
             next_effect_instance_id: 100,
             snapshot_spec: settings.snapshot,
-            record_spec: settings.record,
+            record_spec,
             recording_state: RecordingState::Idle,
             vcam_spec: settings.vcam,
             vcam_state: VcamState::default(),
@@ -543,6 +582,13 @@ impl LeCamApp {
             settings_modal_open: false,
             settings_modal_tab: SettingsTab::General,
             highlighted_setting: None,
+            settings_scroll,
+            settings_scroll_anchor,
+            pending_settings_scroll: false,
+            inspector_scroll,
+            inspector_scroll_anchor,
+            highlighted_inspector: None,
+            pending_inspector_scroll: false,
             capturing_shortcut: None,
             search_modal_open: false,
             search_selected_index: 0,
@@ -890,6 +936,23 @@ impl LeCamApp {
     pub(crate) fn push_record_spec(&self, cx: &mut Context<Self>) {
         self.engine
             .send(Command::UpdateRecordSpec(self.record_spec.clone()));
+        self.sync_mic_monitor();
+        cx.notify();
+    }
+
+    /// Opens the inspector sidebar to `tab`, highlights `target`, and schedules an exact
+    /// scroll-to-anchor on the freshly laid-out element.
+    pub(crate) fn jump_inspector(
+        &mut self,
+        tab: InspectorTab,
+        target: InspectorHighlight,
+        cx: &mut Context<Self>,
+    ) {
+        self.panel_open = true;
+        self.compact_mode = false;
+        self.active_tab = tab;
+        self.highlighted_inspector = Some(target);
+        self.pending_inspector_scroll = true;
         self.sync_mic_monitor();
         cx.notify();
     }
@@ -3871,7 +3934,7 @@ impl Render for LeCamApp {
                 el.child(self.render_phone_modal(cx))
             })
             .when(self.settings_modal_open, |el| {
-                el.child(self.render_settings_modal(cx))
+                el.child(self.render_settings_modal(window, cx))
             })
             .when(self.search_modal_open, |el| {
                 el.child(self.render_search_modal(cx))

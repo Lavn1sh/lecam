@@ -1,5 +1,3 @@
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-
 //! Pure-Rust on-demand RTMP 1.0 push-ingest server for Larix Broadcaster, OBS, Moblin, etc.
 //!
 //! - Listens on the first available TCP port in `1935..=1945` (`rtmp://<lan-ip>:<port>/live/lecam`)
@@ -7,9 +5,11 @@
 //! - Parses RTMP 1.0 handshake, chunk streams, AMF0 publish commands (`connect`, `createStream`,
 //!   `publish`), and AVC/H.264 FLV video tags (`AVCDecoderConfigurationRecord` + length-prefixed
 //!   NALUs → Annex-B byte stream).
-//! - Feeds Annex-B H.264 access units directly into GStreamer (`appsrc ! h264parse ! decodebin !
-//!   videoconvert ! video/x-raw,format=NV12 ! appsink`), automatically utilizing NVDEC / Vulkan /
-//!   VA-API hardware decoding when available.
+//! - Decodes Annex-B H.264 access units to NV12 natively on every OS:
+//!   - **Linux**: GStreamer (`h264parse ! decodebin ! videoconvert` — NVDEC / Vulkan / VA-API).
+//!   - **Windows**: Media Foundation built-in H.264 Decoder MFT (`CLSID_CMSH264DecoderMFT`,
+//!     low-latency mode, zero external DLLs).
+//!   - **macOS**: Apple VideoToolbox (`VTDecompressionSession` hardware H.264 decode).
 
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
@@ -41,9 +41,10 @@ use lecam_core::{
 };
 use parking_lot::Mutex;
 
-#[cfg(target_os = "linux")]
-use crate::phone_link::detect_lan_ipv4;
-use crate::{CaptureDevice, CaptureEvent, FrameSink, StreamHandle, network::monotonic_now};
+use crate::{
+    CaptureDevice, CaptureEvent, FrameSink, StreamHandle, network::monotonic_now,
+    phone_link::detect_lan_ipv4,
+};
 
 pub const RTMP_INGEST_DEVICE_ID: &str = "rtmp://ingest";
 const RTMP_HANDSHAKE_SIZE: usize = 1536;
@@ -251,15 +252,15 @@ impl RtmpIngestServer {
                 );
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             let _ = hub;
             bail!(
-                "RTMP H.264 hardware decode on {} is scheduled for the native media track (use Phone Link QR/USB in the meantime)",
+                "RTMP H.264 ingest is not supported on {}",
                 std::env::consts::OS
             );
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             let lan_ip = detect_lan_ipv4();
             let (listener, port) = bind_first_available_port(1935..=1945)?;
@@ -443,14 +444,420 @@ impl Drop for H264DecoderSink {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Unpacks a potentially row-strided and macroblock-height-padded NV12 buffer (common from
+/// hardware H.264 decoders such as Windows Media Foundation on 1080p -> 1088p surfaces) into
+/// a tightly packed `width * height * 3 / 2` NV12 plane pair.
+#[allow(dead_code)]
+fn unpack_strided_nv12(src: &[u8], width: usize, height: usize, stride: usize) -> Option<Vec<u8>> {
+    if width < 16 || height < 16 || (width & 1) != 0 || (height & 1) != 0 {
+        return None;
+    }
+    let stride = stride.max(width);
+    let tight_len = width * height * 3 / 2;
+    if src.len() < stride * height * 3 / 2 {
+        return None;
+    }
+    if stride == width && src.len() == tight_len {
+        return Some(src.to_vec());
+    }
+    // Detect macroblock-aligned Y plane height (e.g. 1088 rows for 1080p H.264).
+    let y_plane_rows = {
+        let candidate = (src.len() * 2) / (3 * stride);
+        if candidate >= height && candidate <= height + 64 {
+            candidate
+        } else {
+            height
+        }
+    };
+    let uv_base = stride * y_plane_rows;
+    if uv_base + stride * (height / 2) > src.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tight_len);
+    for row in 0..height {
+        let off = row * stride;
+        out.extend_from_slice(&src[off..off + width]);
+    }
+    for row in 0..(height / 2) {
+        let off = uv_base + row * stride;
+        out.extend_from_slice(&src[off..off + width]);
+    }
+    Some(out)
+}
+
+/// Native Windows Media Foundation H.264 Decoder MFT (`CLSID_CMSH264DecoderMFT`) feeding `RtmpIngestHub`.
+#[cfg(target_os = "windows")]
+struct H264DecoderSink {
+    tx: Option<Sender<Vec<u8>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+impl H264DecoderSink {
+    fn start(hub: RtmpIngestHub) -> Result<Self> {
+        use std::mem::ManuallyDrop;
+
+        use windows::{
+            Win32::{
+                Media::MediaFoundation::{
+                    CODECAPI_AVLowLatencyMode, IMFMediaBuffer, IMFMediaType, IMFSample,
+                    IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+                    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
+                    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType,
+                    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET,
+                    MFStartup, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+                    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+                    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+                    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264, MFVideoFormat_NV12,
+                },
+                System::Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                },
+            },
+            core::GUID,
+        };
+
+        /// Microsoft's in-box Media Foundation H.264 Video Decoder MFT (`CLSID_CMSH264DecoderMFT`).
+        const CLSID_MS_H264_DECODER_MFT: GUID =
+            GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+
+        struct Nv12OutCfg {
+            width: u32,
+            height: u32,
+            stride: usize,
+            provides_samples: bool,
+            buf_size: u32,
+        }
+
+        unsafe fn configure_nv12_output(decoder: &IMFTransform) -> Result<Nv12OutCfg> {
+            let mut chosen: Option<IMFMediaType> = None;
+            for idx in 0..32u32 {
+                let Ok(mt) = (unsafe { decoder.GetOutputAvailableType(0, idx) }) else {
+                    break;
+                };
+                if let Ok(sub) = unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }
+                    && sub == MFVideoFormat_NV12
+                {
+                    chosen = Some(mt);
+                    break;
+                }
+            }
+            let mt = chosen.ok_or_else(|| {
+                anyhow::anyhow!("Windows H.264 MFT does not expose an NV12 output media type")
+            })?;
+            unsafe { decoder.SetOutputType(0, &mt, 0) }
+                .context("IMFTransform::SetOutputType(NV12) failed")?;
+
+            let packed_size = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
+            let width = ((packed_size >> 32) as u32) & !1;
+            let height = ((packed_size & 0xFFFF_FFFF) as u32) & !1;
+            let stride = unsafe { mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+                .map(|raw| (raw as i32).unsigned_abs() as usize)
+                .unwrap_or(width as usize)
+                .max(width as usize);
+
+            let stream_info = unsafe { decoder.GetOutputStreamInfo(0) }.unwrap_or_default();
+            let provides_flags = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+            let provides_samples = (stream_info.dwFlags & provides_flags) != 0;
+            let min_bytes = (stride as u32)
+                .saturating_mul(height.saturating_add(64))
+                .saturating_mul(3)
+                / 2;
+            let buf_size = stream_info.cbSize.max(min_bytes).max(65_536);
+
+            Ok(Nv12OutCfg {
+                width,
+                height,
+                stride,
+                provides_samples,
+                buf_size,
+            })
+        }
+
+        unsafe fn make_sample_with_bytes(bytes: &[u8]) -> Result<IMFSample> {
+            let buffer: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(bytes.len() as u32) }?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            unsafe {
+                buffer.Lock(&mut ptr, None, None)?;
+                if !ptr.is_null() && !bytes.is_empty() {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                }
+                buffer.Unlock()?;
+                buffer.SetCurrentLength(bytes.len() as u32)?;
+            }
+            let sample: IMFSample = unsafe { MFCreateSample() }?;
+            unsafe {
+                sample.AddBuffer(&buffer)?;
+            }
+            Ok(sample)
+        }
+
+        unsafe fn make_empty_sample(cap: u32) -> Result<IMFSample> {
+            let buffer: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(cap) }?;
+            let sample: IMFSample = unsafe { MFCreateSample() }?;
+            unsafe {
+                sample.AddBuffer(&buffer)?;
+            }
+            Ok(sample)
+        }
+
+        unsafe fn drain_outputs(decoder: &IMFTransform, cfg: &mut Nv12OutCfg, hub: &RtmpIngestHub) {
+            for _ in 0..8 {
+                let sample_in = if cfg.provides_samples {
+                    None
+                } else {
+                    unsafe { make_empty_sample(cfg.buf_size) }.ok()
+                };
+                let mut out_bufs = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(sample_in),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                let res = unsafe { decoder.ProcessOutput(0, &mut out_bufs, &mut status) };
+
+                // Always take ownership back out of ManuallyDrop so COM refcounts never leak.
+                let out_sample = unsafe { ManuallyDrop::take(&mut out_bufs[0].pSample) };
+                let _out_events = unsafe { ManuallyDrop::take(&mut out_bufs[0].pEvents) };
+
+                match res {
+                    Ok(()) => {
+                        if let Some(sample) = out_sample
+                            && cfg.width >= 16
+                            && cfg.height >= 16
+                            && let Ok(buf) = unsafe { sample.ConvertToContiguousBuffer() }
+                        {
+                            let mut ptr: *mut u8 = std::ptr::null_mut();
+                            let mut cur_len = 0u32;
+                            if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_ok() {
+                                if !ptr.is_null() && cur_len > 0 {
+                                    let slice = unsafe {
+                                        std::slice::from_raw_parts(ptr, cur_len as usize)
+                                    };
+                                    if let Some(nv12) = unpack_strided_nv12(
+                                        slice,
+                                        cfg.width as usize,
+                                        cfg.height as usize,
+                                        cfg.stride,
+                                    ) {
+                                        hub.push_nv12(DecodedIngestFrame {
+                                            width: cfg.width,
+                                            height: cfg.height,
+                                            nv12,
+                                        });
+                                    }
+                                }
+                                let _ = unsafe { buf.Unlock() };
+                            }
+                        }
+                    }
+                    Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        if let Ok(new_cfg) = unsafe { configure_nv12_output(decoder) } {
+                            *cfg = new_cfg;
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let (tx, rx) = bounded::<Vec<u8>>(16);
+        let (init_tx, init_rx) = bounded::<Result<()>>(1);
+
+        let worker = thread::Builder::new()
+            .name("lecam-rtmp-mf-h264".to_owned())
+            .spawn(move || {
+                let init_res: Result<(IMFTransform, Nv12OutCfg)> = unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
+                        .context("MFStartup failed for Windows H.264 RTMP decoder")?;
+
+                    let decoder: IMFTransform =
+                        CoCreateInstance(&CLSID_MS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)
+                            .context("Failed instantiating Windows H.264 Decoder MFT")?;
+                    if let Ok(attrs) = decoder.GetAttributes() {
+                        let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
+                    }
+
+                    let in_type: IMFMediaType =
+                        MFCreateMediaType().context("MFCreateMediaType failed")?;
+                    in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                    decoder
+                        .SetInputType(0, &in_type, 0)
+                        .context("IMFTransform::SetInputType(H264) failed")?;
+
+                    let cfg = configure_nv12_output(&decoder)?;
+                    let _ = decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                    let _ = decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                    Ok((decoder, cfg))
+                };
+
+                let (decoder, mut cfg) = match init_res {
+                    Ok(v) => {
+                        let _ = init_tx.send(Ok(()));
+                        v
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                let mut pts_100ns = 0i64;
+                while let Ok(au) = rx.recv() {
+                    if au.is_empty() {
+                        continue;
+                    }
+                    let Ok(in_sample) = (unsafe { make_sample_with_bytes(&au) }) else {
+                        continue;
+                    };
+                    unsafe {
+                        let _ = in_sample.SetSampleTime(pts_100ns);
+                        let _ = in_sample.SetSampleDuration(333_333);
+                    }
+                    pts_100ns += 333_333;
+
+                    match unsafe { decoder.ProcessInput(0, &in_sample, 0) } {
+                        Ok(()) => unsafe { drain_outputs(&decoder, &mut cfg, &hub) },
+                        Err(err) if err.code() == MF_E_NOTACCEPTING => unsafe {
+                            drain_outputs(&decoder, &mut cfg, &hub);
+                            if decoder.ProcessInput(0, &in_sample, 0).is_ok() {
+                                drain_outputs(&decoder, &mut cfg, &hub);
+                            }
+                        },
+                        Err(_) => {}
+                    }
+                }
+
+                unsafe {
+                    let _ = decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                }
+            })
+            .context("failed spawning Windows RTMP H.264 decoder thread")?;
+
+        init_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow::anyhow!("Timed out initializing Windows H.264 decoder MFT"))??;
+
+        Ok(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    fn push_annex_b(&self, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(data);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for H264DecoderSink {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(j) = self.worker.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// Native macOS VideoToolbox hardware Annex-B H.264 decoder feeding `RtmpIngestHub`.
+#[cfg(target_os = "macos")]
+struct H264DecoderSink {
+    handle: *mut std::ffi::c_void,
+    hub_box: *mut RtmpIngestHub,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn lecam_vt_h264_create(
+        cb: extern "C" fn(*mut std::ffi::c_void, u32, u32, *const u8, usize),
+        ctx: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn lecam_vt_h264_push_annex_b(handle: *mut std::ffi::c_void, data: *const u8, len: usize);
+    fn lecam_vt_h264_destroy(handle: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_macos_vt_nv12(
+    ctx: *mut std::ffi::c_void,
+    width: u32,
+    height: u32,
+    nv12: *const u8,
+    nv12_len: usize,
+) {
+    if ctx.is_null() || nv12.is_null() || width < 16 || height < 16 || nv12_len == 0 {
+        return;
+    }
+    let hub = unsafe { &*(ctx as *const RtmpIngestHub) };
+    let slice = unsafe { std::slice::from_raw_parts(nv12, nv12_len) };
+    hub.push_nv12(DecodedIngestFrame {
+        width,
+        height,
+        nv12: slice.to_vec(),
+    });
+}
+
+#[cfg(target_os = "macos")]
+impl H264DecoderSink {
+    fn start(hub: RtmpIngestHub) -> Result<Self> {
+        let hub_box = Box::into_raw(Box::new(hub));
+        let handle = unsafe { lecam_vt_h264_create(on_macos_vt_nv12, hub_box.cast()) };
+        if handle.is_null() {
+            unsafe {
+                drop(Box::from_raw(hub_box));
+            }
+            bail!("Failed initializing macOS VideoToolbox H.264 decoder");
+        }
+        Ok(Self { handle, hub_box })
+    }
+
+    fn push_annex_b(&self, data: Vec<u8>) {
+        if data.is_empty() || self.handle.is_null() {
+            return;
+        }
+        unsafe {
+            lecam_vt_h264_push_annex_b(self.handle, data.as_ptr(), data.len());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for H264DecoderSink {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                lecam_vt_h264_destroy(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+        if !self.hub_box.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.hub_box));
+            }
+            self.hub_box = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 struct H264DecoderSink;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 impl H264DecoderSink {
     fn start(_hub: RtmpIngestHub) -> Result<Self> {
         bail!(
-            "Native H.264 decoder for RTMP ingest on {} is not yet enabled",
+            "Native H.264 decoder for RTMP ingest on {} is not supported",
             std::env::consts::OS
         )
     }
@@ -1085,5 +1492,35 @@ mod tests {
         let annex_b = handle_flv_video_tag(&idr, &mut cfg).expect("idr annex b");
         assert!(annex_b.starts_with(&sps_pps));
         assert!(annex_b.ends_with(&[0, 0, 0, 1, 0x65, 0x88, 0x84]));
+    }
+
+    #[test]
+    fn unpacks_strided_and_macroblock_padded_nv12_cleanly() {
+        // Simulate 16x16 active frame stored in a 32-byte-strided, 24-row-padded surface
+        // (analogous to 1920x1080 decoded into a 1920x1088 macroblock-aligned MFT buffer).
+        let w = 16usize;
+        let h = 16usize;
+        let stride = 32usize;
+        let padded_h = 24usize;
+        let mut buf = vec![0x00u8; stride * padded_h * 3 / 2];
+
+        for row in 0..h {
+            for col in 0..w {
+                buf[row * stride + col] = (row as u8).wrapping_add(10);
+            }
+        }
+        let uv_base = stride * padded_h;
+        for row in 0..(h / 2) {
+            for col in 0..w {
+                buf[uv_base + row * stride + col] = (row as u8).wrapping_add(100);
+            }
+        }
+
+        let tight = unpack_strided_nv12(&buf, w, h, stride).expect("unpacked NV12");
+        assert_eq!(tight.len(), w * h * 3 / 2);
+        assert_eq!(tight[0], 10);
+        assert_eq!(tight[15 * w + 15], 25);
+        assert_eq!(tight[w * h], 100);
+        assert_eq!(tight[w * h + 7 * w + 15], 107);
     }
 }

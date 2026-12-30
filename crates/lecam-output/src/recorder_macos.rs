@@ -54,7 +54,7 @@ unsafe extern "C" {
         handle: *mut c_void,
         nv12: *const u8,
         len: usize,
-        frame_idx: u64,
+        pts_us: i64,
     ) -> i32;
     fn lecam_macos_rec_write_pcm16(
         handle: *mut c_void,
@@ -232,6 +232,7 @@ pub(crate) struct MacOsRecorderStart {
 struct RecAudioCbState {
     gate: parking_lot::Mutex<(AudioNoiseGate, Vec<f32>, Vec<u8>)>,
     noise_filter: MicNoiseFilter,
+    video_started: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     mic_level_centi_db: Arc<AtomicI32>,
     audio_tx: Sender<Vec<u8>>,
@@ -252,7 +253,7 @@ extern "C" fn on_record_audio(ctx: *mut c_void, samples: *const f32, sample_coun
     state
         .mic_level_centi_db
         .store((db * 100.0) as i32, Ordering::Relaxed);
-    if !state.paused.load(Ordering::Relaxed) {
+    if state.video_started.load(Ordering::Relaxed) && !state.paused.load(Ordering::Relaxed) {
         stereo_f32_to_i16_le_bytes(f32_buf, pcm_buf);
         let _ = state.audio_tx.try_send(pcm_buf.clone());
     }
@@ -287,7 +288,12 @@ pub(crate) fn start_macos_recording(
     }
 
     let slug = local_timestamp_slug();
-    let path = output_dir.join(format!("lecam_{slug}.mp4"));
+    let prefix = if spec.filename_prefix.trim().is_empty() {
+        "lecam"
+    } else {
+        spec.filename_prefix.trim()
+    };
+    let path = output_dir.join(format!("{prefix}_{slug}.mp4"));
     let path_c = CString::new(path.to_string_lossy().as_bytes())
         .context("recording path contained null byte")?;
 
@@ -370,6 +376,7 @@ pub(crate) fn start_macos_recording(
         .name("lecam-vt-recorder".to_owned())
         .spawn(move || {
             let (audio_tx, audio_rx) = bounded::<Vec<u8>>(48);
+            let video_started = Arc::new(AtomicBool::new(false));
             let mut mic_handle: *mut c_void = std::ptr::null_mut();
             let mut mic_state_ptr: *mut RecAudioCbState = std::ptr::null_mut();
 
@@ -386,6 +393,7 @@ pub(crate) fn start_macos_recording(
                         Vec::with_capacity(8192),
                     )),
                     noise_filter,
+                    video_started: Arc::clone(&video_started),
                     paused: Arc::clone(&paused),
                     mic_level_centi_db,
                     audio_tx,
@@ -401,12 +409,15 @@ pub(crate) fn start_macos_recording(
             }
 
             let handle = rec_raw as *mut c_void;
-            let mut frame_idx = 0u64;
+            let mut clock = crate::dsp::RecordingClock::new(fps);
             let mut sample_offset = 0u64;
             let mut is_paused = false;
 
             while let Ok(msg) = rx.recv() {
                 while let Ok(pcm) = audio_rx.try_recv() {
+                    if !clock.is_started() {
+                        continue;
+                    }
                     let sample_frames = (pcm.len() / 4) as u64;
                     if sample_frames == 0 {
                         continue;
@@ -420,22 +431,26 @@ pub(crate) fn start_macos_recording(
                 }
 
                 match msg {
-                    RecorderControlMsg::SetPaused(p) => is_paused = p,
+                    RecorderControlMsg::SetPaused(p) => {
+                        is_paused = p;
+                        clock.set_paused(p, std::time::Instant::now());
+                    }
                     RecorderControlMsg::Stop => break,
                     RecorderControlMsg::Frame(frame) => {
                         if is_paused || frame.width != width || frame.height != height {
                             continue;
                         }
+                        let pts_us = clock.next_video_pts_us(std::time::Instant::now());
                         let rc = unsafe {
                             lecam_macos_rec_write_nv12(
                                 handle,
                                 frame.nv12.as_ptr(),
                                 frame.nv12.len(),
-                                frame_idx,
+                                pts_us,
                             )
                         };
                         if rc == 0 {
-                            frame_idx += 1;
+                            video_started.store(true, Ordering::Relaxed);
                             fw_bg.fetch_add(1, Ordering::Relaxed);
                         }
                     }

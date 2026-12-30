@@ -54,15 +54,47 @@ impl Default for SnapshotSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContainerFormat {
-    #[default]
     Mkv,
     Mp4,
     Webm,
 }
 
+impl Default for ContainerFormat {
+    fn default() -> Self {
+        Self::default_for_host()
+    }
+}
+
 impl ContainerFormat {
+    /// Default recording container for the current OS:
+    /// - Linux (GStreamer): crash-safe Matroska (`.mkv`).
+    /// - Windows (Media Foundation) & macOS (AVAssetWriter/VideoToolbox): native `.mp4`.
+    pub const fn default_for_host() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::Mkv
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::Mp4
+        }
+    }
+
+    /// Whether the current OS recording backend natively writes this container format.
+    pub const fn supported_on_host(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self;
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            matches!(self, Self::Mp4)
+        }
+    }
+
     pub const fn extension(self) -> &'static str {
         match self {
             Self::Mkv => "mkv",
@@ -91,6 +123,19 @@ pub enum VideoCodecPref {
 }
 
 impl VideoCodecPref {
+    /// Whether the current OS recording backend natively encodes this video codec.
+    pub const fn supported_on_host(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self;
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            matches!(self, Self::Auto | Self::H264 | Self::Hevc)
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto (Hardware Preferred)",
@@ -140,7 +185,7 @@ pub struct RecordSpec {
 impl Default for RecordSpec {
     fn default() -> Self {
         Self {
-            container: ContainerFormat::Mkv,
+            container: ContainerFormat::default_for_host(),
             codec: VideoCodecPref::Auto,
             bitrate_kbps: 6000,
             include_audio: true,

@@ -14,6 +14,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "bundled-rnnoise")]
@@ -605,6 +606,98 @@ pub fn stereo_f32_to_i16_le_bytes(interleaved: &[f32], out_bytes: &mut Vec<u8>) 
     }
 }
 
+/// Wall-clock variable-frame-rate (VFR) presentation timestamp tracker shared across
+/// recording backends (Windows Media Foundation, macOS AVAssetWriter, Linux GStreamer).
+///
+/// Webcams, phone links, and AI-filtered pipelines frequently deliver fewer frames per second
+/// than the nominal negotiated rate (e.g., 15 fps in dim light on a 30 fps profile). Stamping
+/// video frames with fixed `frame_index / nominal_fps` causes video to play back at 2x speed and
+/// freeze while audio continues. `RecordingClock` anchors `t = 0` on the first accepted video
+/// frame, excludes pause intervals, and emits real monotonic timestamps matching audio time.
+#[derive(Debug)]
+pub struct RecordingClock {
+    anchor: Option<Instant>,
+    paused_total: Duration,
+    pause_started: Option<Instant>,
+    last_pts_ns: Option<u64>,
+    default_frame_ns: u64,
+}
+
+impl RecordingClock {
+    pub fn new(nominal_fps: u32) -> Self {
+        let fps = nominal_fps.clamp(1, 240);
+        Self {
+            anchor: None,
+            paused_total: Duration::ZERO,
+            pause_started: None,
+            last_pts_ns: None,
+            default_frame_ns: 1_000_000_000 / u64::from(fps),
+        }
+    }
+
+    /// Returns `true` once the first video frame has anchored `t = 0`.
+    /// Audio packets arriving before this moment should be discarded so A/V start in sync.
+    pub fn is_started(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    /// Updates pause state at instant `now` so paused intervals are excluded from media PTS.
+    pub fn set_paused(&mut self, paused: bool, now: Instant) {
+        if paused {
+            if self.anchor.is_some() && self.pause_started.is_none() {
+                self.pause_started = Some(now);
+            }
+        } else if let Some(ps) = self.pause_started.take() {
+            self.paused_total = self
+                .paused_total
+                .saturating_add(now.saturating_duration_since(ps));
+        }
+    }
+
+    /// Computes `(pts_ns, duration_ns)` for a video frame arriving at `now`.
+    /// Guaranteed strictly monotonic (`>= prev + 1 ms`).
+    pub fn next_video_pts_and_dur_ns(&mut self, now: Instant) -> (u64, u64) {
+        let Some(anchor) = self.anchor else {
+            self.anchor = Some(now);
+            self.last_pts_ns = Some(0);
+            return (0, self.default_frame_ns);
+        };
+
+        let extra_pause = self
+            .pause_started
+            .map_or(Duration::ZERO, |ps| now.saturating_duration_since(ps));
+        let active_ns = now
+            .saturating_duration_since(anchor)
+            .saturating_sub(self.paused_total.saturating_add(extra_pause))
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+
+        let prev = self.last_pts_ns.unwrap_or(0);
+        let pts_ns = if active_ns <= prev {
+            prev.saturating_add(1_000_000)
+        } else {
+            active_ns
+        };
+        let dur_ns = pts_ns.saturating_sub(prev).clamp(1_000_000, 1_000_000_000);
+        self.last_pts_ns = Some(pts_ns);
+        (pts_ns, dur_ns)
+    }
+
+    /// Windows Media Foundation helper: returns `(sample_time_100ns, duration_100ns)`.
+    #[allow(dead_code)]
+    pub fn next_video_pts_and_dur_100ns(&mut self, now: Instant) -> (i64, i64) {
+        let (pts_ns, dur_ns) = self.next_video_pts_and_dur_ns(now);
+        ((pts_ns / 100) as i64, (dur_ns / 100).max(10_000) as i64)
+    }
+
+    /// macOS `AVAssetWriter` helper: returns `pts_us` (`CMTimeMake(pts_us, 1_000_000)`).
+    #[allow(dead_code)]
+    pub fn next_video_pts_us(&mut self, now: Instant) -> i64 {
+        let (pts_ns, _) = self.next_video_pts_and_dur_ns(now);
+        (pts_ns / 1_000) as i64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,5 +827,53 @@ mod tests {
         let mut pcm = Vec::new();
         stereo_f32_to_i16_le_bytes(&stereo, &mut pcm);
         assert_eq!(pcm.len(), stereo.len() * 2);
+    }
+
+    #[test]
+    fn recording_clock_tracks_real_vfr_duration_and_excludes_pauses() {
+        // Nominal 30 fps profile, but camera actually delivers 15 fps (~66.67 ms/frame) for 6 s.
+        let mut clock = RecordingClock::new(30);
+        assert!(!clock.is_started());
+
+        let t0 = Instant::now();
+        let (pts0, dur0) = clock.next_video_pts_and_dur_100ns(t0);
+        assert!(clock.is_started());
+        assert_eq!(pts0, 0);
+        assert_eq!(dur0, 333_333); // 1/30s default for initial frame
+
+        // 90 more frames at 66.666 ms each = 6.0 s real time (NOT 3.0 s!)
+        let mut last_pts = 0i64;
+        for i in 1..=90u64 {
+            let ti = t0 + Duration::from_micros(i * 66_667);
+            let (pts, dur) = clock.next_video_pts_and_dur_100ns(ti);
+            assert!(pts > last_pts, "PTS must be strictly monotonic");
+            assert!(
+                (660_000..=675_000).contains(&dur),
+                "Expected ~66.67 ms duration, got {dur} (100ns)"
+            );
+            last_pts = pts;
+        }
+        let secs = last_pts as f64 / 10_000_000.0;
+        assert!(
+            (5.95..=6.05).contains(&secs),
+            "15 fps over 6s must span ~6.0s (not 3.0s!), got {secs:.3}s"
+        );
+
+        // Pause for 5 seconds, then resume and submit a frame 100 ms later -> PTS advances only 100 ms.
+        let pause_at = t0 + Duration::from_secs(6);
+        clock.set_paused(true, pause_at);
+        let resume_at = pause_at + Duration::from_secs(5);
+        clock.set_paused(false, resume_at);
+        let after_resume = resume_at + Duration::from_millis(100);
+        let pts_us = clock.next_video_pts_us(after_resume);
+        let secs_after = pts_us as f64 / 1_000_000.0;
+        assert!(
+            (6.05..=6.15).contains(&secs_after),
+            "Pause interval must be excluded from media PTS, got {secs_after:.3}s"
+        );
+
+        // Duplicate instant still remains strictly monotonic (+1 ms)
+        let pts_dup_us = clock.next_video_pts_us(after_resume);
+        assert!(pts_dup_us > pts_us);
     }
 }

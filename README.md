@@ -2,8 +2,8 @@
   <img src="assets/lecam-logo.png" alt="LeCam Logo" width="140" />
 
   <h1>LeCam</h1>
-  <p><strong>Native, GPU-accelerated cross-platform webcam studio (Linux, Windows &amp; macOS) built with Rust &amp; GPUI Kit</strong></p>
-  <p>Zero webviews · Native OS capture &amp; hardware encoding · WGSL shaders · On-demand pure-Rust AI · Phone/RTMP/Screen inputs · Built-in RNNoise · Virtual Camera · Live theme.toml sync</p>
+  <p><strong>Native, GPU-accelerated cross-platform webcam studio for Linux, Windows &amp; macOS — built in Rust &amp; GPUI Kit</strong></p>
+  <p>Zero webviews · Native OS capture &amp; hardware encoding · Real-time WGSL shaders · On-demand pure-Rust AI · iPhone &amp; Android Phone Link / RTMP / Screen sources · Studio RNNoise Vocal DSP · Virtual Camera · Live <code>theme.toml</code> sync</p>
 
   <p>
     <a href="https://github.com/Lavn1sh/lecam/actions/workflows/ci.yml"><img src="https://github.com/Lavn1sh/lecam/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -14,184 +14,191 @@
 
 ---
 
-LeCam is a fast, native desktop webcam studio for **Linux, Windows, and macOS** written in **Rust** using **GPUI Kit (`gpui-fast`)** and **shared-device `wgpu`**. It renders directly on the GPU with zero Electron or webview overhead—combining native camera capture & hardware controls (V4L2/PipeWire, Windows Media Foundation, macOS AVFoundation), real-time WGSL shader effects, optional on-demand pure-Rust AI background blur & auto-framing, smartphone/RTMP/screen virtual inputs, studio vocal DSP with built-in RNNoise, hardware-accelerated video recording (GStreamer VA-API/NVENC, Windows Media Foundation, Apple VideoToolbox), virtual camera outputs, IPC remote control, and live wallpaper-synced theming.
+LeCam is a fast, native desktop webcam studio for **Linux**, **Windows 10/11**, and **macOS 13+** written in **Rust** with **GPUI Kit (`gpui-fast`)** and **`wgpu`** (Vulkan, DirectX 12, Metal). It renders directly on the GPU with zero Electron, Chromium, or webview overhead — combining native camera capture and hardware controls, a modular WGSL shader pipeline, optional on-demand local AI, smartphone/RTMP/screen virtual inputs, pure-Rust RNNoise studio microphone DSP, hardware-accelerated video recording, virtual camera outputs, remote IPC scripting, and customizable themes.
 
-## Features
+## Table of Contents
 
-### Native GPU Pipeline & Multi-App Capture
-- **Zero-Copy Shared-GPU Preview**: Shares GPUI's active `wgpu::Device` and `wgpu::Queue` (`WgpuDynamicTexture`) to decode, convert (`YUYV` / `NV12` / `I420` / `MJPEG`), and run shader effects directly on the GPU without GPU→CPU→GPU round-trips, with automatic fallback and device-loss recovery.
-- **Multi-App PipeWire Capture + Live V4L2 Controls**: Automatically streams physical cameras through PipeWire (`Video/Source`) when managed by WirePlumber so multiple PipeWire apps can share the camera, while preserving direct V4L2 `VIDIOC_G_CTRL`/`VIDIOC_S_CTRL` hardware controls (Exposure, Focus, Gain, White Balance, Zoom) and falling back cleanly to direct V4L2 `mmap` when PipeWire is absent.
-- **One-Click Camera Release & Hotplug**: Instantly release or reconnect the active camera from the top bar, plus automatic `udev` hotplug detection and warm device switching.
+- [Platform Feature Matrix](#platform-feature-matrix)
+- [Features Overview](#features-overview)
+- [Installation](#installation)
+  - [Windows (10 & 11, x86_64)](#windows-10--11-x86_64)
+  - [macOS (Apple Silicon arm64, macOS 13+)](#macos-apple-silicon-arm64-macos-13)
+  - [Linux (Flatpak, Arch/AUR, .deb, .rpm)](#linux-flatpak-archaur-deb-rpm)
+- [Guides & How-To](#guides--how-to)
+  - [Virtual Camera Setup (Meet, Zoom, Discord, OBS)](#virtual-camera-setup-meet-zoom-discord-obs)
+  - [Using Your Phone as a Webcam (Android & iPhone)](#using-your-phone-as-a-webcam-android--iphone)
+  - [Virtual Input Sources (Screen Share, Image, Video)](#virtual-input-sources-screen-share-image-video)
+  - [Recording, Microphone Studio DSP & Snapshots](#recording-microphone-studio-dsp--snapshots)
+  - [Effects, 3D LUTs, Overlays & Custom WGSL Shaders](#effects-3d-luts-overlays--custom-wgsl-shaders)
+  - [On-Demand Local AI (Background Blur & Auto-Framing)](#on-demand-local-ai-background-blur--auto-framing)
+  - [Color Schemes & Live Wallpaper Sync (Matugen / Noctalia / Pywal)](#color-schemes--live-wallpaper-sync-matugen--noctalia--pywal)
+  - [Workspace Customization & Quick Search (`Ctrl+K`)](#workspace-customization--quick-search-ctrlk)
+- [Keyboard Shortcuts](#keyboard-shortcuts)
+- [CLI & Remote Control (`lecam-cli`)](#cli--remote-control-lecam-cli)
+- [Building from Source](#building-from-source)
+- [Troubleshooting & FAQ](#troubleshooting--faq)
+- [Workspace Architecture](#workspace-architecture)
+- [License](#license)
 
-### Optional On-Demand Pure-Rust AI (`lecam-ai`)
-- **Zero Base-Binary Bloat**: AI models are never bundled in the executable. Enabling an AI feature prompts to download compact, **SHA-256 verified** ONNX weights into `~/.local/share/lecam/models/` and runs them locally on CPU via pure-Rust `tract-onnx` on a decoupled worker thread so preview FPS never stalls.
-- **AI Background Blur & Matte** *(452 KB Selfie Segmentation)*: Joint bilateral edge refinement in WGSL with 4 modes — **Bokeh Blur**, **Virtual Background Image** (PNG / JPEG / WebP with content-sniffed decoding & automatic texture downscaling), **Studio Desaturate**, and **Dark Studio**, preserving both landscape webcams and portrait phone feeds.
-- **Smart Auto-Framing (Center Stage)** *(1.3 MB UltraFace-320)*: Critically-damped spring Digital PTZ that smoothly tracks solo or group faces with configurable **Framing Tightness** (Wide / Medium / Close), **Tracking Speed** (Calm / Balanced / Snappy), and **Headroom**.
+---
 
-### Smartphone, Network & Virtual Input Sources
-- **Phone Link (Zero-App QR & Wired USB)**: Stream your Android or iPhone camera straight from the mobile browser via QR code over Wi-Fi, or toggle **Android USB mode (`adb reverse`)** for ultra-low-latency wired streaming over USB with zero Wi-Fi jitter.
-- **Larix Broadcaster / RTMP Push Ingest**: Built-in pure-Rust RTMP server (`rtmp://<lan-ip>:1935/live/lecam`) with hardware H.264 decoding for Larix Broadcaster or mobile OBS streams.
-- **Pull Network Streams**: Connect IP Webcam, DroidCam, or RTSP / HTTP MJPEG / SRT cameras by URL.
-- **Virtual Input Sources**: Feed a **Desktop Screen / Window Share** (via `xdg-desktop-portal` + PipeWire), **Static Image**, or **Looping Video File** through LeCam's full GPU effects stack and out to your Virtual Camera or recorder.
+## Platform Feature Matrix
 
-### Controls, Effects, Overlays & Color Tools
+Every platform uses its **native OS media APIs** — zero bundled FFmpeg/GStreamer bloat on Windows or macOS, and zero paid certificates required.
+
+| Capability | Linux | Windows 10 / 11 | macOS 13+ (Apple Silicon) |
+|---|---|---|---|
+| **Camera Capture & UVC Controls** | PipeWire + V4L2 (`mmap`, hotplug) | Media Foundation (`IAMCameraControl` + `IAMVideoProcAmp`) | AVFoundation (`AVCaptureDevice`) |
+| **GPU Shader Pipeline** | `wgpu` Vulkan (Zero-Copy Shared Device) | `wgpu` DirectX 12 / Vulkan | `wgpu` Metal |
+| **Video Recording** | GStreamer (VA-API / NVENC / x264) — `.mkv`, `.mp4`, `.webm` | Media Foundation `IMFSinkWriter` (HW H.264 / HEVC + AAC) — `.mp4` | `AVAssetWriter` / VideoToolbox (HW H.264 / HEVC + AAC) — `.mp4` |
+| **Microphone Capture & Studio DSP** | PipeWire / PulseAudio + built-in pure-Rust RNNoise + Dynamics | WASAPI + built-in pure-Rust RNNoise + Dynamics | CoreAudio + built-in pure-Rust RNNoise + Dynamics |
+| **Virtual Camera Output** | V4L2 Loopback (`/dev/video10`) + Rootless PipeWire | User-Mode DirectShow COM DLL (`lecam_vcam_win.dll`) | Syphon Metal (`IOSurface` zero-copy for OBS Studio) |
+| **Phone Link (QR & USB)** | Pure-Rust HTTPS QR (Android & iOS) + `adb reverse` USB | Pure-Rust HTTPS QR (Android & iOS) + 1-click ADB USB | Pure-Rust HTTPS QR (Android & iOS) + `adb reverse` USB |
+| **RTMP Push Ingest (Larix / OBS / Moblin)** | Pure-Rust RTMP + GStreamer HW H.264 decode | Pure-Rust RTMP + Media Foundation H.264 MFT (low-latency) | Pure-Rust RTMP + Apple VideoToolbox HW H.264 decode |
+| **Desktop / Screen Virtual Input** | `xdg-desktop-portal` + PipeWire | Win32 GDI Desktop Capture | ScreenCaptureKit |
+| **Local AI (Blur & Auto-Framing)** | On-demand pure-Rust `tract-onnx` (SHA-256 verified) | On-demand pure-Rust `tract-onnx` (SHA-256 verified) | On-demand pure-Rust `tract-onnx` (SHA-256 verified) |
+| **IPC Remote Control (`lecam-cli ctl`)** | Unix Socket (`$XDG_RUNTIME_DIR/lecam.sock`) | Windows Named Pipe (`\\.\pipe\lecam-ctl-<user>`) | Unix Socket (`/tmp/lecam-<uid>.sock`) |
+
+---
+
+## Features Overview
+
+- **Native GPU Pipeline**: Real-time `YUYV` / `NV12` / `I420` / `MJPEG` / `RGBA` decoding and modular WGSL shader passes on Vulkan, DirectX 12, or Metal with automatic device-loss recovery.
 - **Organized Hardware & Sensor Controls**: Lens, Exposure, Focus, Gain, Zoom, and Pan/Tilt controls live in **Camera**; sensor Brightness, Contrast, Saturation, Hue, Gamma, Sharpness, and White Balance live alongside GPU looks in **Effects**.
-- **Real-Time WGSL Shader Stack**: Modular, reorderable GPU pipeline with **Add Effect** pinned at the top, including **AI Background Blur & Matte**, **Color Grade**, **Tone Curves**, **3D `.cube` LUTs**, **Monochrome/Sepia**, **Unsharp Mask**, **Bilateral Denoise**, **Gaussian Blur**, **Vignette**, **Film Grain**, **Digital PTZ & Rotate**, **Corner Watermark**, **Full-Frame Border Overlay**, **Pixelate**, **Edge Glow**, **CRT Scanlines**, and **Chroma Key**.
-- **Color & Exposure Assist**: **1-Click Gray-World Auto White Balance**, preview-only **Overexposure Zebra Stripes** (>94% luma), **Live 10 Hz Luminance Histogram**, and **Framing Guides** (`3×3` Rule of Thirds, Center Crosshair, and `9:16` Vertical Safe Zone).
-- **Draggable A/B Split Comparison**: Drag the split-screen divider directly on the video stage to compare the unprocessed camera feed against active effects in real time.
-- **Live Custom WGSL Shaders**: Drop `.wgsl` fragment shaders into `~/.config/lecam/shaders/` — validated with `naga` and hot-reloaded live.
-- **Built-In Presets with Live Swatches & Scene Profiles**: 5 built-in looks (**Natural**, **Studio Crisp**, **Warm Cinema**, **Low Light Boost**, **Classic B&W**) with live rendered thumbnail previews plus global scene profiles (**Meeting**, **Streaming**, **Low Light**) persisted per camera in `~/.config/lecam/`.
-
-### Recording, Studio Vocal DSP & Hybrid Gallery
-- **Studio Vocal Chain (Pure-Rust RNNoise + Dynamics)**: Embeds `nnnoiseless` (pure-Rust Xiph RNNoise, zero external C libraries) with an 85 Hz high-pass rumble filter, smooth hysteresis noise gate, **3:1 soft-knee Vocal Compressor**, and **-1 dBFS Peak Limiter**, plus 1-click **Audio Presets** (**Natural**, **Broadcast**, **Noisy Room**, **Raw**).
-- **Resilient Recording with Pause / Resume**: Records to **MKV**, **Fragmented MP4**, or **WebM** via GStreamer (`vah264enc`, `nvh264enc`, `vaav1enc`, etc.) with live pause/resume, dynamic resolution handling (for portrait/landscape phone feeds), and transparent fallback to software encoders (`x264enc`, `openh264enc`, `vp9enc`).
-- **On-Demand Microphone Access**: LeCam only opens your microphone while actively recording or inspecting the **Output** tab—never holding your mic open while idle or in calls.
-- **Snapshots & Hybrid In-App Lightbox**: Capture **PNG**, **JPEG**, **WebP**, or **AVIF** snapshots with quick-access dock controls for **Self-Timer** (`0s` / `3s` / `5s` / `10s`), **Burst Mode** (`1×` / `3×` / `5×` / `10×`), and Wayland/X11 clipboard copy. View photos immediately in the built-in GPU lightbox (`G`), open videos in your system player, or reveal files directly in your file manager.
-
-### Dual Virtual Cameras & Studio Workspace
-- **V4L2 Loopback (`/dev/video10`)**: Kernel virtual webcam output with explicit 30 fps `VIDIOC_S_PARM`, instant startup seed frames, custom **Privacy Slate** pause image, and optional output scaling (`Match` / `720p` / `1080p` / `480p` / `9:16`)—recommended for **Google Meet**, **Chrome/Brave**, **Zen/Firefox**, and **Discord**.
-- **Rootless PipeWire Virtual Camera**: Publishes `LeCam Virtual Camera` (`YUY2`, `NV12`, `BGRx`, `BGRA`, `RGBA`) directly into PipeWire for **OBS Studio** (`Video Capture Device (PipeWire)`) and PipeWire-enabled browsers without requiring kernel modules.
-- **Polished, Customizable Workspace**:
-  - **9 Built-in Dark + Light Color Schemes**: **LeCam Gold** (Default), **Catppuccin** (Mocha / Latte), **Gruvbox**, **Tokyo Night** (Night / Day), **Nord**, **Rosé Pine** (Main / Dawn), **Everforest**, **Kanagawa** (Wave / Lotus), and **Solarized**.
-  - **Live Custom Color Schemes (`theme.toml`)**: Auto-reloads `~/.config/lecam/theme.toml` on save for seamless wallpaper color syncing with **Matugen**, **Noctalia**, or **Pywal**.
-  - **Resizable & Drag-to-Dock Sidebar**: Drag the inner edge to resize width (`320–640 px`) or grab the header grip to drag-and-drop the controls sidebar to the **Left** or **Right** side of the window.
-  - **Interface Font Scaling**: Scale the entire UI (`85%–145%`) with Small / Default / Large / XL presets and 5% step buttons.
-  - **Calibrated Precision Controls**: Every slider includes a tick ruler, neutral anchor notch, 1-step `−`/`+` buttons, click-to-type exact numeric entry, hover `(i)` info tooltips, and per-setting resets.
-  - **`Ctrl+K` Quick Search & Command Palette**: Instantly search and jump to any effect, camera control, color scheme, settings section, connected camera, preset, or studio action.
-  - **Customizable Built-in & Custom Shortcuts**: Rebind any built-in shortcut (single key or modifier combo) and create custom shortcuts to toggle specific effects, apply presets, or run studio actions—strictly isolated so live camera keys never fire while inside Settings or Gallery.
-  - **Unix-Socket Remote Control (`lecam-cli ctl`)**: Control LeCam from Hyprland/Sway keybinds, Elgato Stream Deck, Waybar modules, or shell scripts over a user-private (`0600`) Unix socket.
+- **Color & Exposure Assist**: One-click **Gray-World Auto White Balance**, preview-only **Overexposure Zebra Stripes** (>94% luma), **Live 10 Hz Luminance Histogram**, **Framing Guides** (`3×3` Rule of Thirds, Center Crosshair, `9:16` Vertical Safe Zone), and **draggable A/B Split-Screen Compare**.
+- **Variable-Frame-Rate (VFR) Lip-Sync Recording**: Wall-clock timestamping anchors audio and video together on the first frame and excludes pause intervals, preventing audio/video drift or sped-up playback even when webcams drop FPS in dim light or under AI blur.
+- **Studio Vocal Chain (Zero External C Libraries)**: Pure-Rust **RNNoise** (`nnnoiseless`) neural denoiser + 85 Hz Butterworth high-pass rumble filter + smooth hysteresis noise gate + 3:1 soft-knee vocal compressor + `-1 dBFS` brickwall peak limiter, with 1-click presets (**Natural**, **Broadcast**, **Noisy Room**, **Raw**).
+- **On-Demand Microphone & One-Click Camera Release**: LeCam only opens your mic while actively recording or inspecting the **Output** tab, and lets you release/reconnect the physical camera with one click in the top bar.
+- **Hybrid Gallery & Photo Lightbox**: Capture **PNG**, **JPEG**, **WebP**, or **AVIF** stills with self-timer (`0s–10s`), burst mode (`1×–10×`), and clipboard copy. Inspect photos directly inside LeCam's built-in lightbox (`G`), open recordings in your system player, or reveal any file in your file manager.
+- **Precision Studio UI**: 9 built-in Dark + Light color schemes + live-reloading `theme.toml`, resizable & drag-to-dock Left/Right sidebar, `85%–145%` UI font scaling, calibrated sliders with tick marks + click-to-type numeric entry + hover `(i)` tooltips, auto-scrolling **`Ctrl+K` Quick Search**, and customizable single-key or combo shortcuts.
 
 ---
 
 ## Installation
 
-Prebuilt packages for **Linux**, **Windows**, and **macOS** are built automatically on GitHub Actions and published on the [**Releases**](https://github.com/Lavn1sh/lecam/releases) page.
+Prebuilt packages for **Windows**, **macOS**, and **Linux** are published on [**GitHub Releases**](https://github.com/Lavn1sh/lecam/releases) alongside SHA-256 checksums.
 
-### Windows (Windows 10 & Windows 11, x86_64)
+### Windows (10 & 11, x86_64)
 
-- **Installer (Recommended)**: Download `lecam-v*-windows-x86_64-setup.exe` from [GitHub Releases](https://github.com/Lavn1sh/lecam/releases). It installs `lecam.exe`, `lecam-cli.exe`, and automatically registers the user-mode **LeCam Virtual Camera** DLL (`lecam_vcam_win.dll`) for Chrome, Google Meet, Discord, Zoom, Teams, and OBS Studio—with zero kernel drivers or GStreamer runtime required.
-- **Portable ZIP**: Download `lecam-v*-windows-x86_64.zip`, extract, and run `lecam.exe`. To enable the Virtual Camera in Chrome/OBS/Discord, right-click `register-vcam.bat` → **Run as administrator** (or click **Register Virtual Camera DLL** inside **Output → Virtual camera**).
-- **Scoop / Winget manifests**: Templates live in [`packaging/windows/scoop/lecam.json`](packaging/windows/scoop/lecam.json) and [`packaging/windows/winget/Lavn1sh.LeCam.yaml`](packaging/windows/winget/Lavn1sh.LeCam.yaml).
-- *SmartScreen note*: Because LeCam is open-source and distributed without a paid EV code-signing certificate, Windows SmartScreen may show *"Windows protected your PC"* on first launch—click **More info → Run anyway** (or verify against `SHA256SUMS-windows.txt`).
+- **Installer (Recommended)**: Download `lecam-v*-windows-x86_64-setup.exe` from [GitHub Releases](https://github.com/Lavn1sh/lecam/releases). It installs `lecam.exe`, `lecam-cli.exe`, and automatically registers the user-mode **LeCam Virtual Camera** DLL (`lecam_vcam_win.dll`) for Chrome, Google Meet, Discord, Zoom, Teams, and OBS Studio — no kernel driver or GStreamer install needed.
+- **Portable ZIP**: Download `lecam-v*-windows-x86_64.zip`, extract, and launch `lecam.exe`. To register the Virtual Camera, right-click `register-vcam.bat` → **Run as administrator** (or click **Register Virtual Camera DLL** in **Output → Virtual camera**).
+- **Scoop / Winget**: Ready-to-use manifests live in [`packaging/windows/scoop/lecam.json`](packaging/windows/scoop/lecam.json) and [`packaging/windows/winget/Lavn1sh.LeCam.yaml`](packaging/windows/winget/Lavn1sh.LeCam.yaml).
+- **SmartScreen note**: LeCam is open-source without a paid EV code-signing certificate. If Windows SmartScreen says *"Windows protected your PC"*, click **More info → Run anyway** (you can verify the file against `SHA256SUMS-windows.txt`).
 
-### macOS (Apple Silicon `arm64`, macOS 13 Ventura+)
+### macOS (Apple Silicon `arm64`, macOS 13+)
 
-- **DMG Installer**: Download `lecam-v*-macos-arm64.dmg` from [GitHub Releases](https://github.com/Lavn1sh/lecam/releases), open it, and drag **LeCam.app** into **Applications**.
-- **First-launch Gatekeeper note**: Because LeCam is ad-hoc signed without a paid Apple Developer ID (`$0` free distribution), if macOS says *"LeCam is damaged / cannot be verified"*, run once in Terminal:
+- **DMG Installer**: Download `lecam-v*-macos-arm64.dmg` from [GitHub Releases](https://github.com/Lavn1sh/lecam/releases), mount it, and drag **LeCam.app** into **Applications**.
+- **First-launch Gatekeeper note**: Because LeCam is ad-hoc signed without a paid Apple Developer ID, if macOS reports *"LeCam is damaged / cannot be verified"*, remove the quarantine attribute once in Terminal:
   ```bash
   xattr -dr com.apple.quarantine /Applications/LeCam.app
   ```
-- **OBS Studio Virtual Camera (Zero Entitlements)**: Toggle **Syphon Metal camera** on in **Output → Virtual camera**, then in OBS Studio add a **Syphon Client** source and select **LeCam** for 60 fps zero-copy sharing.
 - **Homebrew Cask template**: [`packaging/macos/lecam.rb`](packaging/macos/lecam.rb).
 
-### Linux
+### Linux (Flatpak, Arch/AUR, `.deb`, `.rpm`)
 
-#### 1. Flatpak (Universal Linux — Recommended)
-
-Download `org.lecam.LeCam-x86_64.flatpak` from [GitHub Releases](https://github.com/Lavn1sh/lecam/releases):
-
-```bash
-flatpak install --user org.lecam.LeCam-x86_64.flatpak
-flatpak run org.lecam.LeCam
-```
-
-*(Flatpak uses `org.freedesktop.Platform//25.08`, which bundles GStreamer, Opus, VA-API, PipeWire, and Vulkan out of the box.)*
-
-### 2. Arch Linux / EndeavourOS / CachyOS / Manjaro (AUR)
-
-Package definitions live in [`packaging/aur/`](packaging/aur/):
-- **Prebuilt binary (`lecam-bin`)**: [`packaging/aur/PKGBUILD-bin`](packaging/aur/PKGBUILD-bin)
-- **Build from source (`lecam`)**: [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD)
-
-```bash
-git clone https://github.com/Lavn1sh/lecam.git
-cd lecam/packaging/aur
-makepkg -si -p PKGBUILD-bin   # or `makepkg -si` to build from source
-```
-
-### 3. Ubuntu / Debian (`.deb`)
-
-Download `lecam_*.deb` from [GitHub Releases](https://github.com/Lavn1sh/lecam/releases):
-
-```bash
-sudo apt install ./lecam_*_amd64.deb
-```
-
-### 4. Fedora / openSUSE (`.rpm`)
-
-Download `lecam-*.rpm` from [GitHub Releases](https://github.com/Lavn1sh/lecam/releases):
-
-```bash
-sudo dnf install ./lecam-*.x86_64.rpm
-```
-
-### 5. Build & Install Locally from Source
-
-#### System Dependencies
-
-- **Arch Linux**:
+- **Flatpak (Universal Linux — Recommended)**:
   ```bash
-  sudo pacman -S rust clang pkgconf libjpeg-turbo gstreamer gst-plugins-base \
-    gst-plugins-good gst-plugin-pipewire libpipewire systemd-libs libxkbcommon \
-    libxcb wayland vulkan-icd-loader
-  # Optional: hardware encoders, virtual camera loopback, wired Android Phone Link
-  sudo pacman -S gst-plugins-bad gst-plugins-ugly v4l2loopback-dkms linux-headers android-tools
+  flatpak install --user org.lecam.LeCam-x86_64.flatpak
+  flatpak run org.lecam.LeCam
   ```
-- **Ubuntu / Debian**:
+  *(Uses `org.freedesktop.Platform//25.08`, bundling GStreamer, VA-API, PipeWire, and Vulkan out of the box.)*
+- **Arch Linux / EndeavourOS / CachyOS / Manjaro (AUR)**:
   ```bash
-  sudo apt install clang libclang-dev pkg-config libturbojpeg0-dev libudev-dev \
-    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
-    gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-    gstreamer1.0-pipewire libpipewire-0.3-dev libxkbcommon-dev libxkbcommon-x11-dev \
-    libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-    libwayland-dev libfontconfig1-dev
+  git clone https://github.com/Lavn1sh/lecam.git
+  cd lecam/packaging/aur
+  makepkg -si -p PKGBUILD-bin   # prebuilt binary, or `makepkg -si` to build from source
   ```
-- **Fedora**:
+- **Ubuntu / Debian (`.deb`)**:
   ```bash
-  sudo dnf install clang clang-devel pkgconf-pkg-config turbojpeg-devel systemd-devel \
-    gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good \
-    pipewire-devel pipewire-gstreamer libxkbcommon-devel libxkbcommon-x11-devel \
-    libxcb-devel wayland-devel fontconfig-devel
+  sudo apt install ./lecam_*_amd64.deb
   ```
-
-#### Build & Install into `~/.local`
-
-```bash
-./packaging/install-local.sh
-```
-
-Or run directly:
-
-```bash
-cargo run -p lecam-app --release
-```
+- **Fedora / openSUSE (`.rpm`)**:
+  ```bash
+  sudo dnf install ./lecam-*.x86_64.rpm
+  ```
 
 ---
 
-## Guides
+## Guides & How-To
 
-### Virtual Camera Setup (Google Meet, OBS, Discord)
+### Virtual Camera Setup (Meet, Zoom, Discord, OBS)
 
-| Platform & Target App | Recommended Output | Setup |
+Open **Output → Virtual camera** in the sidebar (or press `V` for quick toggle):
+
+| OS & Target App | Output to Enable | Setup Steps |
 |---|---|---|
-| **Linux — Meet / Chrome / Zen / Discord** | **V4L2 loopback (`/dev/video10`)** | Install `v4l2loopback-dkms`, load `/dev/video10` from **Output → Virtual camera → Size, slate & setup** (or `sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="LeCam Virtual Camera" exclusive_caps=1`), toggle **V4L2 loopback** on, and select **LeCam Virtual Camera** in your browser. |
-| **Linux — OBS Studio** | **PipeWire camera** *(rootless, no kernel module)* | Toggle **PipeWire camera** on in **Output → Virtual camera**, then in OBS add **Video Capture Device (PipeWire)** → **LeCam Virtual Camera**. |
-| **Windows — OBS / Chrome / Meet / Zoom / Discord** | **Windows virtual camera** *(user-mode COM DLL)* | Installed & registered automatically by the `.exe` installer (or run `register-vcam.bat` as Administrator in the portable ZIP). Toggle **Windows virtual camera** on and pick **LeCam Virtual Camera**. |
-| **macOS — OBS Studio** | **Syphon Metal camera** *(`$0` zero entitlements)* | Toggle **Syphon Metal camera** on in **Output → Virtual camera**, then add a **Syphon Client** source in OBS and select **LeCam**. |
+| **Windows** (OBS, Chrome, Meet, Zoom, Discord, Teams) | **Windows virtual camera** | Registered automatically by the `.exe` installer. For portable ZIPs, run `register-vcam.bat` as Administrator (or click **Register Virtual Camera DLL** inside LeCam). Toggle it on and select **LeCam Virtual Camera** in your app. |
+| **Linux — Browsers & Calls** (Meet, Chrome, Brave, Zen, Firefox, Discord) | **V4L2 loopback (`/dev/video10`)** | Install `v4l2loopback-dkms`, click **Load loopback module** inside **Output → Virtual camera → Size, slate & setup** (or run `sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="LeCam Virtual Camera" exclusive_caps=1`), toggle **V4L2 loopback** on, and pick **LeCam Virtual Camera**. |
+| **Linux — OBS Studio** | **PipeWire camera** *(rootless)* | Toggle **PipeWire camera** on — no kernel module needed. In OBS Studio, add **Video Capture Device (PipeWire)** and select **LeCam Virtual Camera**. |
+| **macOS — OBS Studio** | **Syphon Metal camera** *(zero entitlements)* | Toggle **Syphon Metal camera** on. In OBS Studio, add a **Syphon Client** source and pick **LeCam** for 60 fps zero-copy sharing. *(An optional Xcode `CMIOExtensionProvider` scaffold for system-wide macOS webcam sharing is also included in [`packaging/macos/LeCamCameraExtension/`](packaging/macos/LeCamCameraExtension/).)* |
 
-### Using Your Phone as a Webcam
+- **Privacy Slate & Output Scaling**: Expand **Size, slate & setup** to pause the virtual camera feed onto a clean slate or custom image (PNG/JPEG/WebP), or scale/crop output to `Match`, `720p`, `1080p`, `480p`, or `9:16` vertical.
 
-Click the **Phone / Sources** button in the top bar (or search `Phone Link` in `Ctrl+K`):
-1. **Phone Link (QR — Zero App)**: Start the server and scan the QR code with your phone browser over Wi-Fi, or enable **Android USB mode (`adb reverse`)** with USB Debugging enabled to stream over a USB cable (`http://127.0.0.1:8765`) with minimal latency.
-2. **Larix Broadcaster (RTMP Push)**: Switch to the **Larix / RTMP** tab, start the RTMP ingest server, and paste the displayed `rtmp://<your-lan-ip>:1935/live/lecam` URL into Larix Broadcaster's Connections list.
-3. **Pull Network Stream**: Switch to **Network Stream** and enter any HTTP MJPEG (e.g., IP Webcam), RTSP, or SRT URL.
+### Using Your Phone as a Webcam (Android & iPhone)
 
-### Custom Color Schemes with Matugen, Noctalia, or Pywal
+Click the **Phone / Sources** button in the top bar (or press `Ctrl+K` → search `Phone Link`). LeCam supports **three** ways to connect your smartphone — all with full GPU filters, AI blur, recording, and Virtual Camera output:
 
-Press `Alt+C` (or open **Settings → General → Color scheme**) and select **Custom (`theme.toml`)**. LeCam automatically watches `~/.config/lecam/theme.toml` and live-reloads colors whenever the file changes—no restart needed.
+#### 1. Phone Link (QR — Zero App Required, Android & iPhone)
+- **Wi-Fi (Android & iPhone)**: Open the **Phone Link (QR)** tab and scan the QR code with your phone's camera app. LeCam generates a local pure-Rust ECDSA P-256 HTTPS certificate (`https://<lan-ip>:8765`, zero `openssl` dependency) so both **iOS Safari** and **Android Chrome** grant camera permission.
+  - *First-time browser notice*: Because the certificate is local & self-signed, tap **Show Details → Visit this website** (iOS Safari) or **Advanced → Proceed** (Android Chrome), then tap **Start Camera**.
+- **Wired Android USB Mode (Ultra-Low Latency, Zero Wi-Fi Jitter)**:
+  1. Enable **USB Debugging** on your Android phone and plug in a USB cable.
+  2. Toggle **Android USB mode (`adb reverse`)** on inside the Phone Link modal.
+  3. If `adb` isn't installed yet, click LeCam's **1-Click Install Android Platform-Tools** button (automatically downloads Google's official `platform-tools` into LeCam's data directory — no manual PATH editing).
+  4. Open `http://127.0.0.1:8765` in Chrome on your phone (plain HTTP over USB loopback — no HTTPS prompt needed).
 
-- Click **Copy Matugen template** inside **Settings → General** to copy a ready-to-use Material You template targeting `~/.config/lecam/theme.toml`, or click **Clone current to theme.toml** to export any built-in palette as a starting point.
-- Both `[dark]` / `[light]` tables and flat top-level keys (e.g. `background`, `surface`, `primary`, `foreground`) are supported; any omitted color role automatically derives with contrast-safe foreground text.
+#### 2. Larix Broadcaster / Mobile OBS / Moblin (RTMP Push — Android & iPhone, All OSes)
+Works natively on **Linux** (GStreamer HW decode), **Windows** (Media Foundation low-latency H.264 MFT), and **macOS** (Apple VideoToolbox HW decode):
+1. Switch to the **Larix / RTMP** tab — LeCam starts a local pure-Rust RTMP server and shows `rtmp://<your-lan-ip>:1935/live/lecam`.
+2. In **Larix Broadcaster** (iOS/Android), **Moblin** (iOS), or **OBS**, add a new connection with that exact URL (**Mode: Video only**, **Codec: H.264 / AVC**).
+3. Tap **Start** on your phone — LeCam automatically receives the hardware-decoded H.264 feed and switches to it.
+
+#### 3. Pull Network Stream (IP Webcam, DroidCam, RTSP / HTTP MJPEG / SRT)
+Switch to the **Network Stream** tab, give the camera a name, and paste any `http://.../video` (IP Webcam / DroidCam MJPEG), `rtsp://...`, or `srt://...` URL. Saved network cameras stay accessible directly in your top-bar device switcher.
+
+### Virtual Input Sources (Screen Share, Image, Video)
+
+Click the **Phone / Sources** button → **Virtual Sources** tab (or press `Ctrl+K` → `Screen Share`):
+- **Desktop Screen / Window Share**: Stream your screen through LeCam's shaders, overlays, and Virtual Camera (Portal/PipeWire on Linux, GDI on Windows, ScreenCaptureKit on macOS).
+- **Static Image or Looping Video File**: Browse for any image (`PNG` / `JPEG` / `WebP`) or video file to use as a live camera source (useful for testing LUTs, overlays, or displaying holding screens on a call).
+
+### Recording, Microphone Studio DSP & Snapshots
+
+Open the **Output** tab in the sidebar:
+- **Container & Codec**:
+  - **Windows & macOS**: Defaults cleanly to native hardware-accelerated **MP4** (`H.264` or `HEVC` + `48 kHz AAC`).
+  - **Linux**: Defaults to crash-safe **MKV** and also supports **Fragmented MP4** and **WebM**, with **Auto HW** (NVENC / VA-API), `H.264`, `HEVC`, `AV1`, `VP9`, and automatic software fallback.
+- **Bitrate & Pause/Resume**: Choose `3M`, `6M`, `12M`, or `20M` bitrate, pause/resume mid-recording without splitting the file, and rely on wall-clock VFR timestamps so audio and video always remain locked in sync.
+- **Studio Microphone DSP**: Pick any system microphone, monitor the live dBFS level bar, and pick a 1-click preset (**Natural**, **Broadcast**, **Noisy Room**, **Raw**) — or expand **Audio DSP tuning** to dial in RNNoise suppression strength, gate threshold (`-60` to `-10 dB`), 85 Hz rumble filter, 3:1 vocal compressor, and `-1 dBFS` peak limiter.
+- **Snapshots & Gallery**: Choose **PNG**, **JPEG**, **WebP**, or **AVIF**; adjust **Self-Timer** (`0s` / `3s` / `5s` / `10s`) and **Burst Count** (`1×` / `3×` / `5×` / `10×`) directly from the stage dock or Output tab; optionally copy every snapshot to your clipboard; and press `G` to open the built-in photo lightbox.
+
+### Effects, 3D LUTs, Overlays & Custom WGSL Shaders
+
+Open the **Effects** tab in the sidebar:
+- **Modular Stack**: Click **Add effect** at the top to add shaders; reorder effects with up/down arrows, collapse/expand individual effect cards, reset single parameters or whole cards, and drag the **A/B Split Compare** divider (`B`) right on the video canvas.
+- **Built-in GPU Effects**:
+  - *AI & Matte*: **AI Background Blur & Matte** (Bokeh Blur, Virtual Background Image, Studio Desaturate, Dark Studio)
+  - *Color & Tone*: **Color Grade**, **Tone Curves**, **3D `.cube` LUT**, **Monochrome / Sepia**, **Chroma Key**
+  - *Detail & Lens*: **Unsharp Mask**, **Bilateral Denoise**, **Gaussian Blur**, **Vignette**, **Film Grain**, **Digital PTZ & Rotate**
+  - *Overlays & Stylize*: **Corner Watermark** (independent image & placement), **Full-Frame Border Overlay** (independent image & opacity), **Pixelate**, **Edge Glow**, **CRT Scanlines**
+- **Hardware Sensor Image Controls**: Expand **Camera image & color tuning** at the bottom of the Effects tab for direct hardware Brightness, Contrast, Saturation, Sharpness, Gamma, and White Balance (or search any control by name in `Ctrl+K` to jump straight to it).
+- **Custom WGSL Shaders**: Drop `.wgsl` fragment shaders into your LeCam shaders folder (`~/.config/lecam/shaders/` on Linux, `%APPDATA%\LeCam\shaders\` on Windows, `~/Library/Application Support/LeCam/shaders/` on macOS — click **Folder →** in the Effect Library or **Settings → Diagnostics**). LeCam validates shaders with `naga` and hot-reloads them live.
+- **Presets & Scene Profiles**: Switch to the **Presets** tab for 5 built-in looks (**Natural**, **Studio Crisp**, **Warm Cinema**, **Low Light Boost**, **Classic B&W**) with live rendered GPU thumbnail swatches, save your own per-camera presets, and bind global **Scene Profiles** (**Meeting**, **Streaming**, **Low Light**).
+
+### On-Demand Local AI (Background Blur & Auto-Framing)
+
+AI models are **never bundled** in the binary and run **100% locally on CPU** via pure-Rust `tract-onnx` on a background thread so preview FPS stays smooth:
+- **AI Background Blur & Matte** *(452 KB Selfie Segmentation ONNX)*: Add the effect in **Effects** — LeCam prompts once to download the SHA-256 verified weights into your local models folder. Supports both landscape webcams and portrait phone streams, with **Virtual Background Image** (`PNG` / `JPEG` / `WebP`).
+- **Smart Auto-Framing (Center Stage)** *(1.3 MB UltraFace-320 ONNX)*: Enable in **Camera → Smart Auto-Framing** to automatically pan and zoom smoothly around faces with configurable **Tightness** (Wide / Medium / Close), **Speed** (Calm / Balanced / Snappy), and **Headroom**.
+- Manage or delete downloaded weights anytime in **Settings → Diagnostics → On-Demand AI Models**.
+
+### Color Schemes & Live Wallpaper Sync (Matugen / Noctalia / Pywal)
+
+Press `Alt+C` (or open **Settings → General → Color scheme**):
+- **9 Built-in Dark + Light Schemes**: **LeCam Gold** (Default), **Catppuccin** (Mocha / Latte), **Gruvbox**, **Tokyo Night** (Night / Day), **Nord**, **Rosé Pine** (Main / Dawn), **Everforest**, **Kanagawa** (Wave / Lotus), and **Solarized**.
+- **Custom `theme.toml` with Live Hot-Reload**: Select **Custom (`theme.toml`)** and LeCam automatically watches your `theme.toml` file, updating colors immediately on save with zero restart.
+  - Click **Copy Matugen template** in **Settings → General** for a drop-in Material You template, or **Clone current to theme.toml** to customize any built-in palette.
+  - Supports both `[dark]` / `[light]` tables and flat top-level keys; omitted roles derive automatically with contrast-safe foreground text.
 
 ```toml
 # ~/.config/lecam/theme.toml (Matugen / Noctalia example)
@@ -210,31 +217,18 @@ primary_foreground = "{{colors.on_primary.dark.hex}}"
 danger = "{{colors.error.dark.hex}}"
 ```
 
-### Custom WGSL Shaders
+### Workspace Customization & Quick Search (`Ctrl+K`)
 
-Drop any `.wgsl` fragment shader into `~/.config/lecam/shaders/` (or open the folder from **Effects → Effect library → Folder →** or **Settings → Diagnostics**). LeCam validates shaders with `naga` and reloads them live when edited or when clicking **Reload custom WGSL**.
-
-### Remote Control & Automation (`lecam-cli ctl`)
-
-When LeCam is running, it exposes a user-private (`0600`) Unix socket at `$XDG_RUNTIME_DIR/lecam.sock`. Use `lecam-cli ctl` in Hyprland/Sway keybinds, Elgato Stream Deck, Waybar, or scripts:
-
-```bash
-lecam-cli --json ctl status                          # Live status JSON
-lecam-cli ctl snapshot                               # Trigger snapshot
-lecam-cli ctl toggle-record                          # Start / stop recording
-lecam-cli ctl toggle-vcam                            # Start / stop virtual camera
-lecam-cli ctl vcam pause                             # Toggle privacy slate
-lecam-cli ctl preset studio_crisp                    # Apply a camera preset
-lecam-cli ctl effect background_matte toggle         # Toggle AI Background Blur
-lecam-cli ctl auto-frame toggle                      # Toggle Smart Auto-Framing
-lecam-cli ctl camera release                         # Release camera for OBS/Meet
-```
+- **`Ctrl+K` Quick Search**: Search any effect, camera control (e.g. `Brightness`, `Exposure`, `Focus`), color scheme, settings section (`Font Size`, `Capture Folders`, `AI Models`), preset, camera source, or action. Pressing **Enter** automatically opens the right tab or Settings section, expands its collapsible panel, **scrolls directly to that exact setting**, and highlights it.
+- **Resizable & Drag-to-Dock Sidebar**: Drag the inner border of the sidebar to resize (`320–640 px`), or grab the grip handle (`⋮⋮`) next to the tab bar to drag-and-drop the sidebar between **Left** and **Right**.
+- **Interface Font Scaling**: Adjust UI text size (`85%–145%`) via Small / Default / Large / XL presets or `−`/`+` 5% steps in **Settings → General**.
+- **Calibrated Sliders**: Every slider features a tick scale, default anchor notch, 1-step `−`/`+` buttons, click-to-type exact numeric entry, hover `(i)` descriptions, and individual reset buttons.
 
 ---
 
 ## Keyboard Shortcuts
 
-All shortcuts can be customized live in **Settings → Shortcuts** (`Ctrl+,`) using either a **single key** or a **modifier combo**. You can also add **Custom Shortcuts** to toggle any specific shader effect, apply any preset, switch cameras, cycle timer/burst/framing guide, toggle the sidebar, or cycle color schemes. Camera shortcuts only trigger on the live camera view (never while editing Settings, Gallery, or text inputs).
+Rebind any built-in shortcut or create **Custom Shortcuts** (single key or modifier combo) to toggle specific shader effects, apply presets, switch cameras, or trigger studio features in **Settings → Shortcuts** (`Ctrl+,`). Live camera shortcuts are strictly scoped so they never fire while inside Settings, Gallery, Quick Search, or text fields.
 
 | Default Shortcut | Action |
 |---|---|
@@ -249,59 +243,150 @@ All shortcuts can be customized live in **Settings → Shortcuts** (`Ctrl+,`) us
 | `B` | Toggle A/B split-screen effect comparison |
 | `G` | Open / close recent captures gallery & photo lightbox |
 | `Left` / `Right` | Step through captures inside the gallery |
-| `F` | Toggle Focus Mode (hide chrome) |
+| `F` | Toggle Focus Mode (hide UI chrome) |
 | `H` | Toggle live performance HUD |
 | `Esc` | Close active overlay, modal, or lightbox |
 | `Ctrl+Q` | Quit LeCam |
 
 ---
 
-## Headless CLI (`lecam-cli`)
+## CLI & Remote Control (`lecam-cli`)
 
-In addition to live `ctl` remote control, `lecam-cli` supports standalone inspection, capture, and benchmarking:
+### Live IPC Remote Control (`lecam-cli ctl`)
+
+While LeCam is running, it listens on a user-private local IPC channel (`$XDG_RUNTIME_DIR/lecam.sock` on Linux, `/tmp/lecam-<uid>.sock` on macOS, `\\.\pipe\lecam-ctl-<user>` on Windows) for Hyprland/Sway keybinds, Elgato Stream Deck, Waybar, AutoHotkey, or shell scripts:
 
 ```bash
-# List cameras, loopback nodes, and microphone sources (add --json for JSON)
-lecam-cli devices
-
-# Inspect formats, resolutions, frame rates, and controls
-lecam-cli inspect
-
-# Take a snapshot or record a test clip
-lecam-cli snapshot --format png
-lecam-cli record --seconds 5
-
-# Benchmark capture + GPU pipeline throughput
-lecam-cli bench --seconds 5
-
-# Run without a physical webcam using the built-in synthetic test generator
-lecam-cli --synthetic bench --seconds 3
+lecam-cli --json ctl status                          # Live JSON status (camera, FPS, rec, vcam)
+lecam-cli ctl snapshot                               # Take snapshot
+lecam-cli ctl toggle-record                          # Start / stop recording
+lecam-cli ctl toggle-vcam                            # Start / stop virtual camera
+lecam-cli ctl vcam pause                             # Toggle privacy slate
+lecam-cli ctl preset studio_crisp                    # Apply a camera preset
+lecam-cli ctl effect background_matte toggle         # Toggle AI Background Blur
+lecam-cli ctl auto-frame toggle                      # Toggle Smart Auto-Framing
+lecam-cli ctl camera release                         # Release physical camera for OBS/Meet
 ```
+
+### Standalone Headless CLI
+
+```bash
+lecam-cli devices                  # List cameras, virtual outputs, and microphones (add --json)
+lecam-cli inspect                  # Inspect supported resolutions, FPS, pixel formats, and controls
+lecam-cli snapshot --format png    # Capture a still photo headlessly
+lecam-cli record --seconds 5       # Record a 5-second test video
+lecam-cli bench --seconds 5        # Benchmark capture + GPU pipeline throughput
+lecam-cli --synthetic bench        # Run without a physical webcam using the synthetic test feed
+```
+
+---
+
+## Building from Source
+
+### Linux
+
+Install system dependencies:
+
+- **Arch Linux**:
+  ```bash
+  sudo pacman -S rust clang pkgconf libjpeg-turbo gstreamer gst-plugins-base \
+    gst-plugins-good gst-plugin-pipewire libpipewire systemd-libs libxkbcommon \
+    libxcb wayland vulkan-icd-loader
+  # Optional: hardware encoders, virtual camera loopback, wired Android USB Phone Link
+  sudo pacman -S gst-plugins-bad gst-plugins-ugly v4l2loopback-dkms linux-headers android-tools
+  ```
+- **Ubuntu / Debian**:
+  ```bash
+  sudo apt install clang libclang-dev pkg-config libturbojpeg0-dev libudev-dev \
+    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
+    gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+    gstreamer1.0-pipewire libpipewire-0.3-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+    libwayland-dev libfontconfig1-dev
+  ```
+- **Fedora**:
+  ```bash
+  sudo dnf install clang clang-devel pkgconf-pkg-config turbojpeg-devel systemd-devel \
+    gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good \
+    pipewire-devel pipewire-gstreamer libxkbcommon-devel libxkbcommon-x11-dev \
+    libxcb-devel wayland-devel fontconfig-devel
+  ```
+
+Build & install into `~/.local` (or run directly):
+```bash
+./packaging/install-local.sh
+# or:
+cargo run -p lecam-app --release
+```
+
+### Windows
+
+Requires Rust (MSVC toolchain), Visual Studio Build Tools (C++ desktop workload), and `cmake` + `nasm` (for `libjpeg-turbo` build):
+```powershell
+cargo build --release -p lecam-app -p lecam-cli
+```
+To also build the optional user-mode DirectShow Virtual Camera DLL (`lecam_vcam_win.dll`) from an x64 Native Tools Command Prompt:
+```bat
+cl /LD /O2 /EHsc /DUNICODE /D_UNICODE packaging\windows\vcam-dll\lecam_vcam_win.cpp /Fe:lecam_vcam_win.dll /link /DEF:packaging\windows\vcam-dll\lecam_vcam_win.def ole32.lib oleaut32.lib uuid.lib advapi32.lib user32.lib strmiids.lib
+```
+
+### macOS
+
+Requires Xcode Command Line Tools (`xcode-select --install`), Rust (`aarch64-apple-darwin`), and `cmake` (`brew install cmake`):
+```bash
+cargo build --release -p lecam-app -p lecam-cli
+./packaging/macos/bundle-dmg.sh   # optional: builds LeCam.app + LeCam.dmg
+```
+
+---
+
+## Troubleshooting & FAQ
+
+- **Another app (OBS / Chrome / Meet) can't open my webcam while LeCam is open**
+  - *Recommended*: Enable LeCam's **Virtual Camera** (`V`) and select **LeCam Virtual Camera** in OBS/Meet/Zoom so every app gets your processed feed simultaneously.
+  - *Or* click the **Release Camera** toggle in LeCam's top bar (or run `lecam-cli ctl camera release`) to temporarily yield the physical camera without closing LeCam. On Linux with PipeWire + WirePlumber, LeCam also automatically captures via PipeWire for multi-app camera sharing.
+- **Windows: "LeCam Virtual Camera" doesn't appear in Chrome / Meet / OBS / Discord**
+  - If you used the portable ZIP, right-click `register-vcam.bat` → **Run as administrator** (or click **Register Virtual Camera DLL** in **Output → Virtual camera**), then restart your browser/OBS.
+- **Windows: SmartScreen warning on installer/exe**
+  - Click **More info → Run anyway**. Releases are built directly from public GitHub Actions workflows and include `SHA256SUMS-windows.txt`.
+- **macOS: "LeCam is damaged and can't be opened" or camera/mic stays blank**
+  - Run `xattr -dr com.apple.quarantine /Applications/LeCam.app` once after copying to Applications.
+  - Verify **System Settings → Privacy & Security → Camera** and **Microphone** allow **LeCam**, then reopen LeCam.
+- **iPhone Safari shows a certificate warning when scanning the Phone Link QR code**
+  - Expected for local LAN HTTPS! Tap **Show Details → Visit this website** once to allow camera access over your local Wi-Fi, or use **Larix Broadcaster / Moblin** via the **Larix / RTMP** tab for native H.264 streaming.
+- **Android USB mode (`adb reverse`) doesn't detect my phone**
+  - Enable **Developer Options → USB Debugging** on your phone, accept the *"Allow USB debugging?"* prompt on the phone screen, and ensure your USB cable supports data (not charge-only). Click LeCam's **Install Android Platform-Tools** button if `adb` is missing.
+- **Linux: Google Meet shows an exclamation mark on PipeWire Virtual Camera**
+  - Use **V4L2 loopback (`/dev/video10`)** for Chromium/Firefox/Google Meet/Discord, and **PipeWire camera** for OBS Studio.
+- **Need to report a bug?**
+  - Open **Settings → Diagnostics** (`Ctrl+,`) to inspect active backend/GPU/encoder info, run the live FPS verifier, and click **Copy Diagnostic JSON** or **Open Log File** to attach to a [GitHub Issue](https://github.com/Lavn1sh/lecam/issues).
 
 ---
 
 ## Workspace Architecture
 
-See [docs/architecture.md](docs/architecture.md) for deep technical details on the shared-device zero-copy GPU preview pipeline.
+See [docs/architecture.md](docs/architecture.md) for deep technical details on the GPU preview pipeline.
 
 ```text
 lecam/
 ├── crates/
 │   ├── lecam-core/      # Domain types, formats, controls, recycling FramePool
-│   ├── lecam-config/    # XDG settings, theme.toml, presets, scene profiles, custom shortcuts
-│   ├── lecam-capture/   # PipeWire + V4L2 capture, Phone Link QR/USB, RTMP/RTSP, Portal Screen/Image/Video sources
-│   ├── lecam-gpu/       # Shared/headless wgpu pipeline, turbojpeg, WGSL effects, 3D LUTs, overlays
-│   ├── lecam-ai/        # On-demand SHA-256 model manager + pure-Rust tract-onnx segmentation & face auto-framing
-│   ├── lecam-output/    # Pure-Rust nnnoiseless DSP + dynamics, GStreamer recorder, PipeWire & V4L2 vcam
-│   ├── lecam-engine/    # Headless coordinator, Unix-socket IPC server, & latest-wins PreviewMailbox
-│   ├── lecam-app/       # Native GPUI Kit desktop studio, Quick Search, Settings, Gallery, live theme watcher
+│   ├── lecam-config/    # Cross-platform settings, theme.toml, presets, profiles, custom shortcuts
+│   ├── lecam-capture/   # PipeWire/V4L2, Windows MF, macOS AVFoundation/ScreenCaptureKit, Phone Link QR/USB (rustls/ECDSA), RTMP H.264 ingest (GStreamer/MF MFT/VideoToolbox), HTTP/RTSP/SRT & virtual sources
+│   ├── lecam-gpu/       # Shared/owned wgpu pipeline (Vulkan/DX12/Metal), turbojpeg, WGSL effects, 3D LUTs, overlays
+│   ├── lecam-ai/        # On-demand SHA-256 model manager + pure-Rust tract-onnx segmentation & auto-framing
+│   ├── lecam-output/    # Pure-Rust nnnoiseless DSP + VFR RecordingClock, GStreamer / MF / VideoToolbox recorders, PipeWire / V4L2 / Win COM / macOS Syphon vcams
+│   ├── lecam-engine/    # Headless coordinator, Unix-socket & Named Pipe IPC server, latest-wins PreviewMailbox
+│   ├── lecam-app/       # Native GPUI Kit desktop studio, Quick Search with auto-scroll, Settings, Gallery, live theme watcher
 │   └── lecam-cli/       # Headless inspection, capture, benchmark, and `ctl` IPC remote control CLI
 ├── shaders/             # Embedded WGSL color conversion, effects, AI matte, and A/B split shaders
-├── assets/              # App icons (SVG, 256px, 512px), .desktop entry, AppStream metainfo, phone_link.html
+├── assets/              # App icons (SVG, PNG, ICO), .desktop entry, AppStream metainfo, phone_link.html
 └── packaging/
     ├── flatpak/         # Flathub-ready Flatpak manifest & build guide
     ├── aur/             # Arch Linux PKGBUILD & PKGBUILD-bin
-    └── install-local.sh # Local ~/.local installer script
+    ├── windows/         # DirectShow Virtual Camera COM DLL, Inno Setup script, Scoop & Winget manifests
+    ├── macos/           # Info.plist, DMG bundler, Homebrew Cask, optional CMIO Camera Extension scaffold
+    └── install-local.sh # Local Linux ~/.local installer script
 ```
 
 ## License

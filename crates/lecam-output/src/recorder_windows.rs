@@ -449,7 +449,12 @@ pub(crate) fn start_windows_recording(
     }
 
     let slug = local_timestamp_slug();
-    let path = output_dir.join(format!("lecam_{slug}.mp4"));
+    let prefix = if spec.filename_prefix.trim().is_empty() {
+        "lecam"
+    } else {
+        spec.filename_prefix.trim()
+    };
+    let path = output_dir.join(format!("{prefix}_{slug}.mp4"));
 
     // Verify we can open a WASAPI microphone before initializing the audio track in IMFSinkWriter
     let want_audio = spec.include_audio;
@@ -516,10 +521,13 @@ pub(crate) fn start_windows_recording(
             let _ = init_tx.send(Ok((encoder_summary, fallback_notice)));
 
             // Optional WASAPI capture worker pushing denoised 48 kHz stereo PCM16 chunks
+            // Gated on `video_started` so audio and video anchor cleanly at t = 0 together.
             let audio_stop = Arc::new(AtomicBool::new(false));
+            let video_started = Arc::new(AtomicBool::new(false));
             let (audio_tx, audio_rx) = bounded::<Vec<u8>>(48);
             let audio_join = if audio_stream.is_some() {
                 let stop_a = Arc::clone(&audio_stop);
+                let started_a = Arc::clone(&video_started);
                 let paused_a = Arc::clone(&paused_bg);
                 let mic_a = Arc::clone(&mic_bg);
                 thread::Builder::new()
@@ -552,7 +560,9 @@ pub(crate) fn start_windows_recording(
                             let db = compute_rms_dbfs(&stereo_48k);
                             mic_a.store((db * 100.0) as i32, Ordering::Relaxed);
 
-                            if !paused_a.load(Ordering::Relaxed) {
+                            if started_a.load(Ordering::Relaxed)
+                                && !paused_a.load(Ordering::Relaxed)
+                            {
                                 stereo_f32_to_i16_le_bytes(&stereo_48k, &mut pcm_bytes);
                                 let _ = audio_tx.try_send(pcm_bytes.clone());
                             }
@@ -563,15 +573,17 @@ pub(crate) fn start_windows_recording(
                 None
             };
 
-            let frame_dur_100ns = 10_000_000i64 / i64::from(fps);
-            let mut video_ts_100ns = 0i64;
+            let mut clock = crate::dsp::RecordingClock::new(fps);
             let mut audio_samples_written = 0u64;
             let mut is_paused = false;
 
             while let Ok(msg) = rx.recv() {
-                // Drain ready denoised audio chunks before writing the next video frame
+                // Drain ready denoised audio chunks once the first video frame has anchored t = 0
                 if let Some(a_idx) = audio_stream {
                     while let Ok(pcm) = audio_rx.try_recv() {
+                        if !clock.is_started() {
+                            continue;
+                        }
                         let sample_frames = (pcm.len() / 4) as u64; // 2 ch * 2 bytes
                         if sample_frames == 0 {
                             continue;
@@ -589,6 +601,7 @@ pub(crate) fn start_windows_recording(
                 match msg {
                     RecorderControlMsg::SetPaused(p) => {
                         is_paused = p;
+                        clock.set_paused(p, std::time::Instant::now());
                     }
                     RecorderControlMsg::Stop => break,
                     RecorderControlMsg::Frame(frame) => {
@@ -599,13 +612,15 @@ pub(crate) fn start_windows_recording(
                         if frame.nv12.len() < expected_nv12 {
                             continue;
                         }
+                        let (video_ts_100ns, frame_dur_100ns) =
+                            clock.next_video_pts_and_dur_100ns(std::time::Instant::now());
                         if let Ok(sample) = make_mf_sample(
                             &frame.nv12[..expected_nv12],
                             video_ts_100ns,
                             frame_dur_100ns,
                         ) && unsafe { writer.WriteSample(video_stream, &sample) }.is_ok()
                         {
-                            video_ts_100ns += frame_dur_100ns;
+                            video_started.store(true, Ordering::Relaxed);
                             fw_bg.fetch_add(1, Ordering::Relaxed);
                         }
                     }

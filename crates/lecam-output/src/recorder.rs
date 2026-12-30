@@ -959,7 +959,7 @@ impl GstRecorder {
 
         let fw_bg = Arc::clone(&frames_written);
         let mic_bg = Arc::clone(&mic_level_centi_db);
-        let frame_dur_ns = 1_000_000_000u64 / u64::from(fps);
+        let mut clock = crate::dsp::RecordingClock::new(fps);
 
         let worker = thread::Builder::new()
             .name("lecam-gst-recorder".to_owned())
@@ -977,6 +977,7 @@ impl GstRecorder {
 
                     match msg {
                         RecorderControlMsg::SetPaused(p) => {
+                            clock.set_paused(p, Instant::now());
                             let target = if p {
                                 gst::State::Paused
                             } else {
@@ -990,9 +991,11 @@ impl GstRecorder {
                                 continue;
                             }
                             let _ = frame.capture_ts;
+                            let (_, actual_dur_ns) =
+                                clock.next_video_pts_and_dur_ns(Instant::now());
                             let mut gst_buf = gst::Buffer::from_mut_slice(frame.nv12);
                             if let Some(buf_mut) = gst_buf.get_mut() {
-                                buf_mut.set_duration(gst::ClockTime::from_nseconds(frame_dur_ns));
+                                buf_mut.set_duration(gst::ClockTime::from_nseconds(actual_dur_ns));
                             }
                             if appsrc.push_buffer(gst_buf).is_ok() {
                                 fw_bg.fetch_add(1, Ordering::Relaxed);

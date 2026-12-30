@@ -9,7 +9,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
-        scroll::ScrollableElement as _,
+        scroll::Scrollbar,
         switch::Switch,
     },
     prelude::FluentBuilder as _,
@@ -70,6 +70,8 @@ impl LeCamApp {
         self.settings_modal_open = true;
         self.settings_modal_tab = tab;
         self.highlighted_setting = None;
+        self.pending_settings_scroll = false;
+        self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
         self.capturing_shortcut = None;
         cx.notify();
     }
@@ -85,6 +87,7 @@ impl LeCamApp {
         self.settings_modal_open = true;
         self.settings_modal_tab = tab;
         self.highlighted_setting = Some(section);
+        self.pending_settings_scroll = true;
         self.capturing_shortcut = None;
         cx.notify();
     }
@@ -92,6 +95,7 @@ impl LeCamApp {
     pub(crate) fn close_settings_modal(&mut self, cx: &mut Context<Self>) {
         self.settings_modal_open = false;
         self.highlighted_setting = None;
+        self.pending_settings_scroll = false;
         self.capturing_shortcut = None;
         cx.notify();
     }
@@ -308,7 +312,11 @@ impl LeCamApp {
         .detach();
     }
 
-    pub(crate) fn render_settings_modal(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_settings_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let card_bg = cx.theme().popover;
         let well_bg = cx.theme().muted;
         let border = cx.theme().border;
@@ -395,8 +403,12 @@ impl LeCamApp {
                         settings_group(cx, "Appearance & Layout")
                             .child(
                                 div()
+                                    .id("set-anchor-theme")
                                     .p_2()
                                     .rounded_lg()
+                                    .anchor_scroll(
+                                        hl_theme.then(|| self.settings_scroll_anchor.clone()),
+                                    )
                                     .when(hl_theme, |d| {
                                         d.bg(primary.opacity(0.10))
                                             .border_1()
@@ -549,8 +561,12 @@ impl LeCamApp {
                                     .collect();
 
                                 div()
+                                    .id("set-anchor-schemes")
                                     .p_2()
                                     .rounded_lg()
+                                    .anchor_scroll(
+                                        hl_schemes.then(|| self.settings_scroll_anchor.clone()),
+                                    )
                                     .border_t_1()
                                     .border_color(if hl_schemes || hl_theme {
                                         primary.opacity(0.65)
@@ -783,8 +799,12 @@ impl LeCamApp {
                             })
                             .child(
                                 div()
+                                    .id("set-anchor-font")
                                     .p_2()
                                     .rounded_lg()
+                                    .anchor_scroll(
+                                        hl_font.then(|| self.settings_scroll_anchor.clone()),
+                                    )
                                     .border_t_1()
                                     .border_color(if hl_font {
                                         primary.opacity(0.65)
@@ -901,8 +921,12 @@ impl LeCamApp {
                             )
                             .child(
                                 div()
+                                    .id("set-anchor-sidebar")
                                     .p_2()
                                     .rounded_lg()
+                                    .anchor_scroll(
+                                        hl_sidebar.then(|| self.settings_scroll_anchor.clone()),
+                                    )
                                     .border_t_1()
                                     .border_color(if hl_sidebar {
                                         primary.opacity(0.65)
@@ -1003,6 +1027,10 @@ impl LeCamApp {
                     )
                     .child(
                         settings_group(cx, "Window & Background Behavior")
+                            .id("set-anchor-window")
+                            .anchor_scroll(
+                                hl_window.then(|| self.settings_scroll_anchor.clone()),
+                            )
                             .when(hl_window, |d| d.border_color(primary.opacity(0.75)))
                             .child(
                                 div()
@@ -1092,6 +1120,10 @@ impl LeCamApp {
                     )
                     .child(
                         settings_group(cx, "Capture Folders")
+                            .id("set-anchor-folders")
+                            .anchor_scroll(
+                                hl_folders.then(|| self.settings_scroll_anchor.clone()),
+                            )
                             .when(hl_folders, |d| d.border_color(primary.opacity(0.75)))
                             .child(
                                 div()
@@ -1695,6 +1727,8 @@ impl LeCamApp {
                 };
 
                 let custom_section = settings_group(cx, "Custom Effect, Preset & Feature Shortcuts")
+                    .id("set-anchor-custom-shortcuts")
+                    .anchor_scroll(hl_custom.then(|| self.settings_scroll_anchor.clone()))
                     .when(hl_custom, |d| d.border_color(primary.opacity(0.75)))
                     .child(
                         div()
@@ -2021,6 +2055,11 @@ impl LeCamApp {
                     .child(settings_group(cx, "Hardware & Pipeline Details").children(meta_rows))
                     .child(
                         settings_group(cx, "On-Demand AI Models (Optional)")
+                            .id("set-anchor-ai-models")
+                            .anchor_scroll(
+                                (self.highlighted_setting == Some(SettingsSection::AiModels))
+                                    .then(|| self.settings_scroll_anchor.clone()),
+                            )
                             .when(self.highlighted_setting == Some(SettingsSection::AiModels), |d| {
                                 d.border_color(primary.opacity(0.75))
                             })
@@ -2440,15 +2479,28 @@ impl LeCamApp {
                             ),
                     )
                     .child(tab_bar)
-                    .child(
+                    .child({
+                        if self.pending_settings_scroll {
+                            self.pending_settings_scroll = false;
+                            self.settings_scroll_anchor.scroll_to(window, cx);
+                        }
                         div()
-                            .id("settings-modal-scroll")
+                            .relative()
                             .flex_1()
+                            .min_h_0()
                             .max_h(px(500.0))
-                            .pr_1()
-                            .overflow_y_scrollbar()
-                            .child(body),
-                    ),
+                            .child(
+                                div()
+                                    .id("settings-modal-scroll")
+                                    .size_full()
+                                    .max_h(px(500.0))
+                                    .pr_2()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.settings_scroll)
+                                    .child(body),
+                            )
+                            .child(Scrollbar::vertical(&self.settings_scroll))
+                    }),
             )
     }
 }

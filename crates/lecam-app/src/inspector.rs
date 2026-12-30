@@ -4,7 +4,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         input::Input,
-        scroll::ScrollableElement as _,
+        scroll::Scrollbar,
         slider::Slider,
         switch::Switch,
         tooltip::Tooltip,
@@ -29,7 +29,7 @@ use lecam_output::{
 };
 
 use crate::{
-    app::{InspectorTab, LeCamApp, NumericEditTarget},
+    app::{InspectorHighlight, InspectorTab, LeCamApp, NumericEditTarget},
     help_copy::{control_description, effect_description, effect_param_description},
     settings_modal::SettingsTab,
 };
@@ -122,6 +122,9 @@ impl LeCamApp {
                         let btn = if selected { btn.primary() } else { btn.ghost() };
                         btn.on_click(cx.listener(move |this, _, _, cx| {
                             this.active_tab = tab;
+                            this.highlighted_inspector = None;
+                            this.pending_inspector_scroll = false;
+                            this.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                             this.sync_mic_monitor();
                             if tab == InspectorTab::Presets && this.preset_swatches.is_empty() {
                                 this.engine.send(Command::GeneratePresetSwatches);
@@ -137,6 +140,11 @@ impl LeCamApp {
             InspectorTab::Output => self.render_output_tab(window, cx).into_any_element(),
             InspectorTab::Presets => self.render_presets_tab(cx).into_any_element(),
         };
+
+        if self.pending_inspector_scroll {
+            self.pending_inspector_scroll = false;
+            self.inspector_scroll_anchor.scroll_to(window, cx);
+        }
 
         let panel_w = self.panel_width.clamp(320.0, 640.0);
         let panel_on_left = self.panel_side == PanelSide::Left;
@@ -154,13 +162,21 @@ impl LeCamApp {
             .child(tab_bar)
             .child(
                 div()
-                    .id("inspector-scroll")
+                    .relative()
                     .flex_1()
-                    .p_3()
-                    .v_flex()
-                    .gap_3()
-                    .overflow_y_scrollbar()
-                    .child(body),
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("inspector-scroll")
+                            .size_full()
+                            .p_3()
+                            .v_flex()
+                            .gap_3()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inspector_scroll)
+                            .child(body),
+                    )
+                    .child(Scrollbar::vertical(&self.inspector_scroll)),
             )
     }
 
@@ -310,7 +326,11 @@ impl LeCamApp {
             })
             .collect();
 
+        let hl_capture = self.highlighted_inspector == Some(InspectorHighlight::CameraCapture);
         let mode_card = section_card(cx, "Capture & framing")
+            .id("insp-anchor-capture")
+            .anchor_scroll(hl_capture.then(|| self.inspector_scroll_anchor.clone()))
+            .when(hl_capture, |d| d.border_color(cx.theme().primary.opacity(0.75)))
             .child(
                 div()
                     .v_flex()
@@ -556,7 +576,13 @@ impl LeCamApp {
             None
         };
 
+        let hl_details = self.highlighted_inspector == Some(InspectorHighlight::CameraDetails);
         let details_card = div()
+            .id("insp-anchor-details")
+            .anchor_scroll(hl_details.then(|| self.inspector_scroll_anchor.clone()))
+            .when(hl_details, |d| {
+                d.border_color(cx.theme().primary.opacity(0.75))
+            })
             .v_flex()
             .p_3()
             .rounded_xl()
@@ -963,9 +989,12 @@ impl LeCamApp {
                                 .outline()
                                 .label("Effects →")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_tab = InspectorTab::Effects;
                                     this.show_fx_hw_image = true;
-                                    cx.notify();
+                                    this.jump_inspector(
+                                        InspectorTab::Effects,
+                                        InspectorHighlight::EffectsHwImage,
+                                        cx,
+                                    );
                                 })),
                         ),
                 )
@@ -1005,11 +1034,15 @@ impl LeCamApp {
             }
 
             let mut rows: Vec<AnyElement> = Vec::new();
+            let primary = cx.theme().primary;
             for ctrl in items {
                 let id = ctrl.id;
                 let writable = ctrl.flags.is_writable();
                 let is_default = ctrl.value == ctrl.default;
                 let desc = control_description(&ctrl.slug, ctrl.group);
+                let is_hl = self.highlighted_inspector == Some(InspectorHighlight::Control(id));
+                let anchor = is_hl.then(|| self.inspector_scroll_anchor.clone());
+                let prev_len = rows.len();
 
                 match &ctrl.kind {
                     ControlKind::Integer { min, max, step } => {
@@ -1408,6 +1441,24 @@ impl LeCamApp {
                                 .into_any_element(),
                         );
                     }
+                }
+
+                if is_hl
+                    && rows.len() > prev_len
+                    && let Some(el) = rows.pop()
+                {
+                    rows.push(
+                        div()
+                            .id(("insp-anchor-ctrl", id as usize))
+                            .p_1p5()
+                            .rounded_lg()
+                            .bg(primary.opacity(0.10))
+                            .border_1()
+                            .border_color(primary.opacity(0.70))
+                            .anchor_scroll(anchor)
+                            .child(el)
+                            .into_any_element(),
+                    );
                 }
             }
 
@@ -2219,15 +2270,27 @@ impl LeCamApp {
                 }
             }
 
+            let is_hl_node =
+                self.highlighted_inspector == Some(InspectorHighlight::EffectNode(inst_id));
             node_cards.push(
                 div()
+                    .id(("insp-anchor-fx", inst_id as usize))
                     .v_flex()
                     .gap_2()
                     .p_2p5()
                     .rounded_xl()
-                    .bg(card_bg)
+                    .bg(if is_hl_node {
+                        cx.theme().primary.opacity(0.08)
+                    } else {
+                        card_bg
+                    })
                     .border_1()
-                    .border_color(border)
+                    .border_color(if is_hl_node {
+                        cx.theme().primary.opacity(0.75)
+                    } else {
+                        border
+                    })
+                    .anchor_scroll(is_hl_node.then(|| self.inspector_scroll_anchor.clone()))
                     .child(node_header)
                     .when(!param_rows.is_empty(), |el| {
                         el.child(
@@ -2510,15 +2573,27 @@ impl LeCamApp {
                     .children(node_cards),
             )
             .when(!hw_image_cards.is_empty(), |el| {
+                let hl_hw_img =
+                    self.highlighted_inspector == Some(InspectorHighlight::EffectsHwImage);
                 el.child(
                     div()
+                        .id("insp-anchor-fx-hw-image")
                         .v_flex()
                         .gap_2()
                         .p_3()
                         .rounded_xl()
-                        .bg(card_bg)
+                        .bg(if hl_hw_img {
+                            cx.theme().primary.opacity(0.08)
+                        } else {
+                            card_bg
+                        })
                         .border_1()
-                        .border_color(border)
+                        .border_color(if hl_hw_img {
+                            cx.theme().primary.opacity(0.75)
+                        } else {
+                            border
+                        })
+                        .anchor_scroll(hl_hw_img.then(|| self.inspector_scroll_anchor.clone()))
                         .child(collapsible_header(
                             "toggle-fx-hw-image",
                             "Camera image & color tuning",
@@ -2869,7 +2944,13 @@ impl LeCamApp {
             );
         }
 
+        let hl_vcam = self.highlighted_inspector == Some(InspectorHighlight::OutputVcam);
+        let hl_vcam_adv =
+            self.highlighted_inspector == Some(InspectorHighlight::OutputVcamAdvanced);
         let vcam_card = vcam_card
+            .id("insp-anchor-vcam")
+            .anchor_scroll(hl_vcam.then(|| self.inspector_scroll_anchor.clone()))
+            .when(hl_vcam, |d| d.border_color(primary.opacity(0.75)))
             .child(
                 div()
                     .h_flex()
@@ -2917,9 +2998,18 @@ impl LeCamApp {
             // Collapsible niche Virtual Camera options (output size, custom privacy slate, setup guides)
             .child(
                 div()
+                    .id("insp-anchor-vcam-adv")
                     .pt_1p5()
                     .border_t_1()
                     .border_color(border.opacity(0.55))
+                    .when(hl_vcam_adv, |d| {
+                        d.p_2()
+                            .rounded_lg()
+                            .bg(primary.opacity(0.08))
+                            .border_1()
+                            .border_color(primary.opacity(0.70))
+                    })
+                    .anchor_scroll(hl_vcam_adv.then(|| self.inspector_scroll_anchor.clone()))
                     .v_flex()
                     .gap_2()
                     .child(collapsible_header(
@@ -3359,7 +3449,8 @@ impl LeCamApp {
             .map(|a| format!("Default ({})", a.name))
             .unwrap_or_else(|| "System default".to_owned());
 
-        let cont_modified = self.record_spec.container != ContainerFormat::Mkv;
+        let default_container = ContainerFormat::default_for_host();
+        let cont_modified = self.record_spec.container != default_container;
         let br_modified = self.record_spec.bitrate_kbps != 6000;
         let codec_modified = self.record_spec.codec != VideoCodecPref::Auto;
         let thresh_modified = threshold_db != -38;
@@ -3403,7 +3494,14 @@ impl LeCamApp {
         let is_editing_thresh =
             self.active_numeric_edit.as_ref() == Some(&NumericEditTarget::NoiseThreshold);
 
+        let hl_rec = self.highlighted_inspector == Some(InspectorHighlight::OutputRecording);
+        let hl_rec_fmt =
+            self.highlighted_inspector == Some(InspectorHighlight::OutputRecordingFormat);
+        let hl_audio_dsp = self.highlighted_inspector == Some(InspectorHighlight::OutputAudioDsp);
         let rec_card = section_card(cx, "Recording & microphone")
+            .id("insp-anchor-rec")
+            .anchor_scroll(hl_rec.then(|| self.inspector_scroll_anchor.clone()))
+            .when(hl_rec, |d| d.border_color(primary.opacity(0.75)))
             // Primary upfront: Microphone switch, source picker, 1-click Audio Presets, live meter
             .child(
                 div()
@@ -3628,9 +3726,20 @@ impl LeCamApp {
                     // Collapsible Fine-Tune Audio DSP block
                     .child(
                         div()
+                            .id("insp-anchor-audio-dsp")
                             .pt_1p5()
                             .border_t_1()
                             .border_color(border.opacity(0.55))
+                            .when(hl_audio_dsp, |d| {
+                                d.p_2()
+                                    .rounded_lg()
+                                    .bg(primary.opacity(0.08))
+                                    .border_1()
+                                    .border_color(primary.opacity(0.70))
+                            })
+                            .anchor_scroll(
+                                hl_audio_dsp.then(|| self.inspector_scroll_anchor.clone()),
+                            )
                             .v_flex()
                             .gap_2()
                             .child(collapsible_header(
@@ -4120,9 +4229,18 @@ impl LeCamApp {
             // Collapsible Video Format, Bitrate & Codec drawer (clean summary pill when collapsed)
             .child(
                 div()
+                    .id("insp-anchor-rec-fmt")
                     .pt_1p5()
                     .border_t_1()
                     .border_color(border.opacity(0.55))
+                    .when(hl_rec_fmt, |d| {
+                        d.p_2()
+                            .rounded_lg()
+                            .bg(primary.opacity(0.08))
+                            .border_1()
+                            .border_color(primary.opacity(0.70))
+                    })
+                    .anchor_scroll(hl_rec_fmt.then(|| self.inspector_scroll_anchor.clone()))
                     .v_flex()
                     .gap_2()
                     .child(collapsible_header(
@@ -4157,7 +4275,11 @@ impl LeCamApp {
                                                 .child("Container")
                                                 .child(info_tip(
                                                     "info-rec-cont",
-                                                    "MKV is crash-safe if power drops; MP4 is universal across editors/phones; WebM is web-native (VP9/AV1).",
+                                                    if cfg!(target_os = "linux") {
+                                                        "MKV is crash-safe if power drops; MP4 is universal across editors/phones; WebM is web-native (VP9/AV1)."
+                                                    } else {
+                                                        "Native OS recording writes universal MP4 (H.264/HEVC + AAC) with hardware acceleration."
+                                                    },
                                                 )),
                                         )
                                         .child(
@@ -4166,10 +4288,12 @@ impl LeCamApp {
                                                 .ghost()
                                                 .disabled(is_rec || !cont_modified)
                                                 .icon(IconName::RotateCcw)
-                                                .tooltip("Reset container to MKV")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.record_spec.container =
-                                                        ContainerFormat::Mkv;
+                                                .tooltip(format!(
+                                                    "Reset container to {}",
+                                                    default_container.extension().to_ascii_uppercase()
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.record_spec.container = default_container;
                                                     this.push_record_spec(cx);
                                                 })),
                                         ),
@@ -4177,11 +4301,16 @@ impl LeCamApp {
                                 .child(div().h_flex().flex_wrap().gap_1().children(
                                     containers.into_iter().enumerate().map(|(i, c)| {
                                         let sel = self.record_spec.container == c;
-                                        let b = Button::new(("rec-cont", i))
+                                        let supported = c.supported_on_host();
+                                        let mut b = Button::new(("rec-cont", i))
                                             .xsmall()
-                                            .disabled(is_rec)
+                                            .disabled(is_rec || !supported)
+                                            .when(!supported, |btn| btn.opacity(0.35))
                                             .selected(sel)
                                             .label(c.extension().to_ascii_uppercase());
+                                        if !supported {
+                                            b = b.tooltip("Native MP4 recording only on this OS");
+                                        }
                                         let b = if sel { b.primary() } else { b.outline() };
                                         b.on_click(cx.listener(move |this, _, _, cx| {
                                             this.record_spec.container = c;
@@ -4268,7 +4397,7 @@ impl LeCamApp {
                                                 .child("Video codec")
                                                 .child(info_tip(
                                                     "info-rec-codec",
-                                                    "Auto HW automatically picks NVENC/VA-API hardware encoding when available, falling back to CPU x264.",
+                                                    "Auto HW automatically picks hardware encoding (NVENC/VA-API on Linux, Media Foundation on Windows, VideoToolbox on macOS) with clean fallback.",
                                                 )),
                                         )
                                         .child(
@@ -4287,10 +4416,12 @@ impl LeCamApp {
                                 .child(div().h_flex().flex_wrap().gap_1().children(
                                     codecs.into_iter().enumerate().map(|(i, c)| {
                                         let sel = self.record_spec.codec == c;
-                                        let compat = codec_supported_for_container(
+                                        let os_supported = c.supported_on_host();
+                                        let container_compat = codec_supported_for_container(
                                             self.record_spec.container,
                                             c,
                                         );
+                                        let compat = os_supported && container_compat;
                                         let short = match c {
                                             VideoCodecPref::Auto => "Auto HW",
                                             VideoCodecPref::H264 => "H.264",
@@ -4304,7 +4435,9 @@ impl LeCamApp {
                                             .when(!compat, |btn| btn.opacity(0.35))
                                             .selected(sel)
                                             .label(short);
-                                        if !compat {
+                                        if !os_supported {
+                                            b = b.tooltip("Not supported by native recorder on this OS");
+                                        } else if !container_compat {
                                             b = b.tooltip("Not supported in WebM container");
                                         }
                                         let b = if sel { b.primary() } else { b.outline() };
@@ -4388,7 +4521,11 @@ impl LeCamApp {
             }
         );
 
+        let hl_snap = self.highlighted_inspector == Some(InspectorHighlight::OutputSnapshots);
         let snap_card = section_card(cx, "Snapshots")
+            .id("insp-anchor-snap")
+            .anchor_scroll(hl_snap.then(|| self.inspector_scroll_anchor.clone()))
+            .when(hl_snap, |d| d.border_color(primary.opacity(0.75)))
             .child(
                 div()
                     .v_flex()
@@ -4788,6 +4925,7 @@ impl LeCamApp {
             && self.active_preset.is_some();
 
         let preset_input = self.preset_name_input.clone();
+        let hl_presets = self.highlighted_inspector == Some(InspectorHighlight::PresetsTop);
 
         div()
             .v_flex()
@@ -4799,6 +4937,11 @@ impl LeCamApp {
                     "info-presets-card",
                     "Per-camera snapshots of your hardware controls, resolution, and GPU effect stack with live GPU preview thumbnails.",
                 )
+                .id("insp-anchor-presets")
+                .anchor_scroll(hl_presets.then(|| self.inspector_scroll_anchor.clone()))
+                .when(hl_presets, |d| {
+                    d.border_color(cx.theme().primary.opacity(0.75))
+                })
                 .child(
                     div()
                         .h_flex()
