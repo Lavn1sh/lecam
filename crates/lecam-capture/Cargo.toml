@@ -18,7 +18,6 @@ lecam-core.workspace = true
 parking_lot.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
-smol.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -27,6 +26,7 @@ gstreamer.workspace = true
 gstreamer-app.workspace = true
 libc.workspace = true
 pipewire = { workspace = true, optional = true }
+smol.workspace = true
 udev = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]

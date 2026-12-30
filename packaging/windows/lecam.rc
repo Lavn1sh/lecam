@@ -1,7 +1,8 @@
 #include <winver.h>
 
 1 ICON "..\\..\\assets\\lecam.ico"
-1 24 "lecam.manifest"
+
+// Note: Per-Monitor V2 DPI manifest (RT_MANIFEST id 1) is already embedded by `gpui-fast-windows`.
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 0,2,0,0
