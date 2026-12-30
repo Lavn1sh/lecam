@@ -355,9 +355,13 @@ fn bind_first_available_port(range: std::ops::RangeInclusive<u16>) -> Result<(Tc
     bail!("No free TCP port available in 1935..=1945 for RTMP ingest")
 }
 
+/// Callback invoked with decoded tight NV12 frames `(width, height, nv12_bytes)`.
+#[allow(dead_code)]
+pub(crate) type Nv12FrameCallback = Arc<dyn Fn(u32, u32, Vec<u8>) + Send + Sync>;
+
 /// Hardware/software GStreamer Annex-B H.264 decoder feeding `RtmpIngestHub`.
 #[cfg(target_os = "linux")]
-struct H264DecoderSink {
+pub(crate) struct H264DecoderSink {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
     stop: Arc<AtomicBool>,
@@ -367,6 +371,17 @@ struct H264DecoderSink {
 #[cfg(target_os = "linux")]
 impl H264DecoderSink {
     fn start(hub: RtmpIngestHub) -> Result<Self> {
+        Self::start_with_callback(Arc::new(move |width, height, nv12| {
+            hub.push_nv12(DecodedIngestFrame {
+                width,
+                height,
+                nv12,
+            });
+        }))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn start_with_callback(on_nv12: Nv12FrameCallback) -> Result<Self> {
         ensure_gst_init()?;
         let desc = "appsrc name=src is-live=true format=time do-timestamp=true caps=\"video/x-h264,stream-format=byte-stream,alignment=au\" ! h264parse ! decodebin ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false max-buffers=1 drop=true enable-last-sample=false";
         let pipeline = gst::parse::launch(desc)
@@ -405,11 +420,7 @@ impl H264DecoderSink {
                         && h >= 16
                         && let Ok(map) = buf.map_readable()
                     {
-                        hub.push_nv12(DecodedIngestFrame {
-                            width: w as u32,
-                            height: h as u32,
-                            nv12: map.as_slice().to_vec(),
-                        });
+                        on_nv12(w as u32, h as u32, map.as_slice().to_vec());
                     }
                 }
             })
@@ -423,7 +434,7 @@ impl H264DecoderSink {
         })
     }
 
-    fn push_annex_b(&self, data: Vec<u8>) {
+    pub(crate) fn push_annex_b(&self, data: Vec<u8>) {
         if data.is_empty() {
             return;
         }
@@ -485,9 +496,9 @@ fn unpack_strided_nv12(src: &[u8], width: usize, height: usize, stride: usize) -
     Some(out)
 }
 
-/// Native Windows Media Foundation H.264 Decoder MFT (`CLSID_CMSH264DecoderMFT`) feeding `RtmpIngestHub`.
+/// Native Windows Media Foundation H.264 Decoder MFT (`CLSID_CMSH264DecoderMFT`).
 #[cfg(target_os = "windows")]
-struct H264DecoderSink {
+pub(crate) struct H264DecoderSink {
     tx: Option<Sender<Vec<u8>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -495,6 +506,16 @@ struct H264DecoderSink {
 #[cfg(target_os = "windows")]
 impl H264DecoderSink {
     fn start(hub: RtmpIngestHub) -> Result<Self> {
+        Self::start_with_callback(Arc::new(move |width, height, nv12| {
+            hub.push_nv12(DecodedIngestFrame {
+                width,
+                height,
+                nv12,
+            });
+        }))
+    }
+
+    pub(crate) fn start_with_callback(on_nv12: Nv12FrameCallback) -> Result<Self> {
         use std::mem::ManuallyDrop;
 
         use windows::{
@@ -602,7 +623,11 @@ impl H264DecoderSink {
             Ok(sample)
         }
 
-        unsafe fn drain_outputs(decoder: &IMFTransform, cfg: &mut Nv12OutCfg, hub: &RtmpIngestHub) {
+        unsafe fn drain_outputs(
+            decoder: &IMFTransform,
+            cfg: &mut Nv12OutCfg,
+            on_nv12: &Nv12FrameCallback,
+        ) {
             for _ in 0..8 {
                 let sample_in = if cfg.provides_samples {
                     None
@@ -642,11 +667,7 @@ impl H264DecoderSink {
                                         cfg.height as usize,
                                         cfg.stride,
                                     ) {
-                                        hub.push_nv12(DecodedIngestFrame {
-                                            width: cfg.width,
-                                            height: cfg.height,
-                                            nv12,
-                                        });
+                                        on_nv12(cfg.width, cfg.height, nv12);
                                     }
                                 }
                                 let _ = unsafe { buf.Unlock() };
@@ -724,11 +745,11 @@ impl H264DecoderSink {
                     pts_100ns += 333_333;
 
                     match unsafe { decoder.ProcessInput(0, &in_sample, 0) } {
-                        Ok(()) => unsafe { drain_outputs(&decoder, &mut cfg, &hub) },
+                        Ok(()) => unsafe { drain_outputs(&decoder, &mut cfg, &on_nv12) },
                         Err(err) if err.code() == MF_E_NOTACCEPTING => unsafe {
-                            drain_outputs(&decoder, &mut cfg, &hub);
+                            drain_outputs(&decoder, &mut cfg, &on_nv12);
                             if decoder.ProcessInput(0, &in_sample, 0).is_ok() {
-                                drain_outputs(&decoder, &mut cfg, &hub);
+                                drain_outputs(&decoder, &mut cfg, &on_nv12);
                             }
                         },
                         Err(_) => {}
@@ -751,7 +772,7 @@ impl H264DecoderSink {
         })
     }
 
-    fn push_annex_b(&self, data: Vec<u8>) {
+    pub(crate) fn push_annex_b(&self, data: Vec<u8>) {
         if data.is_empty() {
             return;
         }
@@ -771,11 +792,11 @@ impl Drop for H264DecoderSink {
     }
 }
 
-/// Native macOS VideoToolbox hardware Annex-B H.264 decoder feeding `RtmpIngestHub`.
+/// Native macOS VideoToolbox hardware Annex-B H.264 decoder.
 #[cfg(target_os = "macos")]
-struct H264DecoderSink {
+pub(crate) struct H264DecoderSink {
     handle: *mut std::ffi::c_void,
-    hub_box: *mut RtmpIngestHub,
+    cb_box: *mut Nv12FrameCallback,
 }
 
 #[cfg(target_os = "macos")]
@@ -799,30 +820,36 @@ extern "C" fn on_macos_vt_nv12(
     if ctx.is_null() || nv12.is_null() || width < 16 || height < 16 || nv12_len == 0 {
         return;
     }
-    let hub = unsafe { &*(ctx as *const RtmpIngestHub) };
+    let cb = unsafe { &*(ctx as *const Nv12FrameCallback) };
     let slice = unsafe { std::slice::from_raw_parts(nv12, nv12_len) };
-    hub.push_nv12(DecodedIngestFrame {
-        width,
-        height,
-        nv12: slice.to_vec(),
-    });
+    cb(width, height, slice.to_vec());
 }
 
 #[cfg(target_os = "macos")]
 impl H264DecoderSink {
     fn start(hub: RtmpIngestHub) -> Result<Self> {
-        let hub_box = Box::into_raw(Box::new(hub));
-        let handle = unsafe { lecam_vt_h264_create(on_macos_vt_nv12, hub_box.cast()) };
+        Self::start_with_callback(Arc::new(move |width, height, nv12| {
+            hub.push_nv12(DecodedIngestFrame {
+                width,
+                height,
+                nv12,
+            });
+        }))
+    }
+
+    pub(crate) fn start_with_callback(on_nv12: Nv12FrameCallback) -> Result<Self> {
+        let cb_box = Box::into_raw(Box::new(on_nv12));
+        let handle = unsafe { lecam_vt_h264_create(on_macos_vt_nv12, cb_box.cast()) };
         if handle.is_null() {
             unsafe {
-                drop(Box::from_raw(hub_box));
+                drop(Box::from_raw(cb_box));
             }
             bail!("Failed initializing macOS VideoToolbox H.264 decoder");
         }
-        Ok(Self { handle, hub_box })
+        Ok(Self { handle, cb_box })
     }
 
-    fn push_annex_b(&self, data: Vec<u8>) {
+    pub(crate) fn push_annex_b(&self, data: Vec<u8>) {
         if data.is_empty() || self.handle.is_null() {
             return;
         }
@@ -841,17 +868,17 @@ impl Drop for H264DecoderSink {
             }
             self.handle = std::ptr::null_mut();
         }
-        if !self.hub_box.is_null() {
+        if !self.cb_box.is_null() {
             unsafe {
-                drop(Box::from_raw(self.hub_box));
+                drop(Box::from_raw(self.cb_box));
             }
-            self.hub_box = std::ptr::null_mut();
+            self.cb_box = std::ptr::null_mut();
         }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-struct H264DecoderSink;
+pub(crate) struct H264DecoderSink;
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 impl H264DecoderSink {
@@ -862,7 +889,14 @@ impl H264DecoderSink {
         )
     }
 
-    fn push_annex_b(&self, _data: Vec<u8>) {}
+    pub(crate) fn start_with_callback(_on_nv12: Nv12FrameCallback) -> Result<Self> {
+        bail!(
+            "Native H.264 decoder on {} is not supported",
+            std::env::consts::OS
+        )
+    }
+
+    pub(crate) fn push_annex_b(&self, _data: Vec<u8>) {}
 }
 
 #[derive(Default)]
