@@ -672,7 +672,7 @@ impl H264DecoderSink {
         let worker = thread::Builder::new()
             .name("lecam-rtmp-mf-h264".to_owned())
             .spawn(move || {
-                let init_res: Result<(IMFTransform, Nv12OutCfg)> = unsafe {
+                let init_res: Result<(IMFTransform, Nv12OutCfg)> = (|| unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
                         .context("MFStartup failed for Windows H.264 RTMP decoder")?;
@@ -696,7 +696,7 @@ impl H264DecoderSink {
                     let _ = decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
                     let _ = decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
                     Ok((decoder, cfg))
-                };
+                })();
 
                 let (decoder, mut cfg) = match init_res {
                     Ok(v) => {
