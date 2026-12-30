@@ -48,11 +48,12 @@ jobs:
           desktop-file-validate assets/org.lecam.LeCam.desktop
           appstreamcli validate --pedantic --no-net assets/org.lecam.LeCam.metainfo.xml
 
-      - name: Validate AUR PKGBUILD syntax
+      - name: Validate packaging shell scripts
         run: |
           bash -n packaging/aur/PKGBUILD
           bash -n packaging/aur/PKGBUILD-bin
           bash -n packaging/install-local.sh
+          bash -n packaging/macos/bundle-dmg.sh
 
       - name: Synthetic pipeline throughput check
         run: cargo run --bin lecam-cli -- --synthetic bench --seconds 2

@@ -2,8 +2,8 @@
   <img src="assets/lecam-logo.png" alt="LeCam Logo" width="140" />
 
   <h1>LeCam</h1>
-  <p><strong>Native, GPU-accelerated Linux webcam studio built with Rust &amp; GPUI Kit</strong></p>
-  <p>Wayland &amp; X11 native · Zero webviews · Multi-app PipeWire capture · WGSL shaders · On-demand pure-Rust AI · Phone/RTMP/Screen inputs · Built-in RNNoise · Live theme.toml sync</p>
+  <p><strong>Native, GPU-accelerated cross-platform webcam studio (Linux, Windows &amp; macOS) built with Rust &amp; GPUI Kit</strong></p>
+  <p>Zero webviews · Native OS capture &amp; hardware encoding · WGSL shaders · On-demand pure-Rust AI · Phone/RTMP/Screen inputs · Built-in RNNoise · Virtual Camera · Live theme.toml sync</p>
 
   <p>
     <a href="https://github.com/Lavn1sh/lecam/actions/workflows/ci.yml"><img src="https://github.com/Lavn1sh/lecam/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -14,7 +14,7 @@
 
 ---
 
-LeCam is a fast, native desktop webcam studio for Linux written in **Rust** using **GPUI Kit (`gpui-fast`)** and **shared-device `wgpu`**. It renders directly on the GPU with zero Electron or webview overhead—combining deep V4L2/PipeWire camera controls, real-time WGSL shader effects, optional on-demand pure-Rust AI background blur & auto-framing, smartphone/RTMP/screen virtual inputs, studio vocal DSP with built-in RNNoise, hardware-accelerated video recording, virtual camera outputs, Unix-socket remote control, and live wallpaper-synced theming.
+LeCam is a fast, native desktop webcam studio for **Linux, Windows, and macOS** written in **Rust** using **GPUI Kit (`gpui-fast`)** and **shared-device `wgpu`**. It renders directly on the GPU with zero Electron or webview overhead—combining native camera capture & hardware controls (V4L2/PipeWire, Windows Media Foundation, macOS AVFoundation), real-time WGSL shader effects, optional on-demand pure-Rust AI background blur & auto-framing, smartphone/RTMP/screen virtual inputs, studio vocal DSP with built-in RNNoise, hardware-accelerated video recording (GStreamer VA-API/NVENC, Windows Media Foundation, Apple VideoToolbox), virtual camera outputs, IPC remote control, and live wallpaper-synced theming.
 
 ## Features
 
@@ -63,11 +63,30 @@ LeCam is a fast, native desktop webcam studio for Linux written in **Rust** usin
 
 ---
 
-## Installation (Linux)
+## Installation
 
-Prebuilt packages are built automatically on GitHub Actions and published on the [**Releases**](https://github.com/Lavn1sh/lecam/releases) page.
+Prebuilt packages for **Linux**, **Windows**, and **macOS** are built automatically on GitHub Actions and published on the [**Releases**](https://github.com/Lavn1sh/lecam/releases) page.
 
-### 1. Flatpak (Universal Linux — Recommended)
+### Windows (Windows 10 & Windows 11, x86_64)
+
+- **Installer (Recommended)**: Download `lecam-v*-windows-x86_64-setup.exe` from [GitHub Releases](https://github.com/Lavn1sh/lecam/releases). It installs `lecam.exe`, `lecam-cli.exe`, and automatically registers the user-mode **LeCam Virtual Camera** DLL (`lecam_vcam_win.dll`) for Chrome, Google Meet, Discord, Zoom, Teams, and OBS Studio—with zero kernel drivers or GStreamer runtime required.
+- **Portable ZIP**: Download `lecam-v*-windows-x86_64.zip`, extract, and run `lecam.exe`. To enable the Virtual Camera in Chrome/OBS/Discord, right-click `register-vcam.bat` → **Run as administrator** (or click **Register Virtual Camera DLL** inside **Output → Virtual camera**).
+- **Scoop / Winget manifests**: Templates live in [`packaging/windows/scoop/lecam.json`](packaging/windows/scoop/lecam.json) and [`packaging/windows/winget/Lavn1sh.LeCam.yaml`](packaging/windows/winget/Lavn1sh.LeCam.yaml).
+- *SmartScreen note*: Because LeCam is open-source and distributed without a paid EV code-signing certificate, Windows SmartScreen may show *"Windows protected your PC"* on first launch—click **More info → Run anyway** (or verify against `SHA256SUMS-windows.txt`).
+
+### macOS (Apple Silicon `arm64`, macOS 13 Ventura+)
+
+- **DMG Installer**: Download `lecam-v*-macos-arm64.dmg` from [GitHub Releases](https://github.com/Lavn1sh/lecam/releases), open it, and drag **LeCam.app** into **Applications**.
+- **First-launch Gatekeeper note**: Because LeCam is ad-hoc signed without a paid Apple Developer ID (`$0` free distribution), if macOS says *"LeCam is damaged / cannot be verified"*, run once in Terminal:
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/LeCam.app
+  ```
+- **OBS Studio Virtual Camera (Zero Entitlements)**: Toggle **Syphon Metal camera** on in **Output → Virtual camera**, then in OBS Studio add a **Syphon Client** source and select **LeCam** for 60 fps zero-copy sharing.
+- **Homebrew Cask template**: [`packaging/macos/lecam.rb`](packaging/macos/lecam.rb).
+
+### Linux
+
+#### 1. Flatpak (Universal Linux — Recommended)
 
 Download `org.lecam.LeCam-x86_64.flatpak` from [GitHub Releases](https://github.com/Lavn1sh/lecam/releases):
 
@@ -153,10 +172,12 @@ cargo run -p lecam-app --release
 
 ### Virtual Camera Setup (Google Meet, OBS, Discord)
 
-| Target App | Recommended Output | Setup |
+| Platform & Target App | Recommended Output | Setup |
 |---|---|---|
-| **Google Meet / Chrome / Brave / Zen / Discord** | **V4L2 loopback (`/dev/video10`)** | Install `v4l2loopback-dkms`, load `/dev/video10` from **Output → Virtual camera → Size, slate & setup** (or `sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="LeCam Virtual Camera" exclusive_caps=1`), toggle **V4L2 loopback** on, and select **LeCam Virtual Camera** in your browser. |
-| **OBS Studio** | **PipeWire camera** *(rootless, no kernel module)* | Toggle **PipeWire camera** on in **Output → Virtual camera**, then in OBS add **Video Capture Device (PipeWire)** → **LeCam Virtual Camera**. |
+| **Linux — Meet / Chrome / Zen / Discord** | **V4L2 loopback (`/dev/video10`)** | Install `v4l2loopback-dkms`, load `/dev/video10` from **Output → Virtual camera → Size, slate & setup** (or `sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="LeCam Virtual Camera" exclusive_caps=1`), toggle **V4L2 loopback** on, and select **LeCam Virtual Camera** in your browser. |
+| **Linux — OBS Studio** | **PipeWire camera** *(rootless, no kernel module)* | Toggle **PipeWire camera** on in **Output → Virtual camera**, then in OBS add **Video Capture Device (PipeWire)** → **LeCam Virtual Camera**. |
+| **Windows — OBS / Chrome / Meet / Zoom / Discord** | **Windows virtual camera** *(user-mode COM DLL)* | Installed & registered automatically by the `.exe` installer (or run `register-vcam.bat` as Administrator in the portable ZIP). Toggle **Windows virtual camera** on and pick **LeCam Virtual Camera**. |
+| **macOS — OBS Studio** | **Syphon Metal camera** *(`$0` zero entitlements)* | Toggle **Syphon Metal camera** on in **Output → Virtual camera**, then add a **Syphon Client** source in OBS and select **LeCam**. |
 
 ### Using Your Phone as a Webcam
 

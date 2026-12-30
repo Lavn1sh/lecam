@@ -2,7 +2,7 @@
     "version": "0.2.0",
     "description": "Native GPU-accelerated webcam studio with live WGSL shaders, AI background blur, RNNoise mic DSP, phone camera streaming, and virtual camera",
     "homepage": "https://github.com/Lavn1sh/lecam",
-    "license": "GPL-3.0-or-later",
+    "license": "MIT",
     "architecture": {
         "64bit": {
             "url": "https://github.com/Lavn1sh/lecam/releases/download/v0.2.0/lecam-v0.2.0-windows-x86_64.zip",

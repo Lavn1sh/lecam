@@ -6,7 +6,7 @@ Publisher: Lavn1sh
 PublisherUrl: https://github.com/Lavn1sh/lecam
 PackageName: LeCam
 PackageUrl: https://github.com/Lavn1sh/lecam
-License: GPL-3.0-or-later
+License: MIT
 LicenseUrl: https://github.com/Lavn1sh/lecam/blob/main/LICENSE
 ShortDescription: Native GPU-accelerated webcam studio with WGSL shaders, AI background blur, RNNoise mic DSP, and virtual camera.
 InstallerType: inno

@@ -210,10 +210,54 @@ jobs:
             dist/*setup.exe
             dist/SHA256SUMS-windows.txt
 
+  macos-packages:
+    name: Build macOS .app & .dmg (Apple Silicon arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="${{ inputs.version }}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install NASM & CMake for static libjpeg-turbo build
+        run: brew install nasm cmake
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries (lecam & lecam-cli)
+        run: cargo build --release --locked --bin lecam --bin lecam-cli
+
+      - name: Bundle LeCam.app & compressed .dmg
+        run: |
+          chmod +x packaging/macos/bundle-dmg.sh
+          ./packaging/macos/bundle-dmg.sh "${{ steps.meta.outputs.version }}" arm64 target/release
+
+      - name: Generate macOS SHA256SUMS
+        run: |
+          cd dist
+          shasum -a 256 *.dmg > SHA256SUMS-macos.txt
+          cat SHA256SUMS-macos.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-packages
+          path: |
+            dist/*.dmg
+            dist/SHA256SUMS-macos.txt
+
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-packages, flatpak-bundle, windows-packages]
+    needs: [linux-packages, flatpak-bundle, windows-packages, macos-packages]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -232,4 +276,5 @@ jobs:
             release-assets/*.tar.gz
             release-assets/*.zip
             release-assets/*setup.exe
+            release-assets/*.dmg
             release-assets/SHA256SUMS*.txt
