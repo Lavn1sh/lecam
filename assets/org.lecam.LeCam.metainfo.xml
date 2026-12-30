@@ -61,6 +61,11 @@
     <binary>lecam-cli</binary>
   </provides>
   <releases>
+    <release version="0.3.0" date="2026-12-30">
+      <description>
+        <p>First cross-platform release adding native Windows (Media Foundation capture/controls, WASAPI + RNNoise + IMFSinkWriter MP4 recording, user-mode DirectShow Virtual Camera DLL, Named Pipe IPC, Inno Setup installer and portable ZIP) and native macOS (AVFoundation capture/controls, ScreenCaptureKit desktop share, CoreAudio + RNNoise + VideoToolbox MP4 recording, zero-entitlement Syphon OBS sharing, and Apple Silicon .app/.dmg bundles) alongside Linux.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-30">
       <description>
         <p>Major feature release adding optional on-demand pure-Rust AI (Background Blur/Virtual Image and Smart Auto-Framing), Smartphone QR/USB/RTMP/RTSP cameras, Screen/Image/Video virtual sources, live preset swatches, 1-click Auto WB, Unix-socket IPC remote control, Ctrl+K Quick Search, custom shortcuts, 9 Dark/Light color schemes, and live Matugen/Noctalia theme.toml sync.</p>

@@ -4,7 +4,7 @@ set -euo pipefail
 # Packages a signed-optional (ad-hoc) macOS LeCam.app bundle and compressed .dmg.
 # Usage: ./packaging/macos/bundle-dmg.sh <version> [arch_label] [target_dir]
 
-VERSION="${1:-0.2.0}"
+VERSION="${1:-0.3.0}"
 ARCH_LABEL="${2:-arm64}"
 BIN_DIR="${3:-target/release}"
 
