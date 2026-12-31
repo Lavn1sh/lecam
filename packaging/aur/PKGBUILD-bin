@@ -1,7 +1,7 @@
 # Maintainer: LeCam Contributors
 pkgname=lecam-bin
 _pkgname=lecam
-pkgver=0.3.4
+pkgver=0.3.5
 pkgrel=1
 pkgdesc="Native GPU-accelerated Linux webcam studio built with Rust and GPUI Kit (prebuilt binary)"
 arch=('x86_64')

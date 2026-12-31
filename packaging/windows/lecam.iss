@@ -3,7 +3,7 @@
 ; and registers the user-mode DirectShow Virtual Camera DLL (lecam_vcam_win.dll).
 
 #ifndef AppVersion
-  #define AppVersion "0.3.4"
+  #define AppVersion "0.3.5"
 #endif
 
 [Setup]

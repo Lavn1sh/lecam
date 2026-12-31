@@ -1,6 +1,6 @@
 # Winget manifest template for winget-pkgs submission
 PackageIdentifier: Lavn1sh.LeCam
-PackageVersion: 0.3.4
+PackageVersion: 0.3.5
 PackageLocale: en-US
 Publisher: Lavn1sh
 PublisherUrl: https://github.com/Lavn1sh/lecam
@@ -13,7 +13,7 @@ InstallerType: inno
 Scope: machine
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/Lavn1sh/lecam/releases/download/v0.3.4/lecam-v0.3.4-windows-x86_64-setup.exe
+    InstallerUrl: https://github.com/Lavn1sh/lecam/releases/download/v0.3.5/lecam-v0.3.5-windows-x86_64-setup.exe
     InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE
 ManifestType: singleton
 ManifestVersion: 1.6.0

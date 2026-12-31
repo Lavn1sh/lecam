@@ -61,6 +61,11 @@
     <binary>lecam-cli</binary>
   </provides>
   <releases>
+    <release version="0.3.5" date="2026-12-31">
+      <description>
+        <p>Smarter Ctrl+K Quick Search and Linux audio stability release: ranks main Settings and Controls above granular quick-actions (for example showing Color Schemes, Font Size, Sidebar, and Virtual Camera settings first), adds spaceless compound matching (colorscheme, fontsize), Damerau-Levenshtein typo tolerance, and compact fuzzy matching, and eliminates Linux GStreamer DeviceMonitor provider teardown crashes on headless hosts.</p>
+      </description>
+    </release>
     <release version="0.3.4" date="2026-12-31">
       <description>
         <p>Polish and stability release: skips auto-locked/inactive UVC controls during Reset All and preset switches to eliminate spurious V4L2 errors, dynamically re-tints the top-left LeCam logo mark to match every built-in color scheme and live custom theme.toml palette, and serializes Linux GStreamer DeviceMonitor enumeration to prevent concurrent provider double-free crashes.</p>
