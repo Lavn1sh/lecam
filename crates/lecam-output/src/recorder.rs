@@ -330,7 +330,17 @@ pub fn probe_audio_encoder(_container: ContainerFormat) -> Result<ProbedAudioEnc
 pub fn enumerate_audio_sources() -> Vec<AudioSourceInfo> {
     #[cfg(all(target_os = "linux", feature = "gstreamer"))]
     {
+        use std::sync::Mutex;
+
         use gstreamer::prelude::*;
+
+        // GStreamer shares internal GstDeviceProvider singletons across GstDeviceMonitor
+        // instances; concurrent start()/stop() on multiple threads can double-free a provider.
+        static GST_DEVICE_MONITOR_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = GST_DEVICE_MONITOR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
         if gstreamer::init().is_err() {
             return Vec::new();
         }
