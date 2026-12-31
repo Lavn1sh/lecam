@@ -1,5 +1,5 @@
 cask "lecam" do
-  version "0.3.3"
+  version "0.3.4"
   sha256 "REPLACE_WITH_SHA256_FROM_RELEASE"
 
   url "https://github.com/Lavn1sh/lecam/releases/download/v#{version}/lecam-v#{version}-macos-arm64.dmg"
