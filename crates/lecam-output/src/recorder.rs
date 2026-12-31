@@ -327,6 +327,20 @@ pub fn probe_audio_encoder(_container: ContainerFormat) -> Result<ProbedAudioEnc
     bail!("Native audio encoding support is not enabled on this target")
 }
 
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
+fn linux_audio_daemon_reachable() -> bool {
+    if std::env::var_os("PULSE_SERVER").is_some() || std::env::var_os("PIPEWIRE_REMOTE").is_some() {
+        return true;
+    }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let base = std::path::PathBuf::from(runtime_dir);
+        if base.join("pipewire-0").exists() || base.join("pulse/native").exists() {
+            return true;
+        }
+    }
+    Path::new("/run/pulse/native").exists()
+}
+
 pub fn enumerate_audio_sources() -> Vec<AudioSourceInfo> {
     #[cfg(all(target_os = "linux", feature = "gstreamer"))]
     {
@@ -334,8 +348,15 @@ pub fn enumerate_audio_sources() -> Vec<AudioSourceInfo> {
 
         use gstreamer::prelude::*;
 
-        // GStreamer shares internal GstDeviceProvider singletons across GstDeviceMonitor
-        // instances; concurrent start()/stop() on multiple threads can double-free a provider.
+        // On headless systems (e.g. CI containers without PipeWire or PulseAudio), skip
+        // GStreamer DeviceMonitor entirely to avoid upstream provider teardown crashes.
+        if !linux_audio_daemon_reachable() {
+            return Vec::new();
+        }
+
+        // Serialize one-shot synchronous probe (`monitor.devices()`) without calling
+        // `monitor.start()`/`monitor.stop()`, avoiding Ubuntu GStreamer's `gst_device_provider_stop`
+        // double-free race across PipeWire/PulseAudio providers.
         static GST_DEVICE_MONITOR_LOCK: Mutex<()> = Mutex::new(());
         let _guard = GST_DEVICE_MONITOR_LOCK
             .lock()
@@ -347,11 +368,7 @@ pub fn enumerate_audio_sources() -> Vec<AudioSourceInfo> {
         let monitor = gstreamer::DeviceMonitor::new();
         let caps = gstreamer::Caps::builder("audio/x-raw").build();
         let _ = monitor.add_filter(Some("Audio/Source"), Some(&caps));
-        let started = monitor.start().is_ok();
         let devices = monitor.devices();
-        if started {
-            monitor.stop();
-        }
 
         let mut list = Vec::new();
         for dev in devices {
