@@ -1,3 +1,5 @@
+use std::sync::{Arc, OnceLock};
+
 use gpui_kit::{
     component::theme::{Theme, ThemeMode},
     *,
@@ -659,4 +661,115 @@ pub fn apply_studio_theme(
         c.scrollbar_thumb = hover_bg;
         c.scrollbar_thumb_hover = ink_muted;
     });
+}
+
+fn unpack_rgb(hex: u32) -> [f32; 3] {
+    [
+        ((hex >> 16) & 0xFF) as f32,
+        ((hex >> 8) & 0xFF) as f32,
+        (hex & 0xFF) as f32,
+    ]
+}
+
+fn tint_logo_rgba(
+    src: &image::RgbaImage,
+    bg_hex: u32,
+    primary_hex: u32,
+    dark_mode: bool,
+) -> image::RgbaImage {
+    let bg = unpack_rgb(bg_hex);
+    let pri = unpack_rgb(primary_hex);
+    // Subtle sheen highlight on the brightest aperture blade pixels
+    let hi_target = if dark_mode {
+        [
+            pri[0] + (255.0 - pri[0]) * 0.28,
+            pri[1] + (255.0 - pri[1]) * 0.28,
+            pri[2] + (255.0 - pri[2]) * 0.28,
+        ]
+    } else {
+        [pri[0] * 0.84, pri[1] * 0.84, pri[2] * 0.84]
+    };
+
+    let mut out = image::RgbaImage::new(src.width(), src.height());
+    for (x, y, px) in src.enumerate_pixels() {
+        let [r, g, b, a] = px.0;
+        let lum = (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)) / 255.0;
+        // Original mark is warm gold on near-black (#050505); extract smooth coverage + blade sheen
+        let cov = ((lum - 0.04) / 0.68).clamp(0.0, 1.0);
+        let sheen = ((lum - 0.72) / 0.22).clamp(0.0, 1.0);
+        let mark = [
+            pri[0] + (hi_target[0] - pri[0]) * sheen,
+            pri[1] + (hi_target[1] - pri[1]) * sheen,
+            pri[2] + (hi_target[2] - pri[2]) * sheen,
+        ];
+        let out_r = (bg[0] + (mark[0] - bg[0]) * cov).round().clamp(0.0, 255.0) as u8;
+        let out_g = (bg[1] + (mark[1] - bg[1]) * cov).round().clamp(0.0, 255.0) as u8;
+        let out_b = (bg[2] + (mark[2] - bg[2]) * cov).round().clamp(0.0, 255.0) as u8;
+        out.put_pixel(x, y, image::Rgba([out_r, out_g, out_b, a]));
+    }
+    out
+}
+
+/// Re-tints the embedded LeCam aperture logo mark to match the active color scheme and
+/// Dark/Light mode (including live Matugen / Noctalia `theme.toml` custom palettes).
+pub fn build_themed_logo_image(
+    base_png: &[u8],
+    scheme: ColorSchemeId,
+    dark_mode: bool,
+    custom: Option<&CustomThemeFile>,
+) -> Arc<Image> {
+    static BASE_DECODED: OnceLock<Option<image::RgbaImage>> = OnceLock::new();
+    let decoded = BASE_DECODED.get_or_init(|| {
+        image::load_from_memory(base_png)
+            .ok()
+            .map(|img| img.to_rgba8())
+    });
+
+    let Some(src) = decoded.as_ref() else {
+        return Arc::new(Image::from_bytes(ImageFormat::Png, base_png.to_vec()));
+    };
+
+    let pal = resolve_palette(scheme, dark_mode, custom);
+    let tile_bg = if dark_mode { pal.canvas } else { pal.recessed };
+    let tinted = tint_logo_rgba(src, tile_bg, pal.primary, dark_mode);
+
+    let mut png_bytes = Vec::with_capacity(base_png.len());
+    let mut cursor = std::io::Cursor::new(&mut png_bytes);
+    if tinted
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .is_ok()
+    {
+        Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes))
+    } else {
+        Arc::new(Image::from_bytes(ImageFormat::Png, base_png.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn themed_logo_recolors_mark_to_active_scheme_primary() {
+        // 2x1 synthetic image: left pixel = black background, right pixel = bright gold mark
+        let mut src = image::RgbaImage::new(2, 1);
+        src.put_pixel(0, 0, image::Rgba([5, 5, 5, 255]));
+        src.put_pixel(1, 0, image::Rgba([233, 193, 108, 255]));
+
+        let tokyo = resolve_palette(ColorSchemeId::TokyoNight, true, None);
+        let tinted = tint_logo_rgba(&src, tokyo.canvas, tokyo.primary, true);
+
+        let bg_px = tinted.get_pixel(0, 0).0;
+        let mark_px = tinted.get_pixel(1, 0).0;
+        // Tokyo Night primary (#7aa2f7) is distinctly blue-dominant (B > R)
+        assert!(
+            mark_px[2] > mark_px[0] + 60,
+            "expected Tokyo Night logo mark to be blue-tinted, got {mark_px:?}"
+        );
+        // Background should stay dark near Tokyo Night canvas (#1a1b26)
+        assert!(
+            bg_px[0] < 40 && bg_px[1] < 40 && bg_px[2] < 50,
+            "expected dark Tokyo Night tile background, got {bg_px:?}"
+        );
+    }
 }

@@ -41,7 +41,7 @@ use crate::{
     phone_modal::PhoneModalTab,
     preview_sink::{AdaptivePreviewSink, aspect_fit_bounds},
     settings_modal::{CustomShortcutPickerTab, SettingsSection, SettingsTab},
-    theme::{apply_studio_theme, apply_ui_font_scale},
+    theme::{apply_studio_theme, apply_ui_font_scale, build_themed_logo_image},
 };
 
 gpui_kit::actions!(
@@ -320,7 +320,12 @@ impl LeCamApp {
         let mut sink = AdaptivePreviewSink::new();
         sink.sync_gpu_context(&engine);
 
-        let logo_image = Arc::new(Image::from_bytes(ImageFormat::Png, LECAM_MARK_PNG.to_vec()));
+        let logo_image = build_themed_logo_image(
+            LECAM_MARK_PNG,
+            color_scheme,
+            dark_mode,
+            custom_theme.as_ref(),
+        );
         let preset_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
         let net_cam_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Pixel 8 Pro / IP Cam"));
@@ -1621,6 +1626,12 @@ impl LeCamApp {
             window,
             cx,
         );
+        self.logo_image = build_themed_logo_image(
+            LECAM_MARK_PNG,
+            self.color_scheme,
+            self.dark_mode,
+            self.custom_theme.as_ref(),
+        );
     }
 
     pub(crate) fn reload_custom_theme(
@@ -2297,9 +2308,17 @@ impl LeCamApp {
                     .items_center()
                     .gap_2p5()
                     .child(
-                        img(ImageSource::Image(self.logo_image.clone()))
+                        div()
                             .size(px(30.0))
-                            .rounded_md(),
+                            .rounded_md()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(border.opacity(0.65))
+                            .child(
+                                img(ImageSource::Image(self.logo_image.clone()))
+                                    .size_full()
+                                    .rounded_md(),
+                            ),
                     )
                     .child(div().w(px(1.0)).h(px(18.0)).bg(border))
                     .when(camera_pills.is_empty(), |d| {

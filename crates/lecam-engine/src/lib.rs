@@ -772,7 +772,7 @@ impl EngineWorker {
                     seconds.clamp(1, 30)
                 )));
             }
-            Command::SetControl { id, value } => self.set_control(id, value, true),
+            Command::SetControl { id, value } => self.set_control(id, value, true, true),
             Command::ResetControl { id } => {
                 let default = self
                     .session
@@ -780,7 +780,7 @@ impl EngineWorker {
                     .and_then(|s| s.controls.iter().find(|c| c.id == id))
                     .map(|c| c.default);
                 if let Some(def) = default {
-                    self.set_control(id, def, true);
+                    self.set_control(id, def, true, true);
                 }
             }
             Command::ResetAllControls => self.reset_all_controls(),
@@ -1662,7 +1662,7 @@ impl EngineWorker {
         self.session = Some(sess);
     }
 
-    fn set_control(&mut self, id: u32, value: i64, persist: bool) {
+    fn set_control(&mut self, id: u32, value: i64, persist: bool, emit_error: bool) {
         let mut events_to_emit = Vec::new();
         if let Some(sess) = self.session.as_mut() {
             if is_software_control_id(id) {
@@ -1680,6 +1680,15 @@ impl EngineWorker {
                     });
                 }
             } else {
+                // During bulk operations (Reset all / Apply preset), skip controls that are
+                // currently auto-locked/inactive or already at the requested value so V4L2/UVC
+                // drivers never emit spurious errors (e.g. White Balance Temp while Auto WB is on).
+                if !emit_error
+                    && let Some(desc) = sess.controls.iter().find(|c| c.id == id)
+                    && (!desc.flags.is_writable() || desc.value == value)
+                {
+                    return;
+                }
                 match sess.device.set_control(id, value) {
                     Ok(clamped) => {
                         let mut changed_auto = false;
@@ -1714,9 +1723,15 @@ impl EngineWorker {
                         }
                     }
                     Err(err) => {
-                        events_to_emit.push(Event::Error(format!(
-                            "Failed setting control 0x{id:08x}: {err}"
-                        )));
+                        if emit_error {
+                            events_to_emit.push(Event::Error(format!(
+                                "Failed setting control 0x{id:08x}: {err}"
+                            )));
+                        } else {
+                            tracing::debug!(
+                                "Skipping locked/rejected hardware control 0x{id:08x} = {value} during bulk update: {err}"
+                            );
+                        }
                     }
                 }
             }
@@ -1737,14 +1752,33 @@ impl EngineWorker {
             .map(|c| (c.slug.clone(), (c.id, c.default)))
             .collect();
         for (_, (id, def)) in sort_preset_controls(&defaults) {
-            self.set_control(id, def, false);
+            self.set_control(id, def, false, false);
         }
+        let mut sync_events = Vec::new();
         if let Some(sess) = self.session.as_mut() {
+            if let Ok(fresh) = sess.device.controls() {
+                for hw in fresh {
+                    if let Some(existing) = sess.controls.iter_mut().find(|c| c.id == hw.id)
+                        && (existing.flags != hw.flags || existing.value != hw.value)
+                    {
+                        existing.flags = hw.flags;
+                        existing.value = hw.value;
+                        sync_events.push(Event::ControlChanged {
+                            id: hw.id,
+                            value: hw.value,
+                            flags: hw.flags,
+                        });
+                    }
+                }
+            }
             sess.config.last_controls.clear();
             for c in &sess.controls {
                 sess.config.last_controls.insert(c.slug.clone(), c.value);
             }
             let _ = self.store.save_device(&sess.config);
+        }
+        for ev in sync_events {
+            self.emit(ev);
         }
     }
 
@@ -1817,7 +1851,7 @@ impl EngineWorker {
                 .and_then(|s| s.controls.iter().find(|c| c.slug == slug))
                 .map(|c| c.id);
             if let Some(ctrl_id) = id {
-                self.set_control(ctrl_id, val, false);
+                self.set_control(ctrl_id, val, false, false);
             }
         }
 
