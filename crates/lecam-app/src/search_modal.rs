@@ -722,6 +722,15 @@ impl LeCamApp {
                 },
             ),
             (
+                "Virtual Camera & Output Setup",
+                "Open Output → Virtual camera to enable PipeWire / V4L2 / Windows / Syphon webcam sharing",
+                "virtual camera vcam webcam obs meet zoom discord pipewire loopback syphon output",
+                IconName::Radio,
+                SearchTarget::JumpOutputVcam {
+                    expand_advanced: false,
+                },
+            ),
+            (
                 "Privacy Slate & Custom Image",
                 "Pause virtual camera feed or set a custom fallback image",
                 "privacy slate pause fallback image vcam",
@@ -892,45 +901,15 @@ impl LeCamApp {
     }
 
     fn filtered_search_items(&self, cx: &App) -> Vec<SearchItem> {
-        let query = self
-            .search_query_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
+        let query = self.search_query_input.read(cx).value().trim().to_owned();
         let all = self.build_search_items();
         if query.is_empty() {
             return all.into_iter().take(24).collect();
         }
-        let tokens: Vec<&str> = query.split_whitespace().collect();
         let mut scored: Vec<(i32, SearchItem)> = all
             .into_iter()
             .filter_map(|item| {
-                let title_l = item.title.to_ascii_lowercase();
-                let sub_l = item.subtitle.to_ascii_lowercase();
-                let kw_l = item.keywords.to_ascii_lowercase();
-                let cat_l = item.category.to_ascii_lowercase();
-                let mut score = 0i32;
-                for tok in &tokens {
-                    if title_l == *tok {
-                        score += 120;
-                    } else if title_l.starts_with(tok) {
-                        score += 80;
-                    } else if title_l.contains(tok) {
-                        score += 55;
-                    } else if cat_l.contains(tok) {
-                        score += 30;
-                    } else if kw_l.contains(tok) {
-                        score += 24;
-                    } else if sub_l.contains(tok) {
-                        score += 14;
-                    } else {
-                        return None;
-                    }
-                }
-                if item.active_badge.is_some() {
-                    score += 5;
-                }
+                let score = score_search_item(&query, &item)?;
                 Some((score, item))
             })
             .collect();
@@ -1490,5 +1469,423 @@ impl LeCamApp {
                             .child("↑↓ Navigate  ·  Enter Open  ·  Esc Close"),
                     ),
             )
+    }
+}
+
+/// Priority tier bonus so main **Setting** & **Control** destinations rank above granular
+/// quick-actions or individual scheme switches when a query matches both equally well
+/// (e.g. searching `color scheme` shows the Color Schemes setting #1, with specific themes below).
+fn category_priority_bonus(category: &str) -> i32 {
+    match category {
+        "Setting" | "Settings" => 36,
+        "Control" => 30,
+        "Source" => 26,
+        "AI" => 24,
+        "Effect" => 22,
+        "Assist" => 18,
+        "Preset" | "Profile" => 14,
+        "Camera" => 10,
+        "Action" => 6,
+        "Theme" => 0,
+        _ => 0,
+    }
+}
+
+/// Strips spaces and punctuation, keeping only lowercase ASCII alphanumerics so compound queries
+/// like `colorscheme`, `fontsize`, `whitebalance`, or `themetoml` match spaced titles identically.
+fn collapse_alnum(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Splits text into lowercase alphanumeric words plus adjacent 2-word compounds
+/// (e.g. `["color", "scheme", "colorscheme"]`) for typo-tolerant word matching.
+fn words_with_compounds(s: &str) -> Vec<String> {
+    let words: Vec<String> = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    let mut out = words.clone();
+    for pair in words.windows(2) {
+        out.push(format!("{}{}", pair[0], pair[1]));
+    }
+    out
+}
+
+/// Optimal String Alignment (Damerau-Levenshtein) edit distance supporting insertions, deletions,
+/// substitutions, and adjacent character transpositions (e.g. `brigtness`, `colrscheme`, `catpucin`).
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate().take(n + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate().take(m + 1) {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = best;
+        }
+    }
+    d[n][m]
+}
+
+/// Returns the smallest edit distance `<= max_dist` between `tok` and any candidate word/compound.
+fn best_word_edit_distance(tok: &str, candidates: &[String], max_dist: usize) -> Option<usize> {
+    let tok_len = tok.len();
+    let mut best: Option<usize> = None;
+    for cand in candidates {
+        let clen = cand.len();
+        if clen.abs_diff(tok_len) > max_dist {
+            continue;
+        }
+        let dist = damerau_levenshtein(tok, cand);
+        if dist <= max_dist && best.is_none_or(|b| dist < b) {
+            best = Some(dist);
+            if dist == 0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Compact ordered-subsequence fuzzy match (e.g. `clrscm` -> `colorschemes`, `fntsz` -> `fontsize`).
+/// Rejects overly scattered matches so unrelated titles don't pollute search results.
+fn compact_subsequence_score(needle: &str, haystack: &str) -> Option<i32> {
+    let n: Vec<char> = needle.chars().collect();
+    if n.len() < 3 {
+        return None;
+    }
+    let h: Vec<char> = haystack.chars().collect();
+    if h.len() < n.len() {
+        return None;
+    }
+    let mut ni = 0usize;
+    let mut first_pos: Option<usize> = None;
+    let mut last_pos = 0usize;
+    let mut prev_pos: Option<usize> = None;
+    let mut consecutive = 0i32;
+
+    for (hi, &ch) in h.iter().enumerate() {
+        if ch == n[ni] {
+            if first_pos.is_none() {
+                first_pos = Some(hi);
+            }
+            if prev_pos.is_some_and(|p| p + 1 == hi) {
+                consecutive += 1;
+            }
+            prev_pos = Some(hi);
+            last_pos = hi;
+            ni += 1;
+            if ni == n.len() {
+                break;
+            }
+        }
+    }
+    if ni < n.len() {
+        return None;
+    }
+    let span = last_pos - first_pos.unwrap_or(0) + 1;
+    let max_span = n.len() * 3 + 3;
+    if span > max_span {
+        return None;
+    }
+    let tightness = (max_span - span) as i32;
+    Some(42 + (consecutive * 3).min(12) + tightness.min(8))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_token(
+    tok_raw: &str,
+    tok_c: &str,
+    title_l: &str,
+    title_c: &str,
+    title_words: &[String],
+    cat_l: &str,
+    kw_l: &str,
+    kw_c: &str,
+    kw_words: &[String],
+    sub_l: &str,
+    sub_c: &str,
+) -> Option<i32> {
+    if tok_c.is_empty() {
+        return Some(0);
+    }
+
+    // 1. Direct & spaceless title matches
+    if title_l == tok_raw || title_c == tok_c {
+        return Some(135);
+    }
+    if title_l.starts_with(tok_raw) || title_c.starts_with(tok_c) {
+        return Some(102);
+    }
+    if title_words.iter().any(|w| w == tok_c) {
+        return Some(96);
+    }
+    if title_words.iter().any(|w| w.starts_with(tok_c)) {
+        return Some(86);
+    }
+    if title_l.contains(tok_raw) || title_c.contains(tok_c) {
+        return Some(72);
+    }
+
+    // 2. Typo tolerance on title words & adjacent compounds
+    let max_dist = match tok_c.len() {
+        0..=3 => 0,
+        4..=6 => 1,
+        _ => 2,
+    };
+    if max_dist > 0
+        && let Some(dist) = best_word_edit_distance(tok_c, title_words, max_dist)
+    {
+        return Some(76 - (dist as i32) * 8);
+    }
+
+    // 3. Compact ordered-subsequence match on collapsed title (e.g. `clrscm`, `fntsz`)
+    if let Some(subseq) = compact_subsequence_score(tok_c, title_c) {
+        return Some(subseq);
+    }
+
+    // 4. Category, keyword (exact + spaceless + typo), and subtitle fallback
+    if cat_l.contains(tok_raw) {
+        return Some(36);
+    }
+    if kw_l.contains(tok_raw) || kw_c.contains(tok_c) {
+        return Some(32);
+    }
+    if max_dist > 0
+        && let Some(dist) = best_word_edit_distance(tok_c, kw_words, max_dist)
+    {
+        return Some(26 - (dist as i32) * 6);
+    }
+    if sub_l.contains(tok_raw) || sub_c.contains(tok_c) {
+        return Some(18);
+    }
+
+    None
+}
+
+fn score_search_item(query: &str, item: &SearchItem) -> Option<i32> {
+    let query_l = query.trim().to_ascii_lowercase();
+    let full_c = collapse_alnum(&query_l);
+    if full_c.is_empty() {
+        return None;
+    }
+
+    let title_l = item.title.to_ascii_lowercase();
+    let title_c = collapse_alnum(&title_l);
+    let title_words = words_with_compounds(&title_l);
+    let cat_l = item.category.to_ascii_lowercase();
+    let kw_l = item.keywords.to_ascii_lowercase();
+    let kw_c = collapse_alnum(&kw_l);
+    let kw_words = words_with_compounds(&kw_l);
+    let sub_l = item.subtitle.to_ascii_lowercase();
+    let sub_c = collapse_alnum(&sub_l);
+
+    let tokens: Vec<&str> = query_l.split_whitespace().collect();
+    let mut token_sum = 0i32;
+    let mut all_tokens_matched = true;
+    for tok in &tokens {
+        let tok_c = collapse_alnum(tok);
+        if let Some(s) = score_token(
+            tok,
+            &tok_c,
+            &title_l,
+            &title_c,
+            &title_words,
+            &cat_l,
+            &kw_l,
+            &kw_c,
+            &kw_words,
+            &sub_l,
+            &sub_c,
+        ) {
+            token_sum += s;
+        } else {
+            all_tokens_matched = false;
+            break;
+        }
+    }
+
+    // Average per-token score so `color scheme` (2 tokens) and `colorscheme` (1 token)
+    // produce comparable rankings against title phrase bonuses & category priority!
+    let mut score = if all_tokens_matched {
+        token_sum / (tokens.len().max(1) as i32)
+    } else {
+        // Fallback: match the full spaceless query directly (handles arbitrary spacing like `col or scheme`)
+        score_token(
+            &query_l,
+            &full_c,
+            &title_l,
+            &title_c,
+            &title_words,
+            &cat_l,
+            &kw_l,
+            &kw_c,
+            &kw_words,
+            &sub_l,
+            &sub_c,
+        )?
+    };
+
+    // Whole-query phrase bonus (works identically for `color scheme` and `colorscheme`)
+    if title_c == full_c {
+        score += 60;
+    } else if title_c.starts_with(&full_c) {
+        score += 36;
+    } else if title_c.contains(&full_c) {
+        score += 24;
+    } else if kw_c.contains(&full_c) {
+        score += 10;
+    }
+
+    score += category_priority_bonus(item.category);
+    if item.active_badge.is_some() {
+        score += 4;
+    }
+    Some(score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(title: &str, category: &'static str, keywords: &str, active: bool) -> SearchItem {
+        SearchItem {
+            title: title.to_owned(),
+            subtitle: String::new(),
+            category,
+            keywords: keywords.to_owned(),
+            icon: IconName::Sparkles,
+            shortcut_action: None,
+            active_badge: active.then_some("Active"),
+            target: SearchTarget::JumpPresetsTab,
+        }
+    }
+
+    fn rank<'a>(query: &str, items: &'a [SearchItem]) -> Vec<&'a str> {
+        let mut scored: Vec<(i32, &str)> = items
+            .iter()
+            .filter_map(|it| score_search_item(query, it).map(|s| (s, it.title.as_str())))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        scored.into_iter().map(|(_, t)| t).collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn color_scheme_setting_ranks_above_individual_schemes_for_spaced_and_spaceless_queries() {
+        let items = vec![
+            mk(
+                "Color Schemes & Custom Theme (theme.toml)",
+                "Setting",
+                "color scheme schemes palette theme custom catppuccin gruvbox nord",
+                false,
+            ),
+            mk("Cycle Color Scheme", "Action", "color scheme cycle", false),
+            mk(
+                "Color Scheme: LeCam Gold",
+                "Theme",
+                "lecam gold color scheme theme",
+                true,
+            ),
+            mk(
+                "Color Scheme: Catppuccin",
+                "Theme",
+                "catppuccin color scheme theme",
+                false,
+            ),
+            mk(
+                "Color Scheme: Gruvbox",
+                "Theme",
+                "gruvbox color scheme theme",
+                false,
+            ),
+        ];
+
+        let r_spaced = rank("color scheme", &items);
+        let r_joined = rank("colorscheme", &items);
+        let r_typo = rank("colrscheme", &items);
+
+        assert_eq!(r_spaced[0], "Color Schemes & Custom Theme (theme.toml)");
+        assert_eq!(r_joined[0], "Color Schemes & Custom Theme (theme.toml)");
+        assert_eq!(r_typo[0], "Color Schemes & Custom Theme (theme.toml)");
+        assert_eq!(r_spaced.len(), items.len());
+        assert_eq!(r_joined.len(), items.len());
+
+        // Naming a specific scheme directly still puts that scheme #1!
+        assert_eq!(rank("catppuccin", &items)[0], "Color Scheme: Catppuccin");
+        assert_eq!(rank("catpucin", &items)[0], "Color Scheme: Catppuccin");
+    }
+
+    #[::core::prelude::v1::test]
+    fn main_settings_rank_above_quick_actions_for_font_size_sidebar_and_typos() {
+        let items = vec![
+            mk(
+                "Interface Font Size & Text Scale",
+                "Setting",
+                "font size text scale",
+                false,
+            ),
+            mk(
+                "Increase Interface Font Size (+10%)",
+                "Action",
+                "font size bigger",
+                false,
+            ),
+            mk(
+                "Decrease Interface Font Size (-10%)",
+                "Action",
+                "font size smaller",
+                false,
+            ),
+            mk(
+                "Controls Sidebar Position & Width",
+                "Setting",
+                "sidebar panel left right dock",
+                false,
+            ),
+            mk(
+                "Move Controls Sidebar to Left",
+                "Action",
+                "sidebar panel left dock",
+                false,
+            ),
+            mk("Brightness", "Control", "brightness image camera", false),
+        ];
+
+        assert_eq!(
+            rank("font size", &items)[0],
+            "Interface Font Size & Text Scale"
+        );
+        assert_eq!(
+            rank("fontsize", &items)[0],
+            "Interface Font Size & Text Scale"
+        );
+        assert_eq!(
+            rank("sidebar", &items)[0],
+            "Controls Sidebar Position & Width"
+        );
+        assert_eq!(rank("brigtness", &items)[0], "Brightness");
     }
 }
